@@ -457,9 +457,10 @@ and megabytes finding out.
 * Encodings: UTF-8/16 (BOM-aware), windows-125x, KOI8-R, Shift_JIS,
   EUC-JP, ISO-2022-JP, EUC-KR, GBK/GB2312 and Big5 are decoded natively.
   The HTTP header charset beats `<meta charset>`; a body that is valid
-  UTF-8 wins over a legacy declaration. Corners that degrade to
-  replacement chars: GB18030 four-byte sequences, JIS X 0212, cp949-only
-  syllables, Big5 extensions beyond the BMP, ISO-2022-KR.
+  UTF-8 wins over a legacy declaration. One corner degrades to
+  replacement chars: GB18030 four-byte sequences (the two-byte GBK range
+  decodes fully). JIS X 0212, cp949 extensions and Big5 non-BMP
+  extensions are included.
 * Forms: GET (query), POST urlencoded / `multipart/form-data` (file uploads
   via `--fill C#=@path`) / JSON-enctype. Every `Set-Cookie` header per response is
   stored (cookie file `0600`); complicated multi-step flows belong in the REPL. Transport is
