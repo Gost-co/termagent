@@ -12,7 +12,7 @@
 
 use crate::html::Document;
 use crate::util::{collapse_ws, contains_ci_ascii, est_tokens, resolve_url, starts_with_ci_ascii};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -34,6 +34,7 @@ pub struct Control {
     pub action: Option<String>,
     pub method: String,
     pub form_index: Option<usize>,
+    pub enctype: String,
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +661,7 @@ struct FormCtx {
     action: Option<String>,
     method: String,
     index: usize,
+    enctype: String,
 }
 
 /// Every anchor href in the document — including nav/header/footer chrome
@@ -741,21 +743,25 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                 .map(|m| m.to_ascii_lowercase())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "get".to_string());
+            let enctype = doc
+                .attr(id, "enctype")
+                .map(|e| e.trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let index = *next_form_index;
             *next_form_index += 1;
-            form_ctx = Some(Rc::new(FormCtx { action, method, index }));
+            form_ctx = Some(Rc::new(FormCtx { action, method, index, enctype }));
         }
         // NOTE: hidden inputs ARE collected (kind == "hidden"): forms need
         // them for submission (CSRF tokens etc.). Their values are masked
         // in JSON/REPL output (see render_output), never in submissions.
         macro_rules! make {
             ($kind:expr, $name:expr, $label:expr, $value:expr, $checked:expr, $options:expr) => {{
-                let (action, method, form_index) = match &form_ctx {
-                    Some(f) => (f.action.clone(), f.method.clone(), Some(f.index)),
-                    None => (None, "get".to_string(), None),
+                let (action, method, form_index, enctype) = match &form_ctx {
+                    Some(f) => (f.action.clone(), f.method.clone(), Some(f.index), f.enctype.clone()),
+                    None => (None, "get".to_string(), None, String::new()),
                 };
                 let cid = format!("C{}", out.len() + 1);
-                out.push(Control { id: cid, kind: $kind, name: $name, label: $label, value: $value, checked: $checked, options: $options, action, method, form_index });
+                out.push(Control { id: cid, kind: $kind, name: $name, label: $label, value: $value, checked: $checked, options: $options, action, method, form_index, enctype });
             }};
         }
         match tag {
@@ -969,6 +975,178 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
     }
 }
 
+/// All decoded string values in a JSON-ish text, in order (escape-aware,
+/// no JSON parser dependency). Used to mine embedded app state.
+fn json_string_values(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut cur = String::new();
+        let mut ok = false;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => {
+                    if j + 1 >= b.len() {
+                        break;
+                    }
+                    match b[j + 1] {
+                        b'n' => {
+                            cur.push('\n');
+                            j += 2;
+                        }
+                        b't' => {
+                            cur.push('\t');
+                            j += 2;
+                        }
+                        b'r' => {
+                            cur.push('\r');
+                            j += 2;
+                        }
+                        b'"' => {
+                            cur.push('"');
+                            j += 2;
+                        }
+                        b'\\' => {
+                            cur.push('\\');
+                            j += 2;
+                        }
+                        b'/' => {
+                            cur.push('/');
+                            j += 2;
+                        }
+                        b'u' if j + 5 < b.len() => {
+                            if let Ok(cp) = u32::from_str_radix(&s[j + 2..j + 6], 16) {
+                                if let Some(c) = char::from_u32(cp) {
+                                    cur.push(c);
+                                }
+                            }
+                            j += 6;
+                        }
+                        other => {
+                            cur.push(other as char);
+                            j += 2;
+                        }
+                    }
+                }
+                b'"' => {
+                    ok = true;
+                    j += 1;
+                    break;
+                }
+                _ => {
+                    let ch = s[j..].chars().next().unwrap_or(' ');
+                    cur.push(ch);
+                    j += ch.len_utf8();
+                }
+            }
+        }
+        if ok {
+            out.push(cur);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn looks_like_prose(s: &str) -> bool {
+    let chars = s.chars().count();
+    if chars < 70 || !s.contains(' ') {
+        return false;
+    }
+    let letters = s.chars().filter(|c| c.is_alphabetic()).count();
+    letters * 5 >= chars * 2
+}
+
+fn add_embedded_para(raw: &str, paras: &mut Vec<String>, seen: &mut HashSet<String>, total: &mut usize) {
+    for part in raw.split("\n\n") {
+        let p = collapse_ws(part).trim().to_string();
+        if p.chars().count() < 40 || seen.contains(&p) {
+            continue;
+        }
+        seen.insert(p.clone());
+        *total += p.chars().count();
+        paras.push(p);
+        if paras.len() >= 40 || *total > 80_000 {
+            return;
+        }
+    }
+}
+
+/// Mine text from embedded app state: <noscript> fallbacks and JSON blobs
+/// in <script> (ld+json articleBody, __NEXT_DATA__, window.__INITIAL_STATE__,
+/// framework hydration payloads). This rescues SSR/hydrated "JS shells"
+/// whose visible DOM is nearly empty — the majority of JS-rendered pages an
+/// agent meets — without executing any JavaScript.
+fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &str) -> Option<Page> {
+    let mut paras: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total = 0usize;
+    let mut urls: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    for id in 0..doc.nodes.len() {
+        let tag = &*doc.nodes[id].tag;
+        if tag == "noscript" {
+            let t = collapse_ws(&doc.subtree_text(id, 24));
+            add_embedded_para(&t, &mut paras, &mut seen, &mut total);
+        } else if tag == "script" {
+            let t = doc.subtree_text(id, 4);
+            if t.is_empty() {
+                continue;
+            }
+            for v in json_string_values(&t) {
+                if looks_like_prose(&v) {
+                    add_embedded_para(&v, &mut paras, &mut seen, &mut total);
+                } else if (v.starts_with("http://") || v.starts_with("https://")) && v.chars().count() < 300 && seen_urls.insert(v.clone()) {
+                    urls.push(v);
+                    if urls.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+        if paras.len() >= 40 || total > 80_000 {
+            break;
+        }
+    }
+    if paras.is_empty() {
+        return None;
+    }
+    let mut md = String::new();
+    if !title.trim().is_empty() {
+        md.push_str(&format!("# {}\n\n", collapse_ws(title).trim()));
+    }
+    md.push_str(&paras.join("\n\n"));
+    let links: Vec<LinkRef> = urls
+        .into_iter()
+        .enumerate()
+        .map(|(i, u)| LinkRef {
+            id: format!("L{}", i + 1),
+            text: truncate_chars(&u, 80),
+            url: resolve_url(final_url, &u),
+        })
+        .collect();
+    Some(Page {
+        title: title.to_string(),
+        description: description.to_string(),
+        plain: String::new(),
+        markdown: md,
+        outline: Vec::new(),
+        links,
+        controls: Vec::new(),
+        main_tag: "embedded-data".into(),
+        dropped_dup_lines: 0,
+        tables: 0,
+    })
+}
+
 pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     let base = match &doc.base_href {
         Some(b) => resolve_url(final_url, b),
@@ -1024,7 +1202,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         }
     }
     let controls = collect_controls(doc, final_url, &base);
-    Page {
+    let page = Page {
         title,
         description: doc.meta_description.clone(),
         markdown,
@@ -1035,7 +1213,18 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         main_tag: main_desc,
         dropped_dup_lines: dropped,
         tables: r.tables,
+    };
+    // JS-shell fallback: visible text is thin but the page embeds its data
+    // (SSR/hydration JSON, ld+json, <noscript>) — mine it instead of
+    // returning a near-empty page. Never fires on substantive pages.
+    if est_tokens(&page.markdown) < 60 {
+        if let Some(ep) = extract_embedded(doc, final_url, &page.title, &page.description) {
+            if est_tokens(&ep.markdown) > est_tokens(&page.markdown) {
+                return ep;
+            }
+        }
     }
+    page
 }
 
 pub fn strip_markdown(md: &str) -> String {
@@ -1538,5 +1727,46 @@ mod tests2 {
         let doc = crate::html::parse(&xml);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(page.markdown.contains("deep text"), "md={}", page.markdown);
+    }
+}
+
+#[cfg(test)]
+mod tests3 {
+    use super::*;
+
+    #[test]
+    fn embedded_ld_json_rescues_thin_shell() {
+        let body = "This is a long article body paragraph with plenty of real words for extraction testing purposes today.";
+        let html = format!("<html><head><title>Shell Page</title></head><body><div id=\"root\"></div><script type=\"application/ld+json\">{{\"@type\":\"Article\",\"headline\":\"Big Story\",\"articleBody\":\"{}\",\"author\":\"X\"}}</script></body></html>", body);
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains(body), "md={}", page.markdown);
+        assert_eq!(page.main_tag, "embedded-data");
+    }
+
+    #[test]
+    fn embedded_next_data_rescues_thin_shell() {
+        let html = r#"<html><head><title>App</title></head><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"post":{"content":"React apps ship their initial state inline so the first paint has text before hydration runs at all here."}}}}</script></body></html>"#;
+        let doc = crate::html::parse(html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("React apps ship"), "md={}", page.markdown);
+        assert_eq!(page.main_tag, "embedded-data");
+    }
+
+    #[test]
+    fn embedded_noscript_rescues_thin_shell() {
+        let html = "<html><head><title>Shop</title></head><body><div id=\"app\"></div><noscript><p>Enable JavaScript to view this content properly. Our full catalogue of garden tools and seasonal offers is listed in the printed brochure available at every storefront counter.</p></noscript></body></html>";
+        let doc = crate::html::parse(html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("full catalogue of garden tools"), "md={}", page.markdown);
+    }
+
+    #[test]
+    fn form_enctype_captured() {
+        let html = "<html><body><form enctype=\"multipart/form-data\" method=\"post\" action=\"/up\"><input type=\"file\" name=\"f\"><input type=\"text\" name=\"t\" value=\"v\"></form></body></html>";
+        let doc = crate::html::parse(html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(!page.controls.is_empty(), "controls empty");
+        assert_eq!(page.controls[0].enctype, "multipart/form-data");
     }
 }

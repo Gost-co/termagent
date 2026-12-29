@@ -4,6 +4,7 @@ mod fetch;
 mod html;
 mod util;
 mod search;
+mod pdf;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
@@ -11,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::net::TcpStream;
-use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
+use util::{collapse_ws, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.6.0";
+const VERSION: &str = "1.7.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -142,6 +143,8 @@ struct Cli {
     search_max: usize,
     search_open: Option<usize>,
     source_top: usize,
+    search_engine: String,
+    search_page: usize,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -159,6 +162,8 @@ fn parse_cli() -> Result<Cli, String> {
         search_max: 10,
         search_open: None,
         source_top: 3,
+        search_engine: String::new(),
+        search_page: 1,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -231,6 +236,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--max-results" => cli.search_max = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-results".to_string())?,
             "--open" => cli.search_open = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --open".to_string())?),
             "--top" => cli.source_top = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --top".to_string())?,
+            "--engine" => cli.search_engine = take_val(&mut i, &inline_val, &flag)?,
+            "--page" => cli.search_page = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --page".to_string())?,
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
@@ -453,6 +460,7 @@ fn source_page(source: &str, base_url: &str, params: &FetchParams) -> (FetchResu
         status: 200,
         content_type: content_type.into(),
         body: source.to_string(),
+        body_bytes: source.as_bytes().to_vec(),
         from_cache: false,
         elapsed_ms: t0.elapsed().as_millis(),
         redirects: 0,
@@ -509,6 +517,20 @@ fn emit_rendered(cli: &Cli, params: &FetchParams, res: &FetchResult, page: &Page
 fn run_parse(cli: &Cli) -> i32 {
     let mut params = cli.params.clone();
     let path = cli.positional.first().cloned().unwrap_or_else(|| "-".to_string());
+    if path != "-" && path.to_ascii_lowercase().ends_with(".pdf") {
+        return match std::fs::read(&path) {
+            Ok(bytes) => {
+                let base = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+                let (res, page) = pdf_result_page(bytes, &base, "application/pdf");
+                params.url = path;
+                emit_rendered(cli, &params, &res, &page)
+            }
+            Err(e) => {
+                eprintln!("error reading {}: {}", path, e);
+                1
+            }
+        };
+    }
     let html = if path == "-" {
         let mut s = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut s) {
@@ -622,16 +644,115 @@ fn feed_page(body: &str, final_url: &str) -> Page {
     extract::extract_feed(&doc, final_url)
 }
 
+fn pdf_result_page(bytes: Vec<u8>, final_url: &str, content_type: &str) -> (FetchResult, Page) {
+    let (title, text) = pdf::extract_pdf(&bytes);
+    let markdown = if text.trim().is_empty() {
+        "(no extractable text in this PDF — scanned/image-only or encrypted)".to_string()
+    } else {
+        text
+    };
+    let page = Page {
+        title,
+        description: String::new(),
+        plain: String::new(),
+        markdown,
+        outline: Vec::new(),
+        links: Vec::new(),
+        controls: Vec::new(),
+        main_tag: "pdf".into(),
+        dropped_dup_lines: 0,
+        tables: 0,
+    };
+    let res = FetchResult {
+        requested_url: final_url.to_string(),
+        final_url: final_url.to_string(),
+        status: 200,
+        content_type: content_type.to_string(),
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body_bytes: bytes,
+        from_cache: false,
+        elapsed_ms: 0,
+        redirects: 0,
+    };
+    (res, page)
+}
+
+fn is_json_like(res: &FetchResult) -> bool {
+    let ct = res.content_type.to_ascii_lowercase();
+    if ct.contains("json") {
+        return true;
+    }
+    let trimmed = res.body.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn svg_page(res: &FetchResult) -> Page {
+    let doc = html::parse(&res.body);
+    let mut texts: Vec<String> = Vec::new();
+    let mut title = String::new();
+    let mut stack: Vec<usize> = vec![0];
+    while let Some(id) = stack.pop() {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if matches!(tag, "title" | "text" | "tspan" | "desc") {
+            let txt = collapse_ws(&doc.subtree_text(id, 24));
+            let txt = txt.trim().to_string();
+            if !txt.is_empty() {
+                if tag == "title" && title.is_empty() {
+                    title = txt.clone();
+                }
+                texts.push(txt);
+            }
+        }
+        for &c in node.children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    let mut pg = plain_page(&texts.join("\n"));
+    pg.title = title;
+    pg.main_tag = "svg".into();
+    pg
+}
+
 fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
+    if pdf::looks_like_pdf(&res.body_bytes, &res.content_type) {
+        return pdf_result_page(res.body_bytes.clone(), &res.final_url.clone(), &res.content_type.clone()).1;
+    }
     if extract::looks_like_feed(&res.body) {
         return feed_page(&res.body, &res.final_url);
     }
     if is_probably_html(res) {
         let doc = html::parse(&res.body);
-        extract::extract(&doc, &res.final_url, opts)
-    } else {
-        plain_page(&res.body)
+        return extract::extract(&doc, &res.final_url, opts);
     }
+    if is_json_like(res) {
+        let mut pg = plain_page(&util::minify_json(&res.body));
+        pg.main_tag = "json".into();
+        return pg;
+    }
+    let ct = res.content_type.to_ascii_lowercase();
+    if ct.contains("svg") || (res.body.trim_start().starts_with('<') && res.body.contains("<svg")) {
+        return svg_page(res);
+    }
+    if let Some((fmt, dims)) = util::image_info(&res.body_bytes) {
+        let dims_part = if dims.is_empty() { String::new() } else { format!(" {dims}") };
+        let mut pg = plain_page(&format!("Image: {fmt}{dims_part}, {} bytes (binary image not rendered)", res.body_bytes.len()));
+        pg.main_tag = "image".into();
+        return pg;
+    }
+    if res.body.trim_start().starts_with('<') {
+        // Generic XML (not a feed, not HTML): try the extractor, else textify.
+        let doc = html::parse(&res.body);
+        let pg = extract::extract(&doc, &res.final_url, opts);
+        if est_tokens(&pg.markdown) >= 20 {
+            return pg;
+        }
+        let text = collapse_ws(&doc.subtree_text(0, 256));
+        let mut p2 = plain_page(text.trim());
+        p2.main_tag = "xml".into();
+        return p2;
+    }
+    plain_page(&res.body)
 }
 
 fn fetch_page(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Request) -> Result<(FetchResult, Page), String> {
@@ -650,6 +771,12 @@ pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req
     let lower = url.to_ascii_lowercase();
     let looks_like_file = lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".shtml");
     if !is_url_like && (std::path::Path::new(url).exists() || looks_like_file) {
+        if lower.ends_with(".pdf") {
+            let bytes = std::fs::read(url).map_err(|e| format!("error reading {}: {}", url, e))?;
+            let base = params.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+            let (res, page) = pdf_result_page(bytes, &base, "application/pdf");
+            return Ok((res, page, url.to_string()));
+        }
         let html = std::fs::read_to_string(url).map_err(|e| format!("error reading {}: {}", url, e))?;
         let explicit_base = params.base.clone();
         let base = explicit_base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
@@ -660,6 +787,7 @@ pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req
             final_url: explicit_base.unwrap_or_else(|| url.to_string()),
             status: 200,
             content_type: "text/html".into(),
+            body_bytes: html.as_bytes().to_vec(),
             body: html,
             from_cache: false,
             elapsed_ms: 0,
@@ -669,6 +797,61 @@ pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req
     }
     let (res, page) = fetch_page(agent, url, params, req)?;
     Ok((res, page, url.to_string()))
+}
+
+enum FormPart {
+    Text(String, String),
+    File(String, String, String, Vec<u8>), // name, filename, content-type, bytes
+}
+
+fn guess_content_type(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn disp_escape(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '"' | '\r' | '\n') { '_' } else { c }).collect()
+}
+
+fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for part in parts {
+        out.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        match part {
+            FormPart::Text(name, value) => {
+                out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", disp_escape(name)).as_bytes());
+                out.extend_from_slice(value.as_bytes());
+            }
+            FormPart::File(name, filename, ct, data) => {
+                out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                        disp_escape(name),
+                        disp_escape(filename),
+                        ct
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(data);
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
+    out
 }
 
 fn build_form_submission(
@@ -689,6 +872,7 @@ fn build_form_submission(
         }
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
     for c in &page.controls {
         // Group by owning <form> identity (form_index), not (action, method):
         // two different forms may share both.
@@ -698,6 +882,7 @@ fn build_form_submission(
         if c.id == submit.id {
             if !c.name.is_empty() {
                 pairs.push((c.name.clone(), fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone())));
+                kinds.push(c.kind.clone());
             }
             continue;
         }
@@ -712,14 +897,17 @@ fn build_form_submission(
                 // fill C3=false (or off/0/no) unchecks instead of sending a value
                 if !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0" | "no") {
                     pairs.push((c.name.clone(), v.clone()));
+                    kinds.push(c.kind.clone());
                 }
             } else if c.checked {
                 pairs.push((c.name.clone(), if c.value.is_empty() { "on".to_string() } else { c.value.clone() }));
+                kinds.push(c.kind.clone());
             }
             continue;
         }
         let v = fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone());
         pairs.push((c.name.clone(), v));
+        kinds.push(c.kind.clone());
     }
     let encoded = pairs
         .iter()
@@ -729,7 +917,42 @@ fn build_form_submission(
     let action = submit.action.clone().unwrap_or_else(|| page_url.to_string());
     let action = strip_fragment(&action);
     if submit.method.eq_ignore_ascii_case("post") {
-        Ok((action, Request::post_form(encoded)))
+        let enctype = submit.enctype.to_ascii_lowercase();
+        if enctype.contains("multipart") {
+            let mut parts: Vec<FormPart> = Vec::new();
+            for ((name, value), kind) in pairs.iter().zip(kinds.iter()) {
+                if kind == "file" {
+                    if let Some(path) = value.strip_prefix('@') {
+                        let data = std::fs::read(path).map_err(|e| format!("error reading upload file {}: {}", path, e))?;
+                        let filename = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".to_string());
+                        parts.push(FormPart::File(name.clone(), filename, guess_content_type(path), data));
+                    } else {
+                        parts.push(FormPart::File(name.clone(), String::new(), "application/octet-stream".into(), Vec::new()));
+                    }
+                } else {
+                    parts.push(FormPart::Text(name.clone(), value.clone()));
+                }
+            }
+            let boundary = format!("----termagent{}", fnv_hex(&format!("{}:{}", action, parts.len())));
+            let body = build_multipart(&parts, &boundary);
+            Ok((action, Request::post_raw(body, format!("multipart/form-data; boundary={}", boundary))))
+        } else if enctype.contains("json") {
+            let mut obj: Vec<(String, String)> = Vec::new();
+            for (k, v) in &pairs {
+                if let Some(slot) = obj.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = v.clone();
+                } else {
+                    obj.push((k.clone(), v.clone()));
+                }
+            }
+            let body = format!(
+                "{{{}}}",
+                obj.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect::<Vec<_>>().join(",")
+            );
+            Ok((action, Request::post_raw(body.into_bytes(), "application/json".into())))
+        } else {
+            Ok((action, Request::post_form(encoded)))
+        }
     } else {
         let mut u = action;
         if !encoded.is_empty() {
@@ -1130,7 +1353,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                     // Hidden control values (e.g. CSRF tokens) stay in the
                     // Page for submission building but are never printed.
                     let shown_value = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
-                    format!(
+                    let base = format!(
                         "{{\"id\":{},\"kind\":{},\"name\":{},\"label\":{},\"value\":{},\"checked\":{},\"options\":[{}],\"method\":{},\"action\":{},\"form\":{}}}",
                         json_str(&c.id),
                         json_str(&c.kind),
@@ -1148,7 +1371,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                             Some(i) => i.to_string(),
                             None => "null".to_string(),
                         }
-                    )
+                    );
+                    if c.enctype.is_empty() {
+                        base
+                    } else {
+                        format!("{},\"enctype\":{}}}", &base[..base.len() - 1], json_str(&c.enctype))
+                    }
                 })
                 .collect()
         };
@@ -1267,7 +1495,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                     .map(|c| {
                         let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
                         let shown = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
-                        format!(
+                        let mut item = format!(
                             "[{},{},{},{},{},{},[{}],{},{},{}]",
                             json_str(&c.id),
                             json_str(&c.kind),
@@ -1285,7 +1513,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                                 Some(i) => i.to_string(),
                                 None => "null".to_string(),
                             }
-                        )
+                        );
+                    if !c.enctype.is_empty() {
+                        item.pop();
+                        item.push_str(&format!(",{}]", json_str(&c.enctype)));
+                    }
+                    item
                     })
                     .collect();
                 co_count = items.len();
@@ -1531,10 +1764,24 @@ fn run_repl(cli: &Cli) -> i32 {
                     Some((before, after)) => (before.trim().to_string(), after.trim().parse::<usize>().ok()),
                     None => (rest.clone(), None),
                 };
+                let mut eng = String::new();
+                let mut pg = 1usize;
+                let mut qw: Vec<String> = Vec::new();
+                {
+                    let mut toks = q.split_whitespace();
+                    while let Some(tk) = toks.next() {
+                        match tk {
+                            "--engine" => eng = toks.next().unwrap_or("").to_string(),
+                            "--page" => pg = toks.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+                            other => qw.push(other.to_string()),
+                        }
+                    }
+                }
+                let q = qw.join(" ");
                 if q.is_empty() {
-                    println!("usage: search <words> [--open N]");
+                    println!("usage: search <words> [--open N] [--engine auto|ddg|bing] [--page N]");
                 } else {
-                    match search_results(&params, &q, 10) {
+                    match search_results(&params, &q, 10, &eng, pg.clamp(1, 10)) {
                         Ok(results) => {
                             for (i, r) in results.iter().enumerate() {
                                 println!("R{}. {} — {}", i + 1, r.title, r.url);
@@ -1838,6 +2085,7 @@ fn run_repl(cli: &Cli) -> i32 {
                     final_url: "https://local.invalid/".into(),
                     status: 200,
                     content_type: "text/html".into(),
+                    body_bytes: html.as_bytes().to_vec(),
                     body: html,
                     from_cache: false,
                     elapsed_ms: 0,
@@ -1970,19 +2218,27 @@ fn write_stdout(s: &str) {
 /// Search the web via DuckDuckGo (html endpoint, lite fallback) and return
 /// parsed results. Search requests bypass cache + robots (they are
 /// user-triggered queries, not crawls) and are never cached.
-fn search_results(params: &FetchParams, query: &str, max: usize) -> Result<Vec<search::SearchResult>, String> {
+fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, page: usize) -> Result<Vec<search::SearchResult>, String> {
     let mut p = params.clone();
     p.no_cache = true;
     p.ignore_robots = true;
     let agent = fetch::make_agent(p.timeout);
-    for lite in [false, true] {
-        let url = search::search_url(query, lite);
+    let chain: &[search::Engine] = match engine {
+        "bing" => &[search::Engine::Bing],
+        "ddg" => &[search::Engine::DdgHtml, search::Engine::DdgLite],
+        _ => &[search::Engine::DdgHtml, search::Engine::DdgLite, search::Engine::Bing],
+    };
+    for eng in chain {
+        let url = search::search_url(query, *eng, page);
         let res = fetch::fetch(&agent, &url, &p.fetch_opts(), &Request::get())?;
         if res.status >= 400 {
             continue;
         }
         let doc = html::parse(&res.body);
-        let results = search::parse_results(&doc, max);
+        let results = match eng {
+            search::Engine::Bing => search::parse_bing(&doc, max),
+            _ => search::parse_results(&doc, max),
+        };
         if !results.is_empty() {
             return Ok(results);
         }
@@ -2054,7 +2310,7 @@ fn run_search(cli: &Cli) -> i32 {
         return 1;
     }
     let max = cli.search_max.clamp(1, 20);
-    let results = match search_results(params, &query, max) {
+    let results = match search_results(params, &query, max, &cli.search_engine, cli.search_page.clamp(1, 10)) {
         Ok(r) => r,
         Err(e) => {
             print_error(params, &e);
@@ -2106,7 +2362,7 @@ struct SourceItem {
 /// (bounded workers, one pooled agent each — same pattern as crawl).
 /// Returns successful pages in rank order plus the failure count.
 fn gather_sources(params: &FetchParams, query: &str, top: usize) -> Result<(Vec<SourcePage>, usize), String> {
-    let hits = search_results(params, query, top)?;
+    let hits = search_results(params, query, top, "", 1)?;
     let urls: Vec<String> = hits.iter().map(|h| h.url.clone()).collect();
     const WORKERS: usize = 4;
     let worker_count = urls.len().min(WORKERS).max(1);
@@ -2164,7 +2420,12 @@ fn window_around(s: &str, needle: &str, max_tokens: usize) -> String {
         if let Some(pos) = s.to_ascii_lowercase().find(&n) {
             let char_pos = s[..pos].chars().count();
             let start = char_pos.saturating_sub(max_tokens);
-            return s.chars().skip(start).take(max_tokens * 4).collect::<String>().trim().to_string();
+            let mut win: String = s.chars().skip(start).take(max_tokens * 4).collect();
+            while est_tokens(&win) > max_tokens && win.chars().count() > 8 {
+                let keep = (win.chars().count() * 9 / 10).max(1);
+                win = win.chars().take(keep).collect();
+            }
+            return win.trim().to_string();
         }
     }
     trunc_to_est(s, max_tokens)
@@ -2189,7 +2450,13 @@ fn trunc_to_est(s: &str, max_tokens: usize) -> String {
     if est_tokens(s) <= max_tokens {
         return s.to_string();
     }
-    s.chars().take(max_tokens * 4).collect::<String>().trim_end().to_string()
+    // Estimator-aware shrink: chars/4 is only the first approximation.
+    let mut cut: String = s.chars().take(max_tokens * 4).collect();
+    while est_tokens(&cut) > max_tokens && !cut.is_empty() {
+        let keep = (cut.chars().count() * 9 / 10).max(1);
+        cut = cut.chars().take(keep).collect();
+    }
+    cut.trim_end().to_string()
 }
 
 /// Allocate the total token budget across sources in rank order. Each page
@@ -2800,12 +3067,12 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             paste_source = Some(body_str.clone());
         } else if trimmed.starts_with('{') {
             // JSON body: pull the known fields out of the flat object.
-            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q"] {
+            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q", "engine"] {
                 if let Some(v) = json_string_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top"] {
+            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top", "page"] {
                 if let Some(v) = json_number_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
@@ -2881,7 +3148,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     (400, "application/json", "{\"schema\":1,\"error\":\"missing q\"}".to_string())
                 } else {
                     let max: usize = query.get("max").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 20);
-                    match search_results(&p, &q, max) {
+                    match search_results(&p, &q, max, query.get("engine").map(|s| s.as_str()).unwrap_or(""), query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1)) {
                         Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
                         Ok(results) => {
                             let open_raw = query.get("open");
@@ -2975,7 +3242,7 @@ Usage:
   termagent paste [file.html] [--clipboard]  extract pasted HTML/text from stdin (no fetch)
   termagent repl [url]                   scripted interactive session
   termagent crawl <url> --depth 1        site map as JSONL (parallel)
-  termagent search <words> [--open N]    web search, min-token results
+  termagent search <words> [--open N]    web search, min-token results [--engine auto|ddg|bing] [--page N]
   termagent source <words> [--top N]     sourcing agent: top hits opened in parallel, excerpts under one token budget
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787            local HTTP API for agents
@@ -3026,15 +3293,15 @@ You are using termagent, a text-only browser made for you. There is NO JavaScrip
                           termagent fetch URL --json --section "Bench" (one section only)
                           termagent fetch URL --json --tables-only     (data tables only)
 4) Re-check a page:      termagent fetch URL --json --diff             (only changed lines)
-MIN FORMAT is the default whenever output is piped (and via the API): {"v":2,"f":final_url,"c":content,...} — single-letter keys, defaults omitted (st only if !=200; cf only if cached; rd only if >0; ch only if !=1; ft only if !=et; sp only if !=0; ti/de only if nonempty). k=kind code (f full,b budget,c chunk,q find,d diff,s section,t tables,o outline,l links). li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless the url starts with http). co=[[id,kind,name,label,value,checked0/1,options,method,action,form]]. c has tables as TSV (header row first, no separator row). Force the readable schema with --full-json. --no-links removes [L#] markers and the li table for the cheapest pure-text reading. Errors always stay readable {"schema":1,"error":...}. Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
+MIN FORMAT is the default whenever output is piped (and via the API): {"v":2,"f":final_url,"c":content,...} — single-letter keys, defaults omitted (st only if !=200; cf only if cached; rd only if >0; ch only if !=1; ft only if !=et; sp only if !=0; ti/de only if nonempty). k=kind code (f full,b budget,c chunk,q find,d diff,s section,t tables,o outline,l links). li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless the url starts with http). co=[[id,kind,name,label,value,checked0/1,options,method,action,form,(enctype when multipart/json)]]. c has tables as TSV (header row first, no separator row). Force the readable schema with --full-json. --no-links removes [L#] markers and the li table for the cheapest pure-text reading. Errors always stay readable {"schema":1,"error":...}. Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
 links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdown; links are
 [L#] refs, resolve ids in links[]), est_tokens, saved_pct, redirects.
-Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET or POST).
+Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET/POST urlencoded, multipart, or JSON enctype). File inputs: --fill C2=@/path/to/file.
            --links-only lists the link table without page text. --full includes nav/footer.
 Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
 Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
 Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
-Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit)
+Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit; --engine bing, --page 2 supported)
                    termagent search words here --open 1           (search + open hit 1 in one call)
 Sourcing agent:    termagent source words here --top 3 --max-tokens 2000  (search + parallel-open top hits + query excerpts, one budget)
 Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)
@@ -3214,5 +3481,33 @@ mod tests4 {
         let out2 = render_source(&p, "q", &items, 0);
         assert!(out2.contains("\"kind\":\"source\""), "out={}", out2);
         assert!(out2.contains("\"id\":\"S1\""), "out={}", out2);
+    }
+}
+
+#[cfg(test)]
+mod tests5 {
+    use super::*;
+
+    #[test]
+    fn multipart_body_shape() {
+        let parts = vec![
+            FormPart::Text("title".into(), "hello".into()),
+            FormPart::File("doc".into(), "up.txt".into(), "text/plain".into(), b"file-body".to_vec()),
+        ];
+        let body = build_multipart(&parts, "----termagentX");
+        let s = String::from_utf8_lossy(&body);
+        assert!(s.contains("name=\"title\"\r\n\r\nhello\r\n"), "body={:?}", s);
+        assert!(s.contains("filename=\"up.txt\""), "body={:?}", s);
+        assert!(s.contains("Content-Type: text/plain"), "body={:?}", s);
+        assert!(s.ends_with("file-body\r\n------termagentX--\r\n"), "body={:?}", s);
+    }
+
+    #[test]
+    fn est_tokens_calibration_shape() {
+        assert_eq!(est_tokens(""), 0);
+        let ascii = est_tokens("hello world this is a plain english sentence for testing");
+        assert!(ascii >= 8 && ascii <= 16, "ascii={}", ascii);
+        let cjk = est_tokens("机器学习是人工智能的一个分支，它研究如何让计算机从数据中学习");
+        assert!(cjk >= 28, "cjk={} (expect ~1 tok/char)", cjk);
     }
 }

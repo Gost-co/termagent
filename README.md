@@ -26,7 +26,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.6.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.7.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **2.8 MB** (2,857,536 bytes, stripped).
+the bottleneck. The release binary is **2.9 MB** (2,931,264 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -82,7 +82,7 @@ free extractor but emits plain text with **no links and no structure** (that
 link-stripping is its main saving), takes ~420 ms on the Wikipedia page, and
 needs a ~120 MB Python install. TermAgent MIN+`--no-links` lands within 15%
 of Trafilatura's token count while keeping headings/tables, and does the
-extraction in tens of ms inside a 2.8 MB binary. With links enabled (MIN
+extraction in tens of ms inside a 2.9 MB binary. With links enabled (MIN
 default), link URLs are prefix-compressed (`lb`) and refs stay clickable.
 Full rendering engines (Servo, Ladybird, Blink…) additionally cost 100 MB–GB
 binaries and GBs of RAM to produce *pixels* an agent cannot read at all.
@@ -183,7 +183,7 @@ versioned schema, stable IDs, explicit budgets:
   `--click L3` follows a link; `--fill C1=ada@example.com --submit C4`
   fills and submits a form (GET or POST, selects/checkboxes handled).
   Hidden-field values are never exposed (`value:"[hidden]"`) but are
-  submitted normally; `--fill C3=false` unchecks a checkbox/radio.
+  submitted normally; `--fill C3=false` unchecks a checkbox/radio. File inputs on multipart forms take `--fill C2=@path/to/file`.
 * **Efficiency modes:** `--diff` returns only changed lines vs. the previous
   fetch (LCS diff, snapshot stored in the cache dir); repeated boilerplate
   lines are emitted at most twice.
@@ -276,6 +276,28 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--no-images`, `--no-cache`, `--ignore-robots`, `--timeout S` (20),
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
+Search flags: `--engine auto|ddg|bing`, `--page N` (best-effort),
+`--max-results N`, `--open N`; source flag: `--top N`.
+
+## v1.7.0 changes
+
+- **JS shells rescued**: pages whose visible text is thin but which embed
+  their data (`__NEXT_DATA__`, ld+json, hydration payloads, `<noscript>`)
+  are mined from scratch (`main_tag:"embedded-data"`) instead of returning
+  near-empty content. No JavaScript is executed.
+- **Second search engine**: Bing (`--engine bing`; `auto` chains DuckDuckGo
+  HTML → DDG lite → Bing) with `--page N` pagination (best-effort: engines
+  may ignore offsets for stateless clients). Bing `ck/a` redirect URLs are
+  unwrapped from scratch.
+- **Real content handling**: PDF text extraction (FlateDecode streams),
+  JSON APIs minified to one line, generic XML extracted as text, SVG
+  text/labels, raster images described by format/dimensions header.
+- **Forms completed**: `multipart/form-data` submissions with file uploads
+  (`--fill C2=@path/to/file`) and JSON-enctype bodies; `enctype` exposed in
+  controls (readable field; optional 11th min-format element).
+- **Calibrated estimator**: `est_tokens` now weights punctuation and CJK
+  (validated against cl100k_base: ~-5% wiki markdown, ~-13% JSON/URLs,
+  ~-4% CJK, ~+13% prose/code — vs -79%..+37% for flat chars/4).
 
 ## v1.6.0 changes
 
@@ -346,7 +368,7 @@ errors always use readable `{"schema":1,"error":…}`.
 | Full engines (Blink/WebKit/Gecko; experimental Servo, Ladybird/LibWeb) | Complete rendering + JS | 100 MB–GB binaries, GBs of RAM (Servo: ~175 MB stripped binary in a cited headless setup; Ladybird: ~2.8 GB across ~25 processes for five tabs in cited tests) |
 | Classic terminal browsers (Lynx, w3m, ELinks, Links, Chawan) | Human-oriented text browsing / dump modes | No agent protocol: no token budgets, stable refs, diffs, or JSON API |
 | Remote/embedded-browser TUIs (Browsh, Brow6el) | Real Firefox/Chromium rendering in a terminal | A full browser process per page; pixels and screenshots, not tokens |
-| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **2.8 MB binary, ms-scale extraction, no JS by design** |
+| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **2.9 MB binary, ms-scale extraction, no JS by design** |
 
 TermAgent deliberately does *not* render the visual web. It extracts the
 *readable* web — the static substance agents actually consume — orders of
@@ -357,19 +379,26 @@ and megabytes finding out.
 
 ## Honest limitations
 
-* **No JavaScript.** Pages whose substance is rendered by JS will extract as
-  thin/empty. This is a deliberate speed/security trade-off: for agent
-  reading, static content is the overwhelming majority of value. Check
+* **No JavaScript execution.** Pure client-side rendering (data fetched by
+  XHR after load) still extracts thin — there is deliberately no JS engine.
+  SSR/hydrated shells are covered instead: when visible text is thin,
+  embedded app state (`__NEXT_DATA__`, ld+json, `<noscript>`, hydration
+  payloads) is mined and returned as `embedded-data` content. Check
   `--full` and `--query` before concluding a page is empty.
-* Search uses DuckDuckGo's HTML/lite endpoints (single engine, first results
-  page only — refine the query instead of paginating). The HTML endpoint is
-  meant for browsers; heavy automated use can be rate-limited, in which case
-  search fails with a clean JSON error. `site:` operators work as part of the
-  query.
-* Text/JSON/XML API responses pass through raw; true binary formats (PDF,
-  images) are not rendered.
-* Forms: GET/POST `application/x-www-form-urlencoded` only; one `Set-Cookie`
-  per response is stored; complicated multi-step flows belong in the REPL.
+* Search engines: DuckDuckGo (HTML/lite) and Bing via `--engine` (`auto`
+  chains DDG → Bing). `--page N` is best-effort — both engines may ignore
+  offsets for stateless clients, so refining the query usually beats
+  paging. Heavy automated use can be rate-limited (clean JSON error,
+  exit 1). `site:` operators work inside the query.
+* PDFs: text-layer extraction only (FlateDecode streams) — no layout, no
+  scanned/image-only or encrypted PDFs (reported honestly in content).
+  Images are described by format/dimensions, never rendered; SVG yields
+  its text/labels. JSON APIs are minified to a single line.
+* Forms: GET (query), POST urlencoded / `multipart/form-data` (file uploads
+  via `--fill C#=@path`) / JSON-enctype. One `Set-Cookie` per response is
+  stored; complicated multi-step flows belong in the REPL. Transport is
+  HTTP/1.1 only — servers fall back to it happily, and an HTTP/2 stack
+  would break the size budget by design.
 * `robots.txt` uses per-agent group rules (exact `termagent` group beats `*`
   regardless of order; longest prefix wins; Allow wins ties) and is enforced
   for GET and POST alike.
@@ -377,13 +406,12 @@ and megabytes finding out.
   (`"v":2`, single-letter keys, link-prefix compression, TSV tables);
   `--full-json` (or a TTY) gives the readable schema. `controls[]` ships
   only in full fetches (`cp`/`controls_in_page` always report the count).
-* `est_tokens` is a chars/4 heuristic: real BPE tokenizers run ~1.1–1.3×
-  higher on URL/table-heavy content — budget with headroom.
+* `est_tokens` is a calibrated estimator (punctuation- and CJK-aware,
+  ~±15% vs cl100k_base depending on content type) — budgeting guidance,
+  not an exact BPE count; leave headroom on huge pages.
 * `--full` renders the whole body including nav/footer/aside and landmark
   roles, but still drops scripts and invisible (`hidden`/`display:none`)
   subtrees.
-* Token estimates are the deterministic heuristic `ceil(chars/4)` for the
-  returned content — good for budgeting, not an exact tokenizer count.
 * Only the first `Set-Cookie` header per response is kept, HTTP/1.1 only.
 
 ## Project layout (all original code except the noted transport)
@@ -396,6 +424,7 @@ src/extract.rs  main-content scoring, markdown reduction, control extraction,
 src/fetch.rs    manual redirects, conditional-request cache, robots.txt,
                 cookie jar, charset decoding (via ureq/rustls transport only)
 src/search.rs   web search: DuckDuckGo html/lite parsing, redirect unwrapping (from scratch)
+src/pdf.rs      PDF text extraction (streams, FlateDecode, text operators)
 src/tui.rs      full-screen `view` TUI (raw ANSI + termios raw mode, from scratch)
 src/util.rs     URL resolution, entity decoding, JSON writer, percent-encoding
 examples/testpage.html   hand-made fixture page (nav/article/table/form)
@@ -405,13 +434,14 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 36 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 46 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls
                   # (hidden masking, per-form grouping), colspan tables, paste detection,
                   # min wire format, TSV conversion, dominant link prefix, search parsing,
-                  # source budget allocation/windowing
+                  # source budget allocation/windowing, PDF extraction,
+                  # embedded-state mining, multipart bodies, calibrated estimator
 ```
 
 ## License

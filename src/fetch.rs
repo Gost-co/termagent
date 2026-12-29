@@ -3,7 +3,7 @@
 //! per-host cookie jar, robots.txt compliance, and charset decoding.
 //! The only external code is `ureq` used as the TLS/HTTP transport.
 
-use crate::util::{decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset, strip_fragment};
+use crate::util::{charset_param, decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset, strip_fragment};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,7 +23,7 @@ impl Default for FetchOpts {
     fn default() -> Self {
         FetchOpts {
             timeout_secs: 20,
-            user_agent: "termagent/1.6.0 (AI-agent terminal browser; no-js)".to_string(),
+            user_agent: "termagent/1.7.0 (AI-agent terminal browser; no-js)".to_string(),
             cache_dir: None,
             no_cache: false,
             ignore_robots: false,
@@ -35,15 +35,23 @@ impl Default for FetchOpts {
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String, // GET or POST
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
+    pub content_type: Option<String>,
 }
 
 impl Request {
     pub fn get() -> Self {
-        Request { method: "GET".into(), body: None }
+        Request { method: "GET".into(), body: None, content_type: None }
     }
     pub fn post_form(body: String) -> Self {
-        Request { method: "POST".into(), body: Some(body) }
+        Request {
+            method: "POST".into(),
+            body: Some(body.into_bytes()),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+        }
+    }
+    pub fn post_raw(body: Vec<u8>, content_type: String) -> Self {
+        Request { method: "POST".into(), body: Some(body), content_type: Some(content_type) }
     }
 }
 
@@ -55,6 +63,7 @@ pub struct FetchResult {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    pub body_bytes: Vec<u8>,
     pub from_cache: bool,
     pub elapsed_ms: u128,
     pub redirects: usize,
@@ -68,7 +77,7 @@ pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .redirects(0) // we follow redirects ourselves so final_url is exact
         .max_idle_connections(8)
         .max_idle_connections_per_host(4)
-        .user_agent("termagent/1.6.0 (AI-agent terminal browser; no-js)")
+        .user_agent("termagent/1.7.0 (AI-agent terminal browser; no-js)")
         .build()
 }
 
@@ -355,7 +364,8 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
 
     let mut current_url = clean_url.clone();
     let mut method = if is_get { "GET".to_string() } else { "POST".to_string() };
-    let mut body: Option<String> = req.body.clone();
+    let mut body: Option<Vec<u8>> = req.body.clone();
+    let req_content_type = req.content_type.clone();
     let mut redirects = 0usize;
 
     for hop in 0..=10 {
@@ -388,7 +398,9 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
             }
         }
         let resp_result = match (&method, &body) {
-            (m, Some(b)) if m == "POST" => r.set("Content-Type", "application/x-www-form-urlencoded").send_string(b),
+            (m, Some(b)) if m == "POST" => r
+                .set("Content-Type", req_content_type.as_deref().unwrap_or("application/x-www-form-urlencoded"))
+                .send_bytes(b),
             _ => r.call(),
         };
 
@@ -412,12 +424,21 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         if status == 304 {
             if let (Some(dir), Some(meta)) = (cache_dir.as_deref(), cached.as_ref()) {
                 if let Ok(body_bytes) = std::fs::read(body_path(dir, &clean_url)) {
+                    let cs304 = charset_param(&meta.content_type);
+                    let mut body304 = decode_charset(&body_bytes, cs304.as_deref());
+                    if cs304.is_none() {
+                        let head: String = body304.chars().take(3000).collect();
+                        if let Some(cs) = sniff_charset(&head) {
+                            body304 = decode_charset(&body_bytes, Some(&cs));
+                        }
+                    }
                     return Ok(FetchResult {
                         requested_url: clean_url.clone(),
                         final_url: meta.final_url.clone(),
                         status: meta.status,
                         content_type: meta.content_type.clone(),
-                        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+                        body: body304,
+                        body_bytes,
                         from_cache: true,
                         elapsed_ms: t0.elapsed().as_millis(),
                         redirects,
@@ -457,14 +478,7 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         if truncated {
             buf.truncate(opts.max_bytes);
         }
-        let charset = content_type.split(';').find_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            if k.trim().eq_ignore_ascii_case("charset") {
-                Some(v.trim().trim_matches('"').trim().to_string())
-            } else {
-                None
-            }
-        });
+        let charset = charset_param(&content_type);
         let mut body_text = decode_charset(&buf, charset.as_deref());
         if charset.is_none() {
             let head: String = body_text.chars().take(3000).collect();
@@ -481,7 +495,7 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         if is_get && status == 200 && !truncated {
             if let Some(dir) = cache_dir.as_deref() {
                 let _ = std::fs::create_dir_all(dir);
-                let _ = std::fs::write(body_path(dir, &clean_url), body_text.as_bytes());
+                let _ = std::fs::write(body_path(dir, &clean_url), &buf);
                 write_meta(
                     dir,
                     &clean_url,
@@ -503,6 +517,7 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
             status,
             content_type,
             body: body_text,
+            body_bytes: buf.clone(),
             from_cache: false,
             elapsed_ms: t0.elapsed().as_millis(),
             redirects,

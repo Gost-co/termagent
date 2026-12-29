@@ -15,9 +15,30 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
-pub fn search_url(query: &str, lite: bool) -> String {
-    let host = if lite { "lite.duckduckgo.com/lite/" } else { "html.duckduckgo.com/html/" };
-    format!("https://{}?q={}", host, pct_encode(query, true))
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Engine {
+    DdgHtml,
+    DdgLite,
+    Bing,
+}
+
+pub fn search_url(query: &str, engine: Engine, page: usize) -> String {
+    let q = pct_encode(query, true);
+    let page = page.max(1);
+    match engine {
+        Engine::DdgHtml => {
+            let base = format!("https://html.duckduckgo.com/html/?q={}", q);
+            if page > 1 { format!("{}&s={}", base, (page - 1) * 10) } else { base }
+        }
+        Engine::DdgLite => {
+            let base = format!("https://lite.duckduckgo.com/lite/?q={}", q);
+            if page > 1 { format!("{}&s={}", base, (page - 1) * 10) } else { base }
+        }
+        Engine::Bing => {
+            let base = format!("https://www.bing.com/search?q={}", q);
+            if page > 1 { format!("{}&first={}", base, 1 + (page - 1) * 10) } else { base }
+        }
+    }
 }
 
 /// DuckDuckGo wraps outbound links:
@@ -128,6 +149,142 @@ pub fn parse_results(doc: &Document, max: usize) -> Vec<SearchResult> {
     out
 }
 
+
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let chunk = &bytes[i..(i + 4).min(bytes.len())];
+        let mut vals = [0u32; 4];
+        for (k, &c) in chunk.iter().enumerate() {
+            vals[k] = val(c)?;
+        }
+        let n = vals[0] << 18 | vals[1] << 12 | vals[2] << 6 | vals[3];
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 && chunk[3] != b'=' {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Bing wraps targets as `https://www.bing.com/ck/a?...&u=a1<base64url>...`.
+pub fn unwrap_bing(href: &str) -> Option<String> {
+    let h = href.replace("&amp;", "&");
+    if let Some(pos) = h.find("u=a1") {
+        let rest = &h[pos + 4..];
+        let enc = rest.split('&').next().unwrap_or("");
+        if let Some(bytes) = b64url_decode(enc) {
+            if let Ok(url) = String::from_utf8(bytes) {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    return Some(url);
+                }
+            }
+        }
+        return None;
+    }
+    if (href.starts_with("http://") || href.starts_with("https://")) && !href.contains("bing.com/ck/") {
+        Some(href.to_string())
+    } else {
+        None
+    }
+}
+
+fn ancestors(doc: &Document, parent: &[usize], mut id: usize, stop: usize) -> bool {
+    loop {
+        if id == stop {
+            return true;
+        }
+        if id == usize::MAX {
+            return false;
+        }
+        id = parent[id];
+        if id == usize::MAX {
+            return false;
+        }
+        if &*doc.nodes[id].tag == "h2" {
+            return true;
+        }
+    }
+}
+
+/// Parse Bing results: li.b_algo blocks, h2>a title link (ck/a redirect
+/// unwrapped), div.b_caption / p.b_lineclamp* snippet.
+pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
+    let mut parent: Vec<usize> = vec![usize::MAX; doc.nodes.len()];
+    for (id, node) in doc.nodes.iter().enumerate() {
+        for &c in &node.children {
+            parent[c] = id;
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(doc.nodes.len());
+    let mut stack: Vec<usize> = vec![0];
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        for &c in doc.nodes[id].children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    let pos_in_order: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < order.len() && out.len() < max {
+        let li = order[idx];
+        idx += 1;
+        if &*doc.nodes[li].tag != "li" || !class_contains(doc, li, "b_algo") {
+            continue;
+        }
+        // block = from li until the next b_algo li
+        let start = pos_in_order[&li];
+        let mut end = order.len();
+        for j in (start + 1)..order.len() {
+            let nid = order[j];
+            if &*doc.nodes[nid].tag == "li" && class_contains(doc, nid, "b_algo") {
+                end = j;
+                break;
+            }
+        }
+        let mut title = String::new();
+        let mut url = String::new();
+        let mut snippet = String::new();
+        for &nid in &order[start..end] {
+            let tag = &*doc.nodes[nid].tag;
+            if url.is_empty() && tag == "a" && ancestors(doc, &parent, nid, li) {
+                if let Some(href) = doc.attr(nid, "href") {
+                    if let Some(u) = unwrap_bing(href) {
+                        url = u;
+                        title = trunc(&node_text(doc, nid), 160);
+                    }
+                }
+            }
+            if snippet.is_empty() && (class_contains(doc, nid, "b_caption") || class_contains(doc, nid, "b_lineclamp")) {
+                snippet = trunc(&node_text(doc, nid), 200);
+            }
+        }
+        if !url.is_empty() && !title.is_empty() && seen.insert(url.clone()) {
+            out.push(SearchResult { title, url, snippet });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +329,24 @@ mod tests {
 
     #[test]
     fn search_url_encodes() {
-        assert_eq!(search_url("rust lang", false), "https://html.duckduckgo.com/html/?q=rust+lang");
-        assert!(search_url("a&b", true).contains("a%26b"));
+        assert_eq!(search_url("rust lang", Engine::DdgHtml, 1), "https://html.duckduckgo.com/html/?q=rust+lang");
+        assert!(search_url("a&b", Engine::DdgLite, 1).contains("a%26b"));
+        assert!(search_url("x", Engine::DdgHtml, 3).ends_with("&s=20"));
+        assert!(search_url("x", Engine::Bing, 2).ends_with("&first=11"));
+        assert_eq!(search_url("x", Engine::Bing, 1), "https://www.bing.com/search?q=x");
+    }
+
+    #[test]
+    fn bing_unwrap_and_parse() {
+        let enc = b64url_decode("aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvUnVzdF8ocHJvZ3JhbW1pbmdfbGFuZ3VhZ2Up").unwrap();
+        assert_eq!(String::from_utf8(enc).unwrap(), "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+        let html = format!(r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;p=x&amp;u=a1{}&amp;ntb=1">First Result</a></h2><div class="b_caption"><p class="b_lineclamp2">Snippet for the first result here.</p></div></li><li class="b_algo"><h2><a href="https://direct.example/two">Second Result</a></h2><p class="b_lineclamp1">Second snippet text.</p></li></ol>"#, "aHR0cHM6Ly9leGFtcGxlLmNvbS9vbmU");
+        let doc = crate::html::parse(&html);
+        let r = parse_bing(&doc, 10);
+        assert_eq!(r.len(), 2, "r={:?}", r);
+        assert_eq!(r[0].url, "https://example.com/one");
+        assert_eq!(r[0].title, "First Result");
+        assert!(r[0].snippet.contains("Snippet for the first"), "snip={}", r[0].snippet);
+        assert_eq!(r[1].url, "https://direct.example/two");
     }
 }

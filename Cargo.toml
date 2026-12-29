@@ -1,6 +1,6 @@
 [package]
 name = "termagent"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "From-scratch terminal browser built only for AI agents: no Chromium/WebKit, no JS, token-budgeted extraction"
 license = "MIT"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 # original code in src/, written for this project. No rendering engine.
 [dependencies]
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+flate2 = "1" # PDF stream decompression (already pulled in by ureq gzip)
 # libc is used only by the full-screen TUI (termios raw mode + winsize) on Unix.
 libc = "0.2"
 # NOTE: no `url` crate dependency -- URL parsing/resolution is hand-rolled
