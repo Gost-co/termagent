@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build (release)
+        run: cargo build --release
+      - name: Test (release)
+        run: cargo test --release
+      - name: Clippy (warnings allowed)
+        run: cargo clippy --release --all-targets
+      - name: Smoke test
+        run: |
+          ./target/release/termagent --version
+          ./target/release/termagent parse examples/testpage.html --json --outline-only >/dev/null
+          ./target/release/termagent bench examples/testpage.html

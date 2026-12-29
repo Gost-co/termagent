@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sample Article — TermAgent Test Page</title>
+<meta name="description" content="A test article used to verify termagent extraction.">
+<script>var tracker = "SHOULD_NOT_APPEAR";</script>
+<style>body { color: red; }</style>
+</head>
+<body>
+<header><nav>
+  <a href="/home">Home</a> <a href="/pricing">Pricing</a> <a href="/login">Log in</a>
+</nav></header>
+
+<main>
+<article>
+  <h1>Why agents need token budgets</h1>
+  <p>Raw HTML is mostly <strong>boilerplate</strong>: navigation, scripts, styles and
+     repeated menus. An agent that reads everything spends most of its context
+     noise. TermAgent strips that away and keeps the meaning.</p>
+  <p>See the <a href="https://example.com/tokens">token guide</a> and our
+     <a href="/pricing">pricing page</a> for details, or write to
+     <a href="mailto:team@example.com">team@example.com</a>.</p>
+
+  <h2>Benchmarks</h2>
+  <table>
+    <tr><th>Approach</th><th>Tokens</th><th>Notes</th></tr>
+    <tr><td>Raw HTML</td><td>12000</td><td>Everything</td></tr>
+    <tr><td>Extracted</td><td>900</td><td>Main content only</td></tr>
+  </table>
+
+  <h2>Try it</h2>
+  <ul>
+    <li>Fetch with <code>--outline-only</code> for recon</li>
+    <li>Fetch with <code>--max-tokens 800</code> for reading</li>
+    <li>Re-fetch with <code>--diff</code> to see only changes</li>
+  </ul>
+
+  <blockquote><p>Test summary: the quick brown fox jumps over the lazy dog, repeatedly.</p></blockquote>
+  <pre>fn hello() {
+    println!("world");
+}</pre>
+
+  <form action="/subscribe" method="get">
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email" placeholder="you@example.com">
+    <label>Plan
+      <select name="plan"><option value="free">Free</option><option value="pro" selected>Pro</option></select>
+    </label>
+    <input id="news" name="newsletter" type="checkbox" checked> Weekly newsletter
+    <button id="go" type="submit" name="via" value="button">Subscribe</button>
+  </form>
+</article>
+</main>
+
+<footer><p>Copyright nobody. This footer should be stripped.</p></footer>
+</body>
+</html>

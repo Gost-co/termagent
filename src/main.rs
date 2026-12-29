@@ -1,0 +1,1861 @@
+mod extract;
+mod tui;
+mod fetch;
+mod html;
+mod util;
+
+use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
+use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::net::TcpStream;
+use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
+
+const VERSION: &str = "1.1.0";
+const SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone)]
+struct FetchParams {
+    url: String,
+    format: String, // "" = auto, json | md | text | outline | links
+    max_tokens: Option<usize>,
+    chunk: Option<usize>, // 1-based
+    chunk_size: usize,
+    query: Option<String>,
+    section: Option<String>,
+    tables_only: bool,
+    compact: bool,
+    diff: bool,
+    full: bool,
+    links_only: bool,
+    outline_only: bool,
+    no_cache: bool,
+    ignore_robots: bool,
+    timeout: u64,
+    max_bytes: usize,
+    click: Option<String>,
+    fills: Vec<(String, String)>,
+    submit: Option<String>,
+    inline_links: bool,
+    include_images: bool,
+    cache_dir: Option<PathBuf>,
+    user_agent: Option<String>,
+    base: Option<String>,
+    depth: usize,
+    max_pages: usize,
+    any_host: bool,
+    fail_on_http_error: bool,
+}
+
+impl Default for FetchParams {
+    fn default() -> Self {
+        FetchParams {
+            url: String::new(),
+            format: String::new(),
+            max_tokens: None,
+            chunk: None,
+            chunk_size: 1000,
+            query: None,
+            section: None,
+            tables_only: false,
+            compact: false,
+            diff: false,
+            full: false,
+            links_only: false,
+            outline_only: false,
+            no_cache: false,
+            ignore_robots: false,
+            timeout: 20,
+            max_bytes: 8 * 1024 * 1024,
+            click: None,
+            fills: Vec::new(),
+            submit: None,
+            inline_links: false,
+            include_images: true,
+            cache_dir: None,
+            user_agent: None,
+            base: None,
+            depth: 1,
+            max_pages: 20,
+            any_host: false,
+            fail_on_http_error: false,
+        }
+    }
+}
+
+impl FetchParams {
+    fn fetch_opts(&self) -> FetchOpts {
+        FetchOpts {
+            timeout_secs: self.timeout,
+            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.1.0 (AI-agent terminal browser; no-js)".to_string()),
+            cache_dir: Some(self.cache_dir.clone().unwrap_or_else(default_cache_dir)),
+            no_cache: self.no_cache,
+            ignore_robots: self.ignore_robots,
+            max_bytes: self.max_bytes,
+        }
+    }
+    fn extract_opts(&self) -> ExtractOpts {
+        ExtractOpts { full: self.full, inline_links: self.inline_links, include_images: self.include_images }
+    }
+    fn resolved_format(&self) -> String {
+        if !self.format.is_empty() {
+            return self.format.clone();
+        }
+        if std::io::stdout().is_terminal() {
+            "md".to_string()
+        } else {
+            "json".to_string()
+        }
+    }
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}\n\n{}", e, SHORT_HELP);
+            std::process::exit(2);
+        }
+    };
+    let code = run(cli);
+    std::process::exit(code);
+}
+
+struct Cli {
+    cmd: String,
+    positional: Vec<String>,
+    params: FetchParams,
+    port: u16,
+    host: String,
+    base: Option<String>,
+    output: Option<String>,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut cli = Cli {
+        cmd: String::new(),
+        positional: Vec::new(),
+        params: FetchParams::default(),
+        port: 8787,
+        host: "127.0.0.1".to_string(),
+        base: None,
+        output: None,
+    };
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].clone();
+        let (flag, inline_val): (String, Option<String>) = if let Some((f, v)) = arg.split_once('=') {
+            if f.starts_with("--") {
+                (f.to_string(), Some(v.to_string()))
+            } else {
+                (arg.clone(), None)
+            }
+        } else {
+            (arg.clone(), None)
+        };
+        let take_val = |i: &mut usize, inline: &Option<String>, name: &str| -> Result<String, String> {
+            if let Some(v) = inline {
+                return Ok(v.clone());
+            }
+            if *i + 1 >= argv.len() {
+                return Err(format!("flag {} needs a value", name));
+            }
+            *i += 1;
+            Ok(argv[*i].clone())
+        };
+        match flag.as_str() {
+            "--json" => cli.params.format = "json".into(),
+            "--md" => cli.params.format = "md".into(),
+            "--text" => cli.params.format = "text".into(),
+            "--full" => cli.params.full = true,
+            "--links-only" => cli.params.links_only = true,
+            "--outline-only" => cli.params.outline_only = true,
+            "--no-cache" => cli.params.no_cache = true,
+            "--ignore-robots" => cli.params.ignore_robots = true,
+            "--diff" => cli.params.diff = true,
+            "--inline-links" => cli.params.inline_links = true,
+            "--no-inline-links" => cli.params.inline_links = false,
+            "--no-images" => cli.params.include_images = false,
+            "--any-host" => cli.params.any_host = true,
+            "--fail" => cli.params.fail_on_http_error = true,
+            "--help" | "-h" => {
+                cli.cmd = "help".into();
+            }
+            "--version" | "-V" => {
+                cli.cmd = "version".into();
+            }
+            "--format" => cli.params.format = take_val(&mut i, &inline_val, &flag)?,
+            "--max-tokens" | "--budget" => cli.params.max_tokens = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-tokens".to_string())?),
+            "--chunk" => cli.params.chunk = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk".to_string())?),
+            "--chunk-size" => cli.params.chunk_size = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk-size".to_string())?,
+            "--query" | "-q" => cli.params.query = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--section" => cli.params.section = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--tables-only" => cli.params.tables_only = true,
+            "--compact" => cli.params.compact = true,
+            "--timeout" => cli.params.timeout = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --timeout".to_string())?,
+            "--max-bytes" => cli.params.max_bytes = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-bytes".to_string())?,
+            "--click" => cli.params.click = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--submit" => cli.params.submit = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--fill" => {
+                let v = take_val(&mut i, &inline_val, &flag)?;
+                let (k, val) = v.split_once('=').ok_or_else(|| "--fill expects C<id>=<value>".to_string())?;
+                cli.params.fills.push((k.trim().to_string(), val.to_string()));
+            }
+            "--depth" => cli.params.depth = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --depth".to_string())?,
+            "--max-pages" => cli.params.max_pages = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-pages".to_string())?,
+            "--port" => cli.port = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --port".to_string())?,
+            "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
+            "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
+            "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--base" => {
+                let v = take_val(&mut i, &inline_val, &flag)?;
+                cli.base = Some(v.clone());
+                cli.params.base = Some(v);
+            }
+            "--output" | "-o" => cli.output = Some(take_val(&mut i, &inline_val, &flag)?),
+            _ => {
+                if flag.starts_with('-') && flag.len() > 1 {
+                    return Err(format!("unknown flag {}", flag));
+                }
+                cli.positional.push(arg);
+            }
+        }
+        i += 1;
+    }
+    // decide command
+    let known = ["fetch", "get", "open", "parse", "repl", "interactive", "crawl", "bench", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    if cli.cmd.is_empty() {
+        if let Some(first) = cli.positional.first() {
+            if known.contains(&first.as_str()) {
+                cli.cmd = cli.positional.remove(0);
+            } else {
+                cli.cmd = "fetch".into();
+            }
+        } else {
+            cli.cmd = "help".into();
+        }
+    }
+    if cli.cmd == "get" || cli.cmd == "open" {
+        cli.cmd = "fetch".into();
+    }
+    Ok(cli)
+}
+
+fn run(cli: Cli) -> i32 {
+    match cli.cmd.as_str() {
+        "help" => {
+            println!("{}", HELP);
+            0
+        }
+        "version" => {
+            println!("termagent {}", VERSION);
+            0
+        }
+        "cheatsheet" | "learn" => {
+            println!("{}", CHEATSHEET);
+            0
+        }
+        "fetch" => {
+            let mut params = cli.params.clone();
+            params.url = match cli.positional.first() {
+                Some(u) => u.clone(),
+                None => {
+                    eprintln!("error: fetch needs a URL\n\n{}", SHORT_HELP);
+                    return 2;
+                }
+            };
+            let want_fail = params.fail_on_http_error;
+            match execute_fetch(&params) {
+                Ok(out) => {
+                    let status_bad = want_fail && output_status_bad(&out, &params);
+                    if let Some(f) = &cli.output {
+                        if let Err(e) = std::fs::write(f, &out) {
+                            eprintln!("error writing {}: {}", f, e);
+                            return 1;
+                        }
+                    } else {
+                        print!("{}", out);
+                        if !out.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                    if status_bad {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => {
+                    print_error(&params, &e);
+                    1
+                }
+            }
+        }
+        "parse" => run_parse(&cli),
+        "repl" | "interactive" => run_repl(&cli),
+        "crawl" => run_crawl(&cli),
+        "bench" => run_bench(&cli),
+        "serve" => run_serve(&cli),
+        "view" | "tui" => {
+            let mut params = cli.params.clone();
+            if let Some(u) = cli.positional.first() {
+                params.url = u.clone();
+            }
+            if params.url.is_empty() {
+                eprintln!("error: view needs a URL\n\n{}", SHORT_HELP);
+                return 2;
+            }
+            tui::run(&params)
+        }
+        other => {
+            eprintln!("error: unknown command {}\n\n{}", other, SHORT_HELP);
+            2
+        }
+    }
+}
+
+fn output_status_bad(out: &str, params: &FetchParams) -> bool {
+    if params.resolved_format() != "json" {
+        return false;
+    }
+    if let Some(p) = out.find("\"status\":") {
+        let rest = &out[p + 9..];
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(code) = num.parse::<u32>() {
+            return code >= 400;
+        }
+    }
+    false
+}
+
+fn print_error(params: &FetchParams, e: &str) {
+    if params.resolved_format() == "json" {
+        println!(
+            "{{\"schema\":{},\"tool\":\"termagent\",\"url\":{},\"error\":{}}}",
+            SCHEMA,
+            json_str(&params.url),
+            json_str(e)
+        );
+    } else {
+        eprintln!("error: {}", e);
+    }
+}
+
+fn run_parse(cli: &Cli) -> i32 {
+    let mut params = cli.params.clone();
+    let path = cli.positional.first().cloned().unwrap_or_else(|| "-".to_string());
+    let html = if path == "-" {
+        let mut s = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+            eprintln!("error reading stdin: {}", e);
+            return 1;
+        }
+        s
+    } else {
+        match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading {}: {}", path, e);
+                return 1;
+            }
+        }
+    };
+    params.url = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+    let t0 = std::time::Instant::now();
+    let doc = html::parse(&html);
+    let page = extract::extract(&doc, &params.url, &params.extract_opts());
+    let res = FetchResult {
+        requested_url: params.url.clone(),
+        final_url: params.url.clone(),
+        status: 200,
+        content_type: "text/html".into(),
+        body: html,
+        from_cache: false,
+        elapsed_ms: t0.elapsed().as_millis(),
+        redirects: 0,
+    };
+    params.url = if path == "-" { "stdin".to_string() } else { path };
+    match render_output(&params, &res, &page, &[]) {
+        Ok(out) => {
+            print!("{}", out);
+            if !out.ends_with('\n') {
+                println!();
+            }
+            0
+        }
+        Err(e) => {
+            print_error(&params, &e);
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- core fetch+render
+
+fn is_probably_html(res: &FetchResult) -> bool {
+    let ct = res.content_type.to_ascii_lowercase();
+    if ct.contains("json") {
+        return false;
+    }
+    if ct.contains("html") || ct.contains("xhtml") {
+        return true;
+    }
+    let head: String = res.body.chars().take(4000).collect::<String>().to_ascii_lowercase();
+    head.contains("<html") || head.contains("<body") || head.contains("<!doctype") || head.contains("<p>") || head.contains("<div")
+}
+
+fn plain_page(body: &str) -> Page {
+    Page {
+        title: String::new(),
+        description: String::new(),
+        markdown: body.trim_end().to_string(),
+        plain: body.trim_end().to_string(),
+        outline: Vec::new(),
+        links: Vec::new(),
+        controls: Vec::new(),
+        main_tag: "raw-body".to_string(),
+        dropped_dup_lines: 0,
+        tables: 0,
+    }
+}
+
+fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
+    if is_probably_html(res) {
+        let doc = html::parse(&res.body);
+        extract::extract(&doc, &res.final_url, opts)
+    } else {
+        plain_page(&res.body)
+    }
+}
+
+fn fetch_page(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Request) -> Result<(FetchResult, Page), String> {
+    let res = fetch::fetch(agent, url, &params.fetch_opts(), req)?;
+    let page = page_from_result(&res, &params.extract_opts());
+    Ok((res, page))
+}
+
+/// Load a page from an http(s) URL **or** a local HTML file path.
+/// Returns (result, extracted page, history key). Local files are parsed
+/// offline; relative links resolve against params.base (default
+/// https://local.invalid/, mirroring `parse`); the TUI maps those back
+/// to sibling files when following links.
+pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Request) -> Result<(FetchResult, Page, String), String> {
+    let is_url_like = url.contains("://");
+    let lower = url.to_ascii_lowercase();
+    let looks_like_file = lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".shtml");
+    if !is_url_like && (std::path::Path::new(url).exists() || looks_like_file) {
+        let html = std::fs::read_to_string(url).map_err(|e| format!("error reading {}: {}", url, e))?;
+        let explicit_base = params.base.clone();
+        let base = explicit_base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+        let doc = html::parse(&html);
+        let page = extract::extract(&doc, &base, &params.extract_opts());
+        let res = FetchResult {
+            requested_url: base.clone(),
+            final_url: explicit_base.unwrap_or_else(|| url.to_string()),
+            status: 200,
+            content_type: "text/html".into(),
+            body: html,
+            from_cache: false,
+            elapsed_ms: 0,
+            redirects: 0,
+        };
+        return Ok((res, page, url.to_string()));
+    }
+    let (res, page) = fetch_page(agent, url, params, req)?;
+    Ok((res, page, url.to_string()))
+}
+
+fn build_form_submission(
+    page: &Page,
+    page_url: &str,
+    submit_id: &str,
+    fills: &HashMap<String, String>,
+) -> Result<(String, Request), String> {
+    let submit = page
+        .controls
+        .iter()
+        .find(|c| c.id == submit_id)
+        .ok_or_else(|| format!("unknown control ref {} (page has {} controls)", submit_id, page.controls.len()))?
+        .clone();
+    for id in fills.keys() {
+        if !page.controls.iter().any(|c| c.id == *id) {
+            return Err(format!("unknown control ref {} in --fill", id));
+        }
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for c in &page.controls {
+        // Group by owning <form> identity (form_index), not (action, method):
+        // two different forms may share both.
+        if c.form_index != submit.form_index {
+            continue;
+        }
+        if c.id == submit.id {
+            if !c.name.is_empty() {
+                pairs.push((c.name.clone(), fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone())));
+            }
+            continue;
+        }
+        if c.name.is_empty() {
+            continue;
+        }
+        if matches!(c.kind.as_str(), "submit" | "button" | "reset" | "image") {
+            continue;
+        }
+        if c.kind == "checkbox" || c.kind == "radio" {
+            if let Some(v) = fills.get(&c.id) {
+                // fill C3=false (or off/0/no) unchecks instead of sending a value
+                if !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0" | "no") {
+                    pairs.push((c.name.clone(), v.clone()));
+                }
+            } else if c.checked {
+                pairs.push((c.name.clone(), if c.value.is_empty() { "on".to_string() } else { c.value.clone() }));
+            }
+            continue;
+        }
+        let v = fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone());
+        pairs.push((c.name.clone(), v));
+    }
+    let encoded = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct_encode(k, true), pct_encode(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let action = submit.action.clone().unwrap_or_else(|| page_url.to_string());
+    let action = strip_fragment(&action);
+    if submit.method.eq_ignore_ascii_case("post") {
+        Ok((action, Request::post_form(encoded)))
+    } else {
+        let mut u = action;
+        if !encoded.is_empty() {
+            u.push(if u.contains('?') { '&' } else { '?' });
+            u.push_str(&encoded);
+        }
+        Ok((u, Request::get()))
+    }
+}
+
+fn execute_fetch(params: &FetchParams) -> Result<String, String> {
+    if params.click.is_some() && params.submit.is_some() {
+        return Err("bad request: specify only one of --click or --submit".to_string());
+    }
+    let agent = fetch::make_agent(params.timeout);
+    let mut notes: Vec<String> = Vec::new();
+    let mut working_url = params.url.clone();
+    let mut request = Request::get();
+
+    if params.click.is_some() || params.submit.is_some() {
+        let (res1, page1) = fetch_page(&agent, &params.url, params, &Request::get())?;
+        if let Some(submit_id) = &params.submit {
+            let fills: HashMap<String, String> = params.fills.iter().cloned().collect();
+            let (url2, req2) = build_form_submission(&page1, &res1.final_url, submit_id, &fills)?;
+            notes.push(format!("submitted {} -> {}", submit_id, url2));
+            working_url = url2;
+            request = req2;
+        } else if let Some(click_id) = &params.click {
+            let link = page1
+                .links
+                .iter()
+                .find(|l| l.id == *click_id)
+                .ok_or_else(|| format!("unknown link ref {} (page has {} links)", click_id, page1.links.len()))?;
+            notes.push(format!("clicked {} -> {}", click_id, link.url));
+            working_url = link.url.clone();
+        }
+    }
+
+    let (res, page) = fetch_page(&agent, &working_url, params, &request)?;
+    render_output(params, &res, &page, &notes)
+}
+
+pub(crate) fn refs_in_text(text: &str, page: &Page) -> Vec<extract::LinkRef> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<extract::LinkRef> = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < b.len() {
+        if b[i] == b'[' && b[i + 1] == b'L' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < b.len() && b[j] == b']' {
+                let id = &text[i + 1..j];
+                if seen.insert(id) {
+                    if let Some(l) = page.links.iter().find(|l| l.id == id) {
+                        out.push(l.clone());
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn diff_snapshot_path(params: &FetchParams, final_url: &str) -> Option<PathBuf> {
+    if params.no_cache {
+        return None;
+    }
+    let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir).join("diff");
+    let flavor = if params.resolved_format() == "text" { "text" } else { "md" };
+    let key = format!("{}\n{}\n{}", final_url, flavor, params.section.as_deref().unwrap_or(""));
+    Some(dir.join(format!("{}.md", fnv_hex(&key))))
+}
+
+fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[String]) -> Result<String, String> {
+    let format = params.resolved_format();
+    let source: &str = if format == "text" { &page.plain } else { &page.markdown };
+
+    let mut kind = "full".to_string();
+    let content: Option<String>;
+    let mut truncated = false;
+    let mut matches: Option<usize> = None;
+    let mut changed: Option<bool> = None;
+    let mut chunk_used: Option<usize> = None;
+
+    // Optional --section slicing happens before every other mode (query /
+    // diff / chunk / budget / tables then operate on the section only).
+    let mut section_found = true;
+    let working_owned: String;
+    let working: &str = match &params.section {
+        Some(sec) => match extract::slice_section(source, sec) {
+            Some(s) => {
+                working_owned = s;
+                &working_owned
+            }
+            None => {
+                section_found = false;
+                let heads: Vec<String> = page
+                    .outline
+                    .iter()
+                    .take(30)
+                    .map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text))
+                    .collect();
+                working_owned = if heads.is_empty() {
+                    format!("section {:?} not found (page has no headings)", sec)
+                } else {
+                    format!("section {:?} not found. Available headings:\n{}", sec, heads.join("\n"))
+                };
+                &working_owned
+            }
+        },
+        None => source,
+    };
+
+    // Chunk count without building the chunks (built only for chunk/budget).
+    let mut total_chunks = extract::count_chunks(working, params.chunk_size);
+
+    if params.section.is_some() && !section_found {
+        kind = "section".into();
+        content = Some(working.to_string());
+    } else if params.links_only || format == "links" {
+        kind = "links".into();
+        content = None;
+    } else if params.outline_only || format == "outline" {
+        kind = "outline".into();
+        if params.section.is_some() {
+            let mut in_fence = false;
+            let mut lines: Vec<String> = Vec::new();
+            for l in working.lines() {
+                if l.starts_with("```") {
+                    in_fence = !in_fence;
+                } else if !in_fence && l.starts_with('#') {
+                    lines.push(l.to_string());
+                }
+            }
+            content = Some(lines.join("\n"));
+        } else {
+            let lines: Vec<String> = page.outline.iter().map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text)).collect();
+            content = Some(lines.join("\n"));
+        }
+    } else if params.tables_only {
+        let tbl = extract::table_lines(working);
+        if let Some(q) = &params.query {
+            kind = "find".into();
+            let (ex, n) = find_excerpts(&tbl, q);
+            matches = Some(n);
+            content = Some(if n == 0 { format!("no matches for {:?}", q) } else { ex.trim_end().to_string() });
+        } else {
+            kind = "tables".into();
+            content = Some(if tbl.is_empty() { "(no tables on this page)".to_string() } else { tbl });
+        }
+    } else if let Some(q) = &params.query {
+        kind = "find".into();
+        let (ex, n) = find_excerpts(working, q);
+        matches = Some(n);
+        content = Some(if n == 0 { format!("no matches for {:?}", q) } else { ex.trim_end().to_string() });
+    } else if params.diff {
+        kind = "diff".into();
+        match diff_snapshot_path(params, &res.final_url) {
+            Some(path) => {
+                let old = std::fs::read_to_string(&path).ok();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, working);
+                match old {
+                    None => content = Some("no previous snapshot stored (this fetch primes the next --diff)\n".to_string()),
+                    Some(old_text) => {
+                        let d = diff_texts(&old_text, working);
+                        changed = Some(d != "no changes\n");
+                        content = Some(d);
+                    }
+                }
+            }
+            None => content = Some("diff disabled by --no-cache (no snapshot store)\n".to_string()),
+        }
+    } else if let Some(n) = params.chunk {
+        kind = "chunk".into();
+        let chunks = chunk_markdown(working, params.chunk_size);
+        total_chunks = chunks.len();
+        if n == 0 || n > total_chunks {
+            return Err(format!("bad request: chunk {} out of range (page has {} chunks of ~{} tokens)", n, total_chunks, params.chunk_size));
+        }
+        chunk_used = Some(n);
+        content = Some(chunks[n - 1].clone());
+        truncated = total_chunks > 1;
+    } else if let Some(budget) = params.max_tokens {
+        kind = "budget".into();
+        let chunks = chunk_markdown(working, params.chunk_size);
+        total_chunks = chunks.len();
+        let mut picked: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for (idx, c) in chunks.iter().enumerate() {
+            let t = est_tokens(c);
+            if idx > 0 && used + t > budget {
+                truncated = true;
+                break;
+            }
+            used += t;
+            picked.push(c.clone());
+            if idx + 1 < chunks.len() && used >= budget {
+                truncated = true;
+                break;
+            }
+        }
+        let mut joined = picked.join("\n\n");
+        if est_tokens(&joined) > budget && budget > 0 {
+            let max_chars = budget.saturating_mul(4);
+            joined = joined.chars().take(max_chars).collect();
+            truncated = true;
+        }
+        content = Some(joined);
+    } else {
+        if params.section.is_some() {
+            kind = "section".into();
+        }
+        content = Some(working.to_string());
+    }
+
+    let full_est = est_tokens(source);
+    let raw_est = est_tokens(&res.body);
+    let saved_pct = if raw_est > 0 && raw_est > full_est {
+        (100 * (raw_est - full_est)) / raw_est
+    } else {
+        0
+    };
+
+    if format == "json" {
+        let content_json = match &content {
+            Some(c) => json_str(c),
+            None => "null".to_string(),
+        };
+        let outline_items: Vec<extract::OutlineItem> = match kind.as_str() {
+            "links" => Vec::new(),
+            "find" | "chunk" | "budget" | "section" | "tables" => match &content {
+                Some(c) => c
+                    .lines()
+                    .filter(|l| l.starts_with('#'))
+                    .map(|l| {
+                        let level = l.chars().take_while(|ch| *ch == '#').count() as u8;
+                        extract::OutlineItem { level, text: l[level as usize..].trim().to_string() }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
+            _ => page.outline.clone(),
+        };
+        let outline_json: Vec<String> = outline_items
+            .iter()
+            .map(|o| format!("{{\"level\":{},\"text\":{}}}", o.level, json_str(&o.text)))
+            .collect();
+        // Token discipline: in recon/chunk/find/section/tables modes only ship
+        // the refs actually used by the returned content (full-table sizes are
+        // in links_in_page / controls_in_page).
+        let effective_links: Vec<extract::LinkRef> = match kind.as_str() {
+            "outline" => Vec::new(),
+            "links" if params.section.is_some() => refs_in_text(working, page),
+            "find" | "chunk" | "budget" | "section" | "tables" => match &content {
+                Some(c) => refs_in_text(c, page),
+                None => Vec::new(),
+            },
+            _ => page.links.clone(),
+        };
+        let links_json: Vec<String> = effective_links
+            .iter()
+            .map(|l| format!("{{\"id\":{},\"text\":{},\"url\":{}}}", json_str(&l.id), json_str(&l.text), json_str(&l.url)))
+            .collect();
+        let controls_empty = matches!(kind.as_str(), "outline" | "links" | "find" | "tables");
+        let controls_json: Vec<String> = if controls_empty {
+            Vec::new()
+        } else {
+            page.controls
+                .iter()
+                .map(|c| {
+                    let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
+                    // Hidden control values (e.g. CSRF tokens) stay in the
+                    // Page for submission building but are never printed.
+                    let shown_value = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
+                    format!(
+                        "{{\"id\":{},\"kind\":{},\"name\":{},\"label\":{},\"value\":{},\"checked\":{},\"options\":[{}],\"method\":{},\"action\":{},\"form\":{}}}",
+                        json_str(&c.id),
+                        json_str(&c.kind),
+                        json_str(&c.name),
+                        json_str(&c.label),
+                        json_str(shown_value),
+                        c.checked,
+                        opts.join(","),
+                        json_str(&c.method),
+                        match &c.action {
+                            Some(a) => json_str(a),
+                            None => "null".to_string(),
+                        },
+                        match c.form_index {
+                            Some(i) => i.to_string(),
+                            None => "null".to_string(),
+                        }
+                    )
+                })
+                .collect()
+        };
+        let notes_json: Vec<String> = notes.iter().map(|n| json_str(n)).collect();
+        let est = content.as_ref().map(|c| est_tokens(c)).unwrap_or(0);
+        let mut hints: Vec<String> = Vec::new();
+        if total_chunks > 1 && chunk_used.is_none() && params.query.is_none() && !params.diff && !matches!(kind.as_str(), "outline" | "links" | "find" | "tables") {
+            hints.push(format!("read in pages: --chunk 1..{} ({} tokens each)", total_chunks, params.chunk_size));
+        }
+        if params.max_tokens.is_none() && params.chunk.is_none() && full_est > 4000 {
+            hints.push("large page: use --max-tokens or --query to spend fewer tokens".to_string());
+        }
+        let mut s = String::new();
+        s.push_str("{\n");
+        s.push_str(&format!("\"schema\":{},\"tool\":\"termagent\",\n", SCHEMA));
+        s.push_str(&format!("\"url\":{},\"final_url\":{},\"status\":{},\n", json_str(&params.url), json_str(&res.final_url), res.status));
+        s.push_str(&format!("\"title\":{},\"description\":{},\"content_type\":{},\n", json_str(&page.title), json_str(&page.description), json_str(&res.content_type)));
+        s.push_str(&format!("\"format\":{},\"kind\":{},\n", json_str(&format), json_str(&kind)));
+        s.push_str(&format!(
+            "\"est_tokens\":{},\"full_est_tokens\":{},\"raw_est_tokens\":{},\"saved_pct\":{},\n",
+            est, full_est, raw_est, saved_pct
+        ));
+        s.push_str(&format!("\"bytes\":{},\"ms\":{},\"from_cache\":{},\"redirects\":{},\n", res.body.len(), res.elapsed_ms, res.from_cache, res.redirects));
+        s.push_str(&format!(
+            "\"chunks\":{},\"chunk\":{},\"chunk_size\":{},\"truncated\":{},\n",
+            total_chunks,
+            match chunk_used {
+                Some(n) => n.to_string(),
+                None => "null".to_string(),
+            },
+            params.chunk_size,
+            truncated
+        ));
+        if let Some(m) = matches {
+            s.push_str(&format!("\"matches\":{},\n", m));
+        }
+        if let Some(ch) = changed {
+            s.push_str(&format!("\"changed\":{},\n", ch));
+        }
+        if let Some(sec) = &params.section {
+            s.push_str(&format!("\"section\":{},\"section_found\":{},\n", json_str(sec), section_found));
+        }
+        s.push_str(&format!("\"main\":{},\n", json_str(&page.main_tag)));
+        s.push_str(&format!("\"dropped_dup_lines\":{},\"tables\":{},\n", page.dropped_dup_lines, page.tables));
+        s.push_str(&format!("\"outline\":[{}],\n", outline_json.join(",")));
+        s.push_str(&format!("\"links\":[{}],\n", links_json.join(",")));
+        s.push_str(&format!("\"controls\":[{}],\n", controls_json.join(",")));
+        s.push_str(&format!("\"links_in_page\":{},\"controls_in_page\":{},\n", page.links.len(), page.controls.len()));
+        if !notes.is_empty() {
+            s.push_str(&format!("\"interactions\":[{}],\n", notes_json.join(",")));
+        }
+        if !hints.is_empty() {
+            let hj: Vec<String> = hints.iter().map(|h| json_str(h)).collect();
+            s.push_str(&format!("\"hints\":[{}],\n", hj.join(",")));
+        }
+        s.push_str(&format!("\"content\":{}\n", content_json));
+        s.push_str("}\n");
+        if params.compact {
+            // Structural newlines only: content is already JSON-escaped, so
+            // removing real '\n' bytes cannot corrupt string values.
+            return Ok(s.replace('\n', ""));
+        }
+        return Ok(s);
+    }
+
+    // md / text / outline / links rendering
+    let mut out = String::new();
+    if format == "md" {
+        if !page.title.is_empty() {
+            out.push_str(&format!("# {}\n", page.title.trim()));
+        }
+        out.push_str(&format!("{}\n\n", res.final_url));
+    } else if format == "text" {
+        if !page.title.is_empty() {
+            out.push_str(&format!("{}\n{}\n\n", page.title.trim(), res.final_url));
+        }
+    }
+    match &content {
+        None => {
+            // links only (or links within --section)
+            let print_links: Vec<extract::LinkRef> = if params.section.is_some() {
+                refs_in_text(working, page)
+            } else {
+                page.links.clone()
+            };
+            for l in &print_links {
+                let t = if l.text.is_empty() { l.url.clone() } else { l.text.clone() };
+                out.push_str(&format!("{} {} <{}>\n", l.id, t, l.url));
+            }
+        }
+        Some(c) => {
+            out.push_str(c);
+            if !c.ends_with('\n') {
+                out.push('\n');
+            }
+            if truncated && kind == "budget" {
+                out.push_str(&format!("\n[truncated at ~{} tokens; {} chunks total — fetch --chunk N for the rest]\n", params.max_tokens.unwrap_or(0), total_chunks));
+            }
+            if format == "md" && kind != "links" {
+                let refs = refs_in_text(c, page);
+                if !refs.is_empty() {
+                    out.push_str("\nRefs:\n");
+                    for l in &refs {
+                        out.push_str(&format!("{} <{}>\n", l.id, l.url));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- repl
+
+fn run_repl(cli: &Cli) -> i32 {
+    let mut params = cli.params.clone();
+    if params.format.is_empty() || params.format == "json" {
+        params.format = "md".to_string();
+    }
+    let agent = fetch::make_agent(params.timeout);
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut reader = BufReader::new(stdin);
+
+    let mut history: Vec<String> = Vec::new();
+    let mut hist_pos: usize = 0; // index of current in history (len = past end)
+    let mut current: Option<(FetchResult, Page, String)> = None; // res, page, url
+    let mut fills: HashMap<String, String> = HashMap::new();
+
+    let open = |agent: &ureq::Agent, url: &str, p: &FetchParams, current: &mut Option<(FetchResult, Page, String)>, history: &mut Vec<String>, hist_pos: &mut usize, push: bool| {
+        match fetch_page(agent, url, p, &Request::get()) {
+            Ok((res, page)) => {
+                let render_p = p.clone();
+                match render_output(&render_p, &res, &page, &[]) {
+                    Ok(out) => {
+                        print!("{}", out);
+                        if !out.ends_with('\n') {
+                            println!();
+                        }
+                        if push {
+                            history.truncate(*hist_pos);
+                            history.push(url.to_string());
+                            *hist_pos = history.len();
+                        }
+                        *current = Some((res, page, url.to_string()));
+                    }
+                    Err(e) => println!("error: {}", e),
+                }
+            }
+            Err(e) => println!("error: {}", e),
+        }
+    };
+
+    if let Some(u) = cli.positional.first() {
+        open(&agent, u, &params, &mut current, &mut history, &mut hist_pos, true);
+    }
+
+    loop {
+        if interactive {
+            print!("termagent> ");
+            let _ = std::io::stdout().flush();
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        let (cmd, rest) = match line.find(' ') {
+            Some(i) => (line[..i].to_string(), line[i + 1..].trim().to_string()),
+            None => (line.clone(), String::new()),
+        };
+        match cmd.as_str() {
+            "quit" | "exit" | "q" => break,
+            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | help | quit"),
+            "open" | "goto" => {
+                if rest.is_empty() {
+                    println!("usage: open <url>");
+                } else {
+                    fills.clear();
+                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                }
+            }
+            "reload" => {
+                if let Some((_, _, u)) = current.clone() {
+                    let u = u.clone();
+                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "back" => {
+                if hist_pos > 1 {
+                    hist_pos -= 1;
+                    let u = history[hist_pos - 1].clone();
+                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                } else {
+                    println!("no back entry");
+                }
+            }
+            "forward" => {
+                if hist_pos < history.len() {
+                    let u = history[hist_pos].clone();
+                    hist_pos += 1;
+                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                } else {
+                    println!("no forward entry");
+                }
+            }
+            "text" | "md" | "json" | "outline" | "links" => {
+                if let Some((res, page, _)) = &current {
+                    let mut p = params.clone();
+                    p.format = if cmd == "text" { "text".into() } else if cmd == "json" { "json".into() } else if cmd == "outline" { "outline".into() } else if cmd == "links" { "links".into() } else { "md".into() };
+                    p.url = res.final_url.clone();
+                    match render_output(&p, res, page, &[]) {
+                        Ok(out) => print!("{}", out),
+                        Err(e) => println!("error: {}", e),
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "controls" => {
+                if let Some((_, page, _)) = &current {
+                    for c in &page.controls {
+                        println!("{} [{}] name={} label={:?} value={:?} {}", c.id, c.kind, c.name, c.label, if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() }, if c.checked { "checked" } else { "" });
+                    }
+                    if page.controls.is_empty() {
+                        println!("(no controls)");
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "chunk" => {
+                if let Some((res, page, _)) = &current {
+                    let mut p = params.clone();
+                    p.format = "md".into();
+                    p.url = res.final_url.clone();
+                    p.chunk = rest.trim().parse::<usize>().ok();
+                    if p.chunk.is_none() {
+                        println!("usage: chunk <n>");
+                    } else {
+                        match render_output(&p, res, page, &[]) {
+                            Ok(out) => print!("{}", out),
+                            Err(e) => println!("error: {}", e),
+                        }
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "find" => {
+                if let Some((res, page, _)) = &current {
+                    let mut p = params.clone();
+                    p.format = "md".into();
+                    p.url = res.final_url.clone();
+                    p.query = Some(rest.clone());
+                    match render_output(&p, res, page, &[]) {
+                        Ok(out) => print!("{}", out),
+                        Err(e) => println!("error: {}", e),
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "section" => {
+                if let Some((res, page, _)) = &current {
+                    let mut p = params.clone();
+                    p.format = "md".into();
+                    p.url = res.final_url.clone();
+                    p.section = Some(rest.clone());
+                    match render_output(&p, res, page, &[]) {
+                        Ok(out) => print!("{}", out),
+                        Err(e) => println!("error: {}", e),
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "tables" => {
+                if let Some((res, page, _)) = &current {
+                    let mut p = params.clone();
+                    p.format = "md".into();
+                    p.url = res.final_url.clone();
+                    p.tables_only = true;
+                    match render_output(&p, res, page, &[]) {
+                        Ok(out) => print!("{}", out),
+                        Err(e) => println!("error: {}", e),
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "view" => {
+                let start_opt = current.as_ref().map(|(_, _, u)| u.clone());
+                match start_opt {
+                    Some(start) => {
+                        if let Some((r2, p2, url2)) = tui::run_with_agent(&agent, &params, &start) {
+                            history.truncate(hist_pos);
+                            history.push(url2.clone());
+                            hist_pos = history.len();
+                            current = Some((r2, p2, url2));
+                        }
+                    }
+                    None => println!("nothing open"),
+                }
+            }
+            "click" => {
+                if let Some((_, page, _)) = &current {
+                    if let Some(link) = page.links.iter().find(|l| l.id == rest.trim()).cloned() {
+                        fills.clear();
+                        open(&agent, &link.url, &params, &mut current, &mut history, &mut hist_pos, true);
+                    } else {
+                        println!("unknown link ref {}", rest);
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "fill" => {
+                let mut parts = rest.splitn(2, ' ');
+                let id = parts.next().unwrap_or("").trim().to_string();
+                let val = parts.next().unwrap_or("").to_string();
+                if id.starts_with('C') {
+                    fills.insert(id, val);
+                    println!("filled");
+                } else {
+                    println!("usage: fill <C#> <value>");
+                }
+            }
+            "submit" => {
+                if let Some((res, page, u)) = current.clone() {
+                    match build_form_submission(&page, &res.final_url, rest.trim(), &fills) {
+                        Ok((url2, req2)) => {
+                            let _ = u;
+                            match fetch_page(&agent, &url2, &params, &req2) {
+                                Ok((r2, p2)) => {
+                                    let rp = params.clone();
+                                    match render_output(&rp, &r2, &p2, &[format!("submitted {}", rest.trim())]) {
+                                        Ok(out) => print!("{}", out),
+                                        Err(e) => println!("error: {}", e),
+                                    }
+                                    history.truncate(hist_pos);
+                                    history.push(url2.clone());
+                                    hist_pos = history.len();
+                                    current = Some((r2, p2, url2));
+                                }
+                                Err(e) => println!("error: {}", e),
+                            }
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
+                } else {
+                    println!("nothing open");
+                }
+            }
+            "parse" => {
+                let html = match std::fs::read_to_string(&rest) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!("error: {}", e);
+                        continue;
+                    }
+                };
+                let doc = html::parse(&html);
+                let page = extract::extract(&doc, "https://local.invalid/", &params.extract_opts());
+                let res = FetchResult {
+                    requested_url: "https://local.invalid/".into(),
+                    final_url: "https://local.invalid/".into(),
+                    status: 200,
+                    content_type: "text/html".into(),
+                    body: html,
+                    from_cache: false,
+                    elapsed_ms: 0,
+                    redirects: 0,
+                };
+                match render_output(&params, &res, &page, &[]) {
+                    Ok(out) => print!("{}", out),
+                    Err(e) => println!("error: {}", e),
+                }
+                current = Some((res, page, "https://local.invalid/".into()));
+            }
+            "cache-clear" => {
+                let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
+                let n = fetch::clear_cache(&dir);
+                println!("cleared {} cache files", n);
+            }
+            other => println!("unknown command: {} (try help)", other),
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- crawl
+
+struct CrawlItem {
+    url: String,
+    final_url: String,
+    status: u16,
+    title: String,
+    est_tokens: usize,
+    outline: Vec<extract::OutlineItem>,
+    links: Vec<String>,
+    error: Option<String>,
+}
+
+fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem {
+    match fetch::fetch(agent, url, &params.fetch_opts(), &Request::get()) {
+        Ok(res) => {
+            let (page, links) = if is_probably_html(&res) {
+                let doc = html::parse(&res.body);
+                let main_page = extract::extract(&doc, &res.final_url, &params.extract_opts());
+                // Discovery walks every anchor in the document (nav/header
+                // included) so the site map sees hub pages; the reported
+                // tokens/outline stay main-content only.
+                let links = extract::all_anchor_hrefs(&doc, &res.final_url);
+                (main_page, links)
+            } else {
+                (plain_page(&res.body), Vec::new())
+            };
+            CrawlItem {
+                url: url.to_string(),
+                final_url: res.final_url.clone(),
+                status: res.status,
+                title: page.title.clone(),
+                est_tokens: est_tokens(&page.markdown),
+                outline: page.outline.iter().take(6).cloned().collect(),
+                links,
+                error: None,
+            }
+        }
+        Err(e) => CrawlItem {
+            url: url.to_string(),
+            final_url: String::new(),
+            status: 0,
+            title: String::new(),
+            est_tokens: 0,
+            outline: Vec::new(),
+            links: Vec::new(),
+            error: Some(e),
+        },
+    }
+}
+
+fn run_crawl(cli: &Cli) -> i32 {
+    let seed = match cli.positional.first() {
+        Some(u) => u.clone(),
+        None => {
+            eprintln!("error: crawl needs a URL");
+            return 2;
+        }
+    };
+    let params = cli.params.clone();
+    let seed_origin = origin_of(&seed);
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(strip_fragment(&seed));
+    let mut level: Vec<String> = vec![strip_fragment(&seed)];
+    let mut budget: usize = params.max_pages;
+
+    for _depth in 0..=params.depth {
+        if level.is_empty() || budget == 0 {
+            break;
+        }
+        let this_level: Vec<String> = level.into_iter().take(budget).collect();
+        budget -= this_level.len();
+
+        // Bounded parallelism: at most 8 workers per level, each with ONE
+        // pooled agent reused across its shard (was: one thread + one agent
+        // per URL). Results are re-ordered to input order for stable output.
+        const WORKERS: usize = 8;
+        let worker_count = this_level.len().min(WORKERS).max(1);
+        let mut shards: Vec<Vec<(usize, String)>> = vec![Vec::new(); worker_count];
+        for (idx, u) in this_level.iter().enumerate() {
+            shards[idx % worker_count].push((idx, u.clone()));
+        }
+        let mut indexed: Vec<(usize, CrawlItem)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for shard in shards {
+                if shard.is_empty() {
+                    continue;
+                }
+                let p = params.clone();
+                handles.push(scope.spawn(move || {
+                    let agent = fetch::make_agent(p.timeout);
+                    shard.iter().map(|(idx, u)| (*idx, crawl_item(&agent, &p, u))).collect::<Vec<_>>()
+                }));
+            }
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let results: Vec<CrawlItem> = indexed.into_iter().map(|(_, item)| item).collect();
+
+        let mut next: Vec<String> = Vec::new();
+        for item in &results {
+            let outline_json: Vec<String> = item.outline.iter().map(|o| format!("{{\"level\":{},\"text\":{}}}", o.level, json_str(&o.text))).collect();
+            match &item.error {
+                Some(e) => println!("{{\"url\":{},\"error\":{}}}", json_str(&item.url), json_str(e)),
+                None => println!(
+                    "{{\"url\":{},\"final_url\":{},\"status\":{},\"title\":{},\"est_tokens\":{},\"links\":{},\"outline\":[{}]}}",
+                    json_str(&item.url),
+                    json_str(&item.final_url),
+                    item.status,
+                    json_str(&item.title),
+                    item.est_tokens,
+                    item.links.len(),
+                    outline_json.join(",")
+                ),
+            }
+            for l in &item.links {
+                if visited.insert(l.clone()) {
+                    if params.any_host || origin_of(l) == seed_origin {
+                        next.push(l.clone());
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    0
+}
+
+// ---------------------------------------------------------------- bench
+
+fn run_bench(cli: &Cli) -> i32 {
+    if cli.positional.is_empty() {
+        eprintln!("error: bench needs URLs or files");
+        return 2;
+    }
+    let params = cli.params.clone();
+    let agent = fetch::make_agent(params.timeout);
+    let json = params.resolved_format() == "json";
+    for target in &cli.positional {
+        let t0 = std::time::Instant::now();
+        let (body, final_url, from_cache) = if PathBuf::from(target).exists() {
+            match std::fs::read_to_string(target) {
+                Ok(s) => (s, target.clone(), false),
+                Err(e) => {
+                    eprintln!("{}: error {}", target, e);
+                    continue;
+                }
+            }
+        } else {
+            let mut p = params.clone();
+            p.no_cache = true;
+            match fetch::fetch(&agent, target, &p.fetch_opts(), &Request::get()) {
+                Ok(r) => {
+                    let fc = r.from_cache;
+                    let fu = r.final_url.clone();
+                    (r.body, fu, fc)
+                }
+                Err(e) => {
+                    eprintln!("{}: error {}", target, e);
+                    continue;
+                }
+            }
+        };
+        let doc = html::parse(&body);
+        let page = extract::extract(&doc, &final_url, &params.extract_opts());
+        let ms = t0.elapsed().as_micros() as f64 / 1000.0;
+        let raw_t = est_tokens(&body);
+        let out_t = est_tokens(&page.markdown);
+        let saved = if raw_t > 0 && raw_t > out_t { (100 * (raw_t - out_t)) / raw_t } else { 0 };
+        if json {
+            println!(
+                "{{\"url\":{},\"ms\":{:.3},\"bytes\":{},\"raw_est_tokens\":{},\"content_est_tokens\":{},\"saved_pct\":{},\"from_cache\":{},\"title\":{}}}",
+                json_str(target),
+                ms,
+                body.len(),
+                raw_t,
+                out_t,
+                saved,
+                from_cache,
+                json_str(&page.title)
+            );
+        } else {
+            println!(
+                "{:<60} {:>8.3} ms  raw {:>7} tok -> content {:>7} tok  saved {}%  {}",
+                target, ms, raw_t, out_t, saved, page.title
+            );
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- serve
+
+fn parse_query(qs: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        m.insert(pct_decode(k), pct_decode(v));
+    }
+    m
+}
+
+fn query_flag(q: &HashMap<String, String>, key: &str) -> bool {
+    match q.get(key) {
+        None => false,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
+    }
+}
+
+fn query_usize(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
+    match q.get(key) {
+        None => Ok(None),
+        Some(v) => v.trim().parse::<usize>().map(Some).map_err(|_| format!("bad request: {} must be a non-negative integer", key)),
+    }
+}
+
+fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<FetchParams, String> {
+    let mut p = base.clone();
+    if let Some(u) = q.get("url") {
+        p.url = u.clone();
+    }
+    if let Some(f) = q.get("format") {
+        p.format = f.clone();
+    } else if p.format.is_empty() {
+        p.format = "json".into();
+    }
+    p.max_tokens = query_usize(q, "max_tokens")?;
+    p.chunk = query_usize(q, "chunk")?;
+    if let Some(n) = query_usize(q, "chunk_size")? {
+        p.chunk_size = n;
+    }
+    if let Some(n) = query_usize(q, "timeout")? {
+        p.timeout = n as u64;
+    }
+    if let Some(n) = query_usize(q, "max_bytes")? {
+        p.max_bytes = n;
+    }
+    if let Some(v) = q.get("query") {
+        p.query = Some(v.clone());
+    }
+    if let Some(v) = q.get("section") {
+        p.section = Some(v.clone());
+    }
+    p.tables_only = query_flag(q, "tables_only");
+    p.compact = query_flag(q, "compact");
+    p.diff = query_flag(q, "diff");
+    p.full = query_flag(q, "full");
+    p.links_only = query_flag(q, "links_only");
+    p.outline_only = query_flag(q, "outline_only");
+    p.no_cache = query_flag(q, "no_cache");
+    p.ignore_robots = query_flag(q, "ignore_robots");
+    p.inline_links = query_flag(q, "inline_links");
+    if query_flag(q, "no_images") {
+        p.include_images = false;
+    }
+    if let Some(v) = q.get("click") {
+        p.click = Some(v.clone());
+    }
+    if let Some(v) = q.get("submit") {
+        p.submit = Some(v.clone());
+    }
+    if let Some(v) = q.get("fill") {
+        // fill=C1:value,C2:value (comma separated, colon split)
+        for pair in v.split(',') {
+            if let Some((k, val)) = pair.split_once(':') {
+                p.fills.push((k.trim().to_string(), val.to_string()));
+            }
+        }
+    }
+    // JSON-body fills arrive as fill__<ref> keys (see handle_client)
+    for (k, v) in q {
+        if let Some(id) = k.strip_prefix("fill__") {
+            p.fills.push((id.to_string(), v.clone()));
+        }
+    }
+    Ok(p)
+}
+
+// ------------------------------------------------------------ minimal JSON body reading (for POST /fetch)
+
+/// Parse a JSON string starting at the opening quote in `s`.
+/// Returns (value, byte index just past the closing quote).
+fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                let e = *b.get(i + 1)?;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = s.get(i + 2..i + 6)?;
+                        let mut code = u32::from_str_radix(hex, 16).ok()?;
+                        i += 6;
+                        // surrogate pair?
+                        if (0xD800..0xDC00).contains(&code) {
+                            let pair = s.get(i..i + 6).filter(|p| p.starts_with("\\u")).and_then(|p| u32::from_str_radix(&p[2..], 16).ok());
+                            if let Some(low) = pair.filter(|l| (0xDC00..0xE000).contains(l)) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                i += 6;
+                            } else {
+                                code = 0xFFFD;
+                            }
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        continue;
+                    }
+                    _ => return None,
+                }
+                i += 2;
+            }
+            _ => {
+                let ch_len = util::utf8_len(b[i]);
+                let end = (i + ch_len).min(b.len());
+                out.push_str(&s[i..end]);
+                i = end;
+            }
+        }
+    }
+    None
+}
+
+fn json_value_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let start = body.find(&pat)?;
+    let rest = &body[start + pat.len()..];
+    let colon = rest.find(':')?;
+    Some(rest[colon + 1..].trim_start())
+}
+
+fn json_string_value(body: &str, key: &str) -> Option<String> {
+    let rest = json_value_str(body, key)?;
+    parse_json_string_at(rest).map(|(v, _)| v)
+}
+
+fn json_number_value(body: &str, key: &str) -> Option<String> {
+    let rest = json_value_str(body, key)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn json_bool_value(body: &str, key: &str) -> Option<String> {
+    let rest = json_value_str(body, key)?;
+    if rest.starts_with("true") {
+        Some("true".to_string())
+    } else if rest.starts_with("false") {
+        Some("false".to_string())
+    } else {
+        None
+    }
+}
+
+fn json_object_pairs(body: &str, key: &str) -> Option<Vec<(String, String)>> {
+    let rest = json_value_str(body, key)?;
+    let mut s = rest;
+    s = s.strip_prefix('{')?;
+    let mut pairs = Vec::new();
+    loop {
+        s = s.trim_start().trim_start_matches(',');
+        let s_trim = s.trim_start();
+        if s_trim.starts_with('}') {
+            break;
+        }
+        s = s_trim;
+        let (k, n1) = parse_json_string_at(s)?;
+        let after_key = s[n1..].trim_start();
+        let after_colon = after_key.strip_prefix(':')?.trim_start();
+        let (v, n2) = parse_json_string_at(after_colon)?;
+        pairs.push((k, v));
+        s = &after_colon[n2..];
+    }
+    Some(pairs)
+}
+
+fn http_response(code: u16, ctype: &str, body: &str) -> String {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        502 => "Bad Gateway",
+        _ => "OK",
+    };
+    format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        code,
+        reason,
+        ctype,
+        body.len(),
+        body
+    )
+}
+
+const MAXHTTP_BODY: usize = 1_000_000;
+
+fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"bad request\"}").as_bytes());
+        return;
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+    let mut content_length: usize = 0;
+    loop {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) => break,
+            Ok(_) => {
+                let t = h.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(v) = t.strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if content_length > MAXHTTP_BODY {
+        let _ = stream.write_all(http_response(413, "application/json", "{\"error\":\"request body too large\"}").as_bytes());
+        return;
+    }
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        let _ = reader.read_exact(&mut body_bytes);
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    let (path, qs) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let mut query = parse_query(&qs);
+    if method == "POST" && !body_str.is_empty() {
+        let trimmed = body_str.trim_start();
+        if trimmed.starts_with('{') {
+            // JSON body: pull the known fields out of the flat object.
+            for key in ["url", "format", "query", "section", "click", "submit", "fill"] {
+                if let Some(v) = json_string_value(&body_str, key) {
+                    query.entry(key.to_string()).or_insert(v);
+                }
+            }
+            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes"] {
+                if let Some(v) = json_number_value(&body_str, key) {
+                    query.entry(key.to_string()).or_insert(v);
+                }
+            }
+            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only"] {
+                if let Some(v) = json_bool_value(&body_str, key) {
+                    query.entry(key.to_string()).or_insert(v);
+                }
+            }
+            if let Some(pairs) = json_object_pairs(&body_str, "fills") {
+                for (k, v) in pairs {
+                    query.entry(format!("fill__{}", k)).or_insert(v);
+                }
+            }
+        } else {
+            for (k, v) in parse_query(&body_str) {
+                query.entry(k).or_insert(v);
+            }
+        }
+    }
+    let (code, ctype, resp_body): (u16, &str, String) = if path == "/health" {
+        (200, "application/json", format!("{{\"ok\":true,\"tool\":\"termagent\",\"schema\":{},\"version\":\"{}\"}}", SCHEMA, VERSION))
+    } else if path == "/" {
+        (
+            200,
+            "text/plain; charset=utf-8",
+            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, or JSON: {\"url\":\"...\",\"max_tokens\":1500,\"fills\":{\"C1\":\"x\"}})\n".to_string(),
+        )
+    } else if path == "/fetch" {
+        match params_from_query(&base_params, &query) {
+            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Ok(p) => {
+                if p.url.is_empty() {
+                    (400, "application/json", "{\"error\":\"missing url\"}".to_string())
+                } else {
+                    match execute_fetch(&p) {
+                        Ok(out) => {
+                            let ct = if p.format == "json" { "application/json" } else if p.format == "text" { "text/plain; charset=utf-8" } else { "text/markdown; charset=utf-8" };
+                            (200, ct, out)
+                        }
+                        Err(e) => {
+                            let code = if e.starts_with("bad request:") { 400 } else { 502 };
+                            (code, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)))
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=...\"}".to_string())
+    };
+    let _ = stream.write_all(http_response(code, ctype, &resp_body).as_bytes());
+    let _ = stream.flush();
+}
+
+fn run_serve(cli: &Cli) -> i32 {
+    let addr = format!("{}:{}", cli.host, cli.port);
+    let listener = match std::net::TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error binding {}: {}", addr, e);
+            return 1;
+        }
+    };
+    eprintln!(
+        "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
+        addr, cli.host
+    );
+    let base_params = cli.params.clone();
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let bp = base_params.clone();
+        std::thread::spawn(move || handle_client(stream, bp));
+    }
+    0
+}
+
+// ---------------------------------------------------------------- texts
+
+const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent cheatsheet | termagent repl";
+
+const HELP: &str = "termagent — a from-scratch terminal browser built only for AI agents
+
+No Chromium/WebKit rendering engine, no JavaScript. Pages are fetched,
+parsed by termagent's own HTML parser, reduced to compact semantic
+markdown, and handed to the agent in budgeted chunks.
+
+Usage:
+  termagent fetch <url> [options]        fetch + extract one page
+  termagent view <url>                   full-screen terminal TUI browser
+  termagent parse <file.html|->          extract a local file (offline)
+  termagent repl [url]                   scripted interactive session
+  termagent crawl <url> --depth 1        site map as JSONL (parallel)
+  termagent bench <url-or-file...>       measure ms + tokens saved
+  termagent serve --port 8787            local HTTP API for agents
+  termagent cheatsheet                   one-page agent learn card
+
+Fetch options:
+  --json | --md | --text                  output format (auto: json when piped)
+  --max-tokens N                          stop after ~N tokens (chunk-aligned)
+  --chunk K --chunk-size 1000             fetch only chunk K of the page
+  --query STR                             excerpts around matches only
+  --section HEADING                       only the section under a heading
+  --tables-only                           only table lines
+  --diff                                  only lines changed since last fetch
+  --outline-only | --links-only           headings, or link table, only
+  --compact                               single-line JSON (fewest tokens)
+  --click L3                              follow link ref from this page
+  --fill C1=value --submit C2             fill + submit a form
+  --full                                  render nav/footer too (default: main only)
+  --no-cache --ignore-robots --timeout S --max-bytes N
+  --inline-links / --no-inline-links      full URLs inline vs [L#] refs (default: refs)
+  --depth N --max-pages N                 crawl options (--any-host to leave origin)
+
+JSON output fields: schema, url, final_url, status, redirects, title,
+est_tokens, full_est_tokens, raw_est_tokens, saved_pct, ms, from_cache,
+chunks, outline[], links[{id,text,url}], controls[{id,kind,name,label,
+value,checked,options,method,action,form}], content (null for links-only).
+Link refs look like [L12]; control refs like C3 (see controls[]).
+
+Examples:
+  termagent fetch https://example.com --json --outline-only
+  termagent fetch https://example.com --json --max-tokens 1500
+  termagent fetch https://example.com --json --chunk 2
+  termagent fetch https://example.com --json --section Benchmarks
+  termagent fetch https://example.com --json --query price
+  termagent fetch https://example.com --json --diff
+  termagent fetch https://ex.com/form --json --fill C1=ada --submit C4
+  termagent view https://example.com        # full-screen TUI (TTY only)
+";
+
+const CHEATSHEET: &str = r#"TERMAGENT CHEATSHEET (for AI agents — read this, ignore the web's usual browser advice)
+You are using termagent, a text-only browser made for you. There is NO JavaScript, NO layout, NO pixels.
+1) Recon cheaply first:  termagent fetch URL --json --outline-only      (headings only, ~100 tokens)
+2) Read in budget:       termagent fetch URL --json --max-tokens 1500  (or --chunk 1,2,3...; see "chunks")
+3) Or jump:              termagent fetch URL --json --query "price"    (excerpts only)
+                          termagent fetch URL --json --section "Bench" (one section only)
+                          termagent fetch URL --json --tables-only     (data tables only)
+4) Re-check a page:      termagent fetch URL --json --diff             (only changed lines)
+Add --compact for single-line JSON (fewest possible tokens). JSON fields: title, outline[],
+links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdown; links are
+[L#] refs, resolve ids in links[]), est_tokens, saved_pct, redirects.
+Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET or POST).
+           --links-only lists the link table without page text. --full includes nav/footer.
+Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
+Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
+Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
+Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)
+Offline/test:      termagent parse file.html --json        termagent bench URL file.html
+Rules: outputs are deterministic; refs (L#, C#) are stable for the same page+options.
+Respect robots.txt by default (--ignore-robots overrides). Responses are cached with ETag revalidation.
+"#;

@@ -1,0 +1,33 @@
+[package]
+name = "termagent"
+version = "1.1.0"
+edition = "2021"
+description = "From-scratch terminal browser built only for AI agents: no Chromium/WebKit, no JS, token-budgeted extraction"
+license = "MIT"
+authors = ["TermAgent contributors"]
+keywords = ["browser", "terminal", "ai-agent", "html", "cli"]
+categories = ["command-line-utilities", "web-programming"]
+readme = "README.md"
+
+[[bin]]
+name = "termagent"
+path = "src/main.rs"
+
+# ureq is used ONLY as a TLS/HTTP transport (like a modem).
+# Everything browser-like -- HTML parsing, DOM, readability extraction,
+# markdown reduction, token budgeting, diffing, caching, crawling -- is
+# original code in src/, written for this project. No rendering engine.
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+# libc is used only by the full-screen TUI (termios raw mode + winsize) on Unix.
+libc = "0.2"
+# Pins below only force the resolver to versions that build on rustc >= 1.75.
+url = "=2.5.0"
+idna_adapter = "=1.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

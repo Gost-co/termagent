@@ -1,0 +1,563 @@
+//! HTTP(S) fetching written for this project: manual redirect following,
+//! conditional requests (ETag / Last-Modified), a tiny on-disk cache, a
+//! per-host cookie jar, robots.txt compliance, and charset decoding.
+//! The only external code is `ureq` used as the TLS/HTTP transport.
+
+use crate::util::{decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset, strip_fragment};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct FetchOpts {
+    pub timeout_secs: u64,
+    pub user_agent: String,
+    pub cache_dir: Option<PathBuf>,
+    pub no_cache: bool,
+    pub ignore_robots: bool,
+    pub max_bytes: usize,
+}
+
+impl Default for FetchOpts {
+    fn default() -> Self {
+        FetchOpts {
+            timeout_secs: 20,
+            user_agent: "termagent/1.1.0 (AI-agent terminal browser; no-js)".to_string(),
+            cache_dir: None,
+            no_cache: false,
+            ignore_robots: false,
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String, // GET or POST
+    pub body: Option<String>,
+}
+
+impl Request {
+    pub fn get() -> Self {
+        Request { method: "GET".into(), body: None }
+    }
+    pub fn post_form(body: String) -> Self {
+        Request { method: "POST".into(), body: Some(body) }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct FetchResult {
+    pub requested_url: String,
+    pub final_url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+    pub from_cache: bool,
+    pub elapsed_ms: u128,
+    pub redirects: usize,
+}
+
+pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(timeout_secs.max(1)))
+        .timeout_read(Duration::from_secs(timeout_secs.max(1)))
+        .timeout_write(Duration::from_secs(timeout_secs.max(10)))
+        .redirects(0) // we follow redirects ourselves so final_url is exact
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(4)
+        .user_agent("termagent/1.1.0 (AI-agent terminal browser; no-js)")
+        .build()
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("XDG_CACHE_HOME") {
+        if !x.is_empty() {
+            return PathBuf::from(x).join("termagent");
+        }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h).join(".cache").join("termagent");
+        }
+    }
+    PathBuf::from(".termagent-cache")
+}
+
+struct CacheMeta {
+    url: String,
+    final_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    content_type: String,
+    status: u16,
+}
+
+fn meta_path(dir: &Path, url: &str) -> PathBuf {
+    dir.join(format!("{}.meta", fnv_hex(url)))
+}
+fn body_path(dir: &Path, url: &str) -> PathBuf {
+    dir.join(format!("{}.body", fnv_hex(url)))
+}
+
+fn read_meta(dir: &Path, url: &str) -> Option<CacheMeta> {
+    let txt = std::fs::read_to_string(meta_path(dir, url)).ok()?;
+    let mut m = CacheMeta {
+        url: String::new(),
+        final_url: String::new(),
+        etag: None,
+        last_modified: None,
+        content_type: String::new(),
+        status: 200,
+    };
+    for line in txt.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "url" => m.url = v.to_string(),
+                "final_url" => m.final_url = v.to_string(),
+                "etag" => m.etag = Some(v.to_string()),
+                "last_modified" => m.last_modified = Some(v.to_string()),
+                "content_type" => m.content_type = v.to_string(),
+                "status" => m.status = v.parse().unwrap_or(200),
+                _ => {}
+            }
+        }
+    }
+    if m.url == url {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn write_meta(dir: &Path, url: &str, m: &CacheMeta) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut s = String::new();
+    s.push_str(&format!("url={}\n", url));
+    s.push_str(&format!("final_url={}\n", m.final_url));
+    if let Some(e) = &m.etag {
+        s.push_str(&format!("etag={}\n", e));
+    }
+    if let Some(l) = &m.last_modified {
+        s.push_str(&format!("last_modified={}\n", l));
+    }
+    s.push_str(&format!("content_type={}\n", m.content_type));
+    s.push_str(&format!("status={}\n", m.status));
+    let _ = std::fs::write(meta_path(dir, url), s);
+}
+
+// ------------------------------------------------------------ cookies
+
+fn cookie_file(dir: &Path) -> PathBuf {
+    dir.join("cookies.tsv")
+}
+
+fn load_cookies(dir: &Path, host: &str) -> String {
+    let txt = match std::fs::read_to_string(cookie_file(dir)) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    let mut pairs: Vec<String> = Vec::new();
+    for line in txt.lines() {
+        if let Some((h, rest)) = line.split_once('\t') {
+            if h == host || host.ends_with(&format!(".{}", h)) {
+                pairs.push(rest.to_string());
+            }
+        }
+    }
+    pairs.join("; ")
+}
+
+fn store_cookie(dir: &Path, host: &str, header: &str) {
+    let first = header.split(';').next().unwrap_or("").trim();
+    if first.is_empty() || !first.contains('=') {
+        return;
+    }
+    let path = cookie_file(dir);
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().map(|s| s.to_string()).collect();
+    let name = first.split('=').next().unwrap_or("").to_string();
+    lines.retain(|l| {
+        let mut it = l.split('\t');
+        let h = it.next().unwrap_or("");
+        let kv = it.next().unwrap_or("");
+        !(h == host && kv.split('=').next() == Some(name.as_str()))
+    });
+    lines.push(format!("{}\t{}", host, first));
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, lines.join("\n"));
+}
+
+// ------------------------------------------------------------ robots.txt
+
+fn robots_allows(agent: &ureq::Agent, url: &str, opts: &FetchOpts, cache_dir: Option<&Path>) -> bool {
+    if opts.ignore_robots {
+        return true;
+    }
+    let origin = origin_of(url);
+    if origin.is_empty() {
+        return true;
+    }
+    // cached robots file (re-fetched when missing; robots rarely changes)
+    let robots_txt: String = if let Some(dir) = cache_dir {
+        let p = dir.join(format!("robots-{}.txt", fnv_hex(&origin)));
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            t
+        } else {
+            let fetched = fetch_robots(agent, &origin, opts);
+            let _ = std::fs::create_dir_all(dir);
+            // Write-then-rename so concurrent crawl workers never observe
+            // (or interleave) a half-written robots.txt.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = dir.join(format!("robots-{}.tmp{}-{}", fnv_hex(&origin), std::process::id(), nanos));
+            if std::fs::write(&tmp, &fetched).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+            fetched
+        }
+    } else {
+        fetch_robots(agent, &origin, opts)
+    };
+    let parts = match parse_url(url) {
+        Some(p) => p,
+        None => return true,
+    };
+    let mut path_q = parts.path.clone();
+    if let Some(q) = &parts.query {
+        if !q.is_empty() {
+            path_q.push('?');
+            path_q.push_str(q);
+        }
+    }
+    parse_robots(&robots_txt, &path_q)
+}
+
+fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
+    let url = format!("{}/robots.txt", origin);
+    let req = agent.get(&url).set("User-Agent", &opts.user_agent);
+    match req.call() {
+        Ok(r) => {
+            let mut buf = Vec::with_capacity(4096);
+            let _ = r.into_reader().take(64 * 1024).read_to_end(&mut buf);
+            decode_charset(&buf, None)
+        }
+        Err(ureq::Error::Status(_, _)) => String::new(), // no robots file => allow
+        Err(_) => String::new(),
+    }
+}
+
+/// Small robots.txt evaluator: consecutive User-agent lines form one group;
+/// the group naming this agent (termagent) wins over `*` regardless of order;
+/// among equally specific groups rules merge. Prefix rules only, longest
+/// match wins, Allow beats Disallow on a tie (RFC 9309 style).
+fn parse_robots(txt: &str, path_q: &str) -> bool {
+    struct Group {
+        agents: Vec<String>,
+        rules: Vec<(bool, String)>, // (allow?, prefix)
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut current: Option<Group> = None;
+    for raw in txt.lines() {
+        let line = match raw.split('#').next() {
+            Some(l) => l.trim(),
+            None => continue,
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = match line.split_once(':') {
+            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim()),
+            None => continue,
+        };
+        match k.as_str() {
+            "user-agent" => {
+                let ua = v.to_ascii_lowercase();
+                match &mut current {
+                    Some(g) if g.rules.is_empty() => g.agents.push(ua),
+                    _ => {
+                        if let Some(g) = current.take() {
+                            groups.push(g);
+                        }
+                        current = Some(Group { agents: vec![ua], rules: Vec::new() });
+                    }
+                }
+            }
+            "allow" | "disallow" => {
+                if let Some(g) = &mut current {
+                    if k == "allow" {
+                        g.rules.push((true, v.to_string()));
+                    } else if !v.is_empty() {
+                        g.rules.push((false, v.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(g) = current.take() {
+        groups.push(g);
+    }
+    let is_exact = |g: &Group| g.agents.iter().any(|a| a == "termagent" || a.starts_with("termagent"));
+    let mut rules: Vec<&(bool, String)> = Vec::new();
+    let exact: Vec<&Group> = groups.iter().filter(|g| is_exact(g)).collect();
+    if !exact.is_empty() {
+        for g in exact {
+            rules.extend(g.rules.iter());
+        }
+    } else {
+        for g in groups.iter().filter(|g| g.agents.iter().any(|a| a == "*")) {
+            rules.extend(g.rules.iter());
+        }
+    }
+    let mut best_len: i64 = -1;
+    let mut allowed = true;
+    for (allow, prefix) in &rules {
+        if path_q.starts_with(prefix.as_str()) {
+            let l = prefix.len() as i64;
+            if l > best_len || (l == best_len && *allow) {
+                best_len = l;
+                allowed = *allow;
+            }
+        }
+    }
+    allowed
+}
+
+// ------------------------------------------------------------ main fetch
+
+pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) -> Result<FetchResult, String> {
+    let t0 = std::time::Instant::now();
+    let clean_url = strip_fragment(url);
+    let parts = parse_url(&clean_url).ok_or_else(|| format!("invalid URL: {}", url))?;
+    if !matches!(parts.scheme.as_str(), "http" | "https") {
+        return Err(format!("unsupported scheme '{}' (only http/https)", parts.scheme));
+    }
+    let cache_dir: Option<PathBuf> = if opts.no_cache {
+        None
+    } else {
+        Some(opts.cache_dir.clone().unwrap_or_else(default_cache_dir))
+    };
+    let is_get = req.method.eq_ignore_ascii_case("GET");
+
+    if !robots_allows(agent, &clean_url, opts, cache_dir.as_deref()) {
+        return Err(format!("blocked by {}robots.txt (use --ignore-robots to override)", parts.origin()));
+    }
+
+    let cached: Option<CacheMeta> = if is_get {
+        cache_dir.as_deref().and_then(|d| read_meta(d, &clean_url))
+    } else {
+        None
+    };
+
+    let mut current_url = clean_url.clone();
+    let mut method = if is_get { "GET".to_string() } else { "POST".to_string() };
+    let mut body: Option<String> = req.body.clone();
+    let mut redirects = 0usize;
+
+    for hop in 0..=10 {
+        let host = parse_url(&current_url).map(|p| p.host).unwrap_or_default();
+        let mut r = match method.as_str() {
+            "POST" => agent.post(&current_url),
+            _ => agent.get(&current_url),
+        };
+        r = r.set("User-Agent", &opts.user_agent);
+        // Ask for identity encoding unless gzip: keeps decoding simple/fast.
+        r = r.set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        r = r.set("Accept-Encoding", "gzip");
+        if is_get {
+            // Send validators only to the URL they belong to: the cached
+            // final_url, reached directly or after redirects. (Previously
+            // they were sent only on hop 0 — the redirector — so redirected
+            // pages were re-downloaded in full every time.)
+            let validators = cached.as_ref().filter(|c| c.final_url == current_url);
+            if let Some(etag) = validators.and_then(|c| c.etag.clone()) {
+                r = r.set("If-None-Match", &etag);
+            }
+            if let Some(lm) = validators.and_then(|c| c.last_modified.clone()) {
+                r = r.set("If-Modified-Since", &lm);
+            }
+        }
+        if let Some(dir) = cache_dir.as_deref() {
+            let cookies = load_cookies(dir, &host);
+            if !cookies.is_empty() {
+                r = r.set("Cookie", &cookies);
+            }
+        }
+        let resp_result = match (&method, &body) {
+            (m, Some(b)) if m == "POST" => r.set("Content-Type", "application/x-www-form-urlencoded").send_string(b),
+            _ => r.call(),
+        };
+
+        let (status, resp) = match resp_result {
+            Ok(resp) => (resp.status(), resp),
+            Err(ureq::Error::Status(code, resp)) => (code, resp),
+            Err(e) => {
+                return Err(format!("network error fetching {}: {}", current_url, describe_ureq_error(&e)));
+            }
+        };
+
+        // cookies (first Set-Cookie header; ureq exposes one)
+        if let Some(dir) = cache_dir.as_deref() {
+            if let Some(sc) = resp.header("Set-Cookie").map(|s| s.to_string()) {
+                store_cookie(dir, &host, &sc);
+            }
+        }
+
+        // 304: serve from cache (any hop — validators are only sent to the
+        // cached final_url, so a 304 there is unambiguous)
+        if status == 304 {
+            if let (Some(dir), Some(meta)) = (cache_dir.as_deref(), cached.as_ref()) {
+                if let Ok(body_bytes) = std::fs::read(body_path(dir, &clean_url)) {
+                    return Ok(FetchResult {
+                        requested_url: clean_url.clone(),
+                        final_url: meta.final_url.clone(),
+                        status: meta.status,
+                        content_type: meta.content_type.clone(),
+                        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+                        from_cache: true,
+                        elapsed_ms: t0.elapsed().as_millis(),
+                        redirects,
+                    });
+                }
+            }
+            return Err("server returned 304 but no usable cache entry exists".to_string());
+        }
+
+        // redirects (manual)
+        if (300..400).contains(&status) && status != 304 {
+            if let Some(loc) = resp.header("Location").map(|s| s.to_string()) {
+                if hop == 10 {
+                    return Err("too many redirects (>10)".to_string());
+                }
+                redirects += 1;
+                let next = resolve_url(&current_url, &loc);
+                // 303 always switches to GET; 301/302 switch POST->GET (form flows)
+                if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                    method = "GET".to_string();
+                    body = None;
+                }
+                current_url = strip_fragment(&next);
+                continue;
+            }
+        }
+
+        let content_type = resp.header("Content-Type").unwrap_or("").to_string();
+        let etag = resp.header("ETag").map(|s| s.to_string());
+        let last_modified = resp.header("Last-Modified").map(|s| s.to_string());
+        let mut buf: Vec<u8> = Vec::new();
+        let limit = (opts.max_bytes as u64).saturating_add(1);
+        if resp.into_reader().take(limit).read_to_end(&mut buf).is_err() {
+            return Err(format!("failed reading body from {}", current_url));
+        }
+        let truncated = buf.len() > opts.max_bytes;
+        if truncated {
+            buf.truncate(opts.max_bytes);
+        }
+        let charset = content_type.split(';').find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            if k.trim().eq_ignore_ascii_case("charset") {
+                Some(v.trim().trim_matches('"').trim().to_string())
+            } else {
+                None
+            }
+        });
+        let mut body_text = decode_charset(&buf, charset.as_deref());
+        if charset.is_none() {
+            let head: String = body_text.chars().take(3000).collect();
+            if let Some(cs) = sniff_charset(&head) {
+                body_text = decode_charset(&buf, Some(&cs));
+            }
+        }
+        if truncated {
+            body_text.push_str("\n<!-- truncated by termagent --max-bytes -->\n");
+        }
+
+        // Cache successful GETs — but never a truncated body: its ETag
+        // would make later conditional requests return the truncated copy.
+        if is_get && status == 200 && !truncated {
+            if let Some(dir) = cache_dir.as_deref() {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(body_path(dir, &clean_url), body_text.as_bytes());
+                write_meta(
+                    dir,
+                    &clean_url,
+                    &CacheMeta {
+                        url: clean_url.clone(),
+                        final_url: current_url.clone(),
+                        etag,
+                        last_modified,
+                        content_type: content_type.clone(),
+                        status,
+                    },
+                );
+            }
+        }
+
+        return Ok(FetchResult {
+            requested_url: clean_url.clone(),
+            final_url: current_url,
+            status,
+            content_type,
+            body: body_text,
+            from_cache: false,
+            elapsed_ms: t0.elapsed().as_millis(),
+            redirects,
+        });
+    }
+    Err("too many redirects (>10)".to_string())
+}
+
+fn describe_ureq_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Transport(t) => t.message().map(|m| m.to_string()).unwrap_or_else(|| t.to_string()),
+        other => other.to_string(),
+    }
+}
+
+pub fn clear_cache(dir: &Path) -> usize {
+    fn clear_recursive(dir: &Path, count: &mut usize) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    clear_recursive(&path, count);
+                    let _ = std::fs::remove_dir(&path);
+                } else if std::fs::remove_file(&path).is_ok() {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    clear_recursive(dir, &mut n);
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn robots_basic() {
+        let txt = "User-agent: *\nDisallow: /private/\nAllow: /private/public\n";
+        assert!(!parse_robots(txt, "/private/x"));
+        assert!(parse_robots(txt, "/private/public"));
+        assert!(parse_robots(txt, "/index.html"));
+    }
+    #[test]
+    fn robots_specific_group_beats_star_regardless_of_order() {
+        // '*' group first, termagent group second: the specific group must win
+        let txt = "User-agent: *\nDisallow: /\n\nUser-agent: termagent\nDisallow: /private/\n";
+        assert!(parse_robots(txt, "/public/page"));
+        assert!(!parse_robots(txt, "/private/x"));
+    }
+    #[test]
+    fn robots_groups_do_not_bleed() {
+        let txt = "User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nDisallow: /tmp/\n";
+        assert!(parse_robots(txt, "/index"));
+        assert!(!parse_robots(txt, "/tmp/x"));
+    }
+}

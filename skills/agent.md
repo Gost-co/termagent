@@ -1,0 +1,62 @@
+# TermAgent skill card — give this file to an AI agent
+
+`termagent` is a text-only terminal browser built for AI agents. No JavaScript,
+no pixels, no screenshots. It fetches a page, extracts the meaningful content
+as compact markdown/JSON, and reports exactly how many tokens it saved.
+
+## Workflow (always recon → read)
+
+```bash
+termagent fetch URL --json --outline-only      # 1. headings only, cheapest recon
+termagent fetch URL --json --links-only        #    or: link table only
+termagent fetch URL --json --max-tokens 1500   # 2. read within a token budget
+termagent fetch URL --json --chunk 2           #    or page chunk-by-chunk (1-based; "chunks" field = total)
+termagent fetch URL --json --query "price"     #    or jump to excerpts around a term
+termagent fetch URL --json --section "Bench"   #    or one heading's section (section_found tells you)
+termagent fetch URL --json --tables-only       #    or just the data tables
+termagent fetch URL --json --compact           #    single-line JSON: fewest tokens possible
+termagent fetch URL --json --diff              # 3. later: only changed lines vs previous fetch
+```
+
+Stdout piped ⇒ JSON automatically. TTY ⇒ markdown. Force with `--json`/`--md`/`--text`.
+
+## JSON contract (schema 1)
+
+Fields: `url`, `final_url`, `status`, `redirects`, `title`, `description`, `est_tokens`
+(returned content ≈ chars/4), `full_est_tokens`, `raw_est_tokens`, `saved_pct`,
+`bytes`, `ms`, `from_cache`, `chunks`, `chunk`, `truncated`, `main`,
+`outline[]`, `links[]`, `links_in_page`, `controls[]`, `controls_in_page`,
+`content`, optional `hints[]`, `interactions[]`, `matches`, `changed`, `section_found`.
+Errors: `{"schema":1,"error":"..."}` and exit code 1. In recon/chunk/find modes
+`links[]`/`outline[]` are trimmed to what the returned content actually uses.
+
+## References and interaction
+
+Content markdown contains links as `[L3]`; resolve in `links[]` (`{id,text,url}`).
+Form controls are listed in `controls[]` as `C1`, `C2`, … with
+`kind,name,label,value,checked,options,method,action`. Hidden fields show
+`value:"[hidden]"` (submitted for real, never leaked). `--fill C3=false` unchecks.
+
+```bash
+termagent fetch URL --json --click L3                              # follow a link
+termagent fetch URL --json --fill C1=ada@ex.com --submit C4        # fill + submit (GET or POST)
+termagent repl URL     # interactive: open/text/md/json/outline/links/controls/chunk/find/section/tables/view/click/fill/submit/back/forward/reload/quit
+termagent view URL     # humans: full-screen TUI on a TTY; piped => plain markdown (safe for agents)
+```
+
+## Bigger jobs
+
+```bash
+termagent crawl URL --depth 1 --max-pages 20   # JSONL site map, parallel (nav links included), same-host (add --any-host)
+termagent serve --port 8787                    # threaded API: GET/POST /fetch?url=...&format=json&max_tokens=1500 (POST JSON body ok), GET /health
+termagent parse saved.html --json              # offline extraction (--base URL fixes relative links)
+termagent bench URL file.html                  # ms + raw→extracted tokens + saved %
+```
+
+## Rules & expectations
+
+- Deterministic per (URL, options): refs are stable; re-running cheap modes is fine (ETag cache, `from_cache`).
+- robots.txt respected by default; `--ignore-robots` overrides. `--no-cache`, `--timeout`, `--max-bytes`, `--full` (include nav/footer/aside), `--inline-links` (full URLs instead of `[L#]`), `--compact` (single-line JSON), `--fail` (exit 1 on HTTP ≥400) modify behaviour.
+- Static HTML only: JS-rendered substance will be missing. If extraction looks empty, try `--full`, then `--query`, before concluding.
+- Never expose `serve` beyond localhost without your own auth (SSRF). Cookies live in `~/.cache/termagent`.
+- Plain-text / JSON / XML endpoints pass through raw as `content`.

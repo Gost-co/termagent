@@ -1,0 +1,1377 @@
+//! Content extraction written from scratch: readability-style main-content
+//! scoring, reduction of a DOM tree to compact semantic markdown, link/control
+//! reference tables, chunking, page diffing and in-page search.
+//!
+//! Token-saving ideas implemented here:
+//!  * scripts/styles/nav/footer/forms/hidden subtrees never reach the output
+//!  * only the highest-density content subtree is rendered (unless --full)
+//!  * link URLs are replaced by short refs ([L12]) collected in a side table
+//!  * emphasis markup is dropped; headings/lists/tables/code are preserved
+//!  * boilerplate lines repeated 3+ times are emitted at most twice
+//!  * output can be paged in ~1k-token chunks instead of one giant blob
+
+use crate::html::Document;
+use crate::util::{collapse_ws, contains_ci_ascii, est_tokens, resolve_url, starts_with_ci_ascii};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Debug, Clone)]
+pub struct LinkRef {
+    pub id: String,
+    pub text: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Control {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub label: String,
+    pub value: String,
+    pub checked: bool,
+    pub options: Vec<String>,
+    pub action: Option<String>,
+    pub method: String,
+    pub form_index: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub title: String,
+    pub description: String,
+    pub markdown: String,
+    pub plain: String,
+    pub outline: Vec<OutlineItem>,
+    pub links: Vec<LinkRef>,
+    pub controls: Vec<Control>,
+    pub main_tag: String,
+    pub dropped_dup_lines: usize,
+    pub tables: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractOpts {
+    pub full: bool,
+    pub inline_links: bool,
+    pub include_images: bool,
+}
+
+impl Default for ExtractOpts {
+    fn default() -> Self {
+        ExtractOpts { full: false, inline_links: false, include_images: true }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    text_len: usize,
+    link_len: usize,
+    p_count: usize,
+    heading_count: usize,
+}
+
+/// One bottom-up pass (parent indices are always < child indices in our arena).
+fn compute_stats(doc: &Document) -> Vec<Stats> {
+    let mut st = vec![Stats::default(); doc.nodes.len()];
+    for i in (0..doc.nodes.len()).rev() {
+        let node = &doc.nodes[i];
+        if &*node.tag == "#text" {
+            st[i].text_len = node.text.trim().len(); // bytes: only relative density matters
+            continue;
+        }
+        let mut s = Stats::default();
+        match &*node.tag {
+            "p" => s.p_count = 1,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => s.heading_count = 1,
+            _ => {}
+        }
+        for &c in &node.children {
+            s.text_len += st[c].text_len;
+            s.link_len += st[c].link_len;
+            s.p_count += st[c].p_count;
+            s.heading_count += st[c].heading_count;
+        }
+        if &*node.tag == "a" {
+            s.link_len = s.text_len;
+        }
+        st[i] = s;
+    }
+    st
+}
+
+fn is_skip_tag(tag: &str) -> bool {
+    // Hard skips: never rendered, even with --full.
+    matches!(
+        tag,
+        "script" | "style" | "noscript" | "svg" | "head" | "template" | "iframe" | "object" | "embed" | "form"
+            | "select" | "textarea" | "button" | "input" | "link" | "meta" | "title" | "base" | "source"
+    )
+}
+
+fn is_soft_skip_tag(tag: &str) -> bool {
+    // Page chrome: skipped in main-content mode, rendered with --full.
+    matches!(tag, "nav" | "footer" | "aside")
+}
+
+fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
+    // A site header (<header> as a child of body) is usually chrome, but a
+    // header inside <article> is content; only trust explicit roles plus
+    // hidden-ish markup here, and let the density score handle wrappers.
+    // Single pass over attrs, no allocations.
+    for (k, v) in &doc.nodes[id].attrs {
+        match k.as_str() {
+            "hidden" => return true,
+            "aria-hidden" => {
+                if v == "true" {
+                    return true;
+                }
+            }
+            "role" => {
+                if !full && matches!(v.as_str(), "navigation" | "banner" | "contentinfo" | "complementary" | "search") {
+                    return true;
+                }
+            }
+            "style" => {
+                // whitespace-insensitive check without building a cleaned copy:
+                // "display:none" / "visibility:hidden" with optional spaces
+                // around ':' and a case-insensitive property name.
+                let lower_needed = contains_ci_ascii(v, "display") || contains_ci_ascii(v, "visibility");
+                if lower_needed {
+                    let cleaned: String = v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+                    if cleaned.contains("display:none") || cleaned.contains("visibility:hidden") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn boilerplate_hint(doc: &Document, id: usize) -> bool {
+    for attr in ["class", "id"] {
+        if let Some(v) = doc.attr(id, attr) {
+            for hint in ["cookie", "popup", "modal", "newsletter", "signup", "share", "social", "toolbar", "widget", "related"] {
+                if contains_ci_ascii(v, hint) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct Renderer<'a> {
+    doc: &'a Document,
+    base: String,
+    opts: &'a ExtractOpts,
+    stats: &'a [Stats],
+    links: Vec<LinkRef>,
+    link_ids: HashMap<String, String>,
+    outline: Vec<OutlineItem>,
+    tables: usize,
+}
+
+impl<'a> Renderer<'a> {
+    fn skip(&self, id: usize) -> bool {
+        let node = &self.doc.nodes[id];
+        if &*node.tag == "#text" {
+            return false;
+        }
+        if is_skip_tag(&node.tag) {
+            return true;
+        }
+        if self.opts.full {
+            // --full renders chrome (nav/footer/aside, landmark roles) too;
+            // only genuinely invisible subtrees are still dropped.
+            return has_skip_role(self.doc, id, true);
+        }
+        if is_soft_skip_tag(&node.tag) || has_skip_role(self.doc, id, false) {
+            return true;
+        }
+        // small boilerplate-looking widgets are dropped; big ones are left to scoring
+        if self.stats[id].text_len < 2000 && boilerplate_hint(self.doc, id) {
+            return true;
+        }
+        false
+    }
+
+    fn link_ref(&mut self, url: &str, text: &str) -> String {
+        if let Some(id) = self.link_ids.get(url) {
+            return id.clone();
+        }
+        let id = format!("L{}", self.links.len() + 1);
+        let shown: String = {
+            let t = collapse_ws(text);
+            if t.is_empty() {
+                truncate_chars(url, 80)
+            } else {
+                truncate_chars(&t, 120)
+            }
+        };
+        self.links.push(LinkRef { id: id.clone(), text: shown, url: url.to_string() });
+        self.link_ids.insert(url.to_string(), id.clone());
+        id
+    }
+
+    fn push_text(cur: &mut String, text: &str) {
+        // collapse whitespace, keep single separating spaces
+        let mut last_ws = cur.ends_with(' ') || cur.is_empty();
+        for c in text.chars() {
+            if c.is_whitespace() {
+                if !last_ws {
+                    cur.push(' ');
+                    last_ws = true;
+                }
+            } else {
+                cur.push(c);
+                last_ws = false;
+            }
+        }
+    }
+
+    fn flush(cur: &mut String, out: &mut Vec<String>) {
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+        cur.clear();
+    }
+
+    fn render_inline(&mut self, id: usize, cur: &mut String, depth: usize) {
+        if depth > 200 {
+            return;
+        }
+        let node = &self.doc.nodes[id];
+        if &*node.tag == "#text" {
+            Self::push_text(cur, &node.text);
+            return;
+        }
+        if self.skip(id) {
+            return;
+        }
+        let tag = &*node.tag;
+        match tag {
+            "br" => cur.push(' '),
+            "a" => {
+                let href = self.doc.attr(id, "href").unwrap_or("").trim();
+                let mut text = String::new();
+                for &c in &node.children {
+                    self.render_inline(c, &mut text, depth + 1);
+                }
+                let text = squeeze(&text);
+                if href.is_empty() || href.starts_with('#') || starts_with_ci_ascii(href, "javascript:") {
+                    cur.push_str(&text);
+                    return;
+                }
+                if starts_with_ci_ascii(href, "mailto:") || starts_with_ci_ascii(href, "tel:") {
+                    if text.is_empty() {
+                        cur.push_str(&href);
+                    } else if text.contains('@') || text == href.trim_start_matches("mailto:") {
+                        cur.push_str(&text);
+                    } else {
+                        cur.push_str(&format!("{} ({})", text, href));
+                    }
+                    return;
+                }
+                let url = resolve_url(&self.base, href);
+                if text.is_empty() {
+                    if self.opts.inline_links {
+                        cur.push_str(&format!("<{}>", url));
+                    } else {
+                        let r = self.link_ref(&url, "");
+                        cur.push_str(&format!("{} [{}]", truncate_chars(&url, 80), r));
+                    }
+                    return;
+                }
+                if text == url {
+                    cur.push_str(&url);
+                    return;
+                }
+                cur.push_str(&text);
+                if self.opts.inline_links {
+                    cur.push_str(&format!(" <{}>", url));
+                } else {
+                    let r = self.link_ref(&url, &text);
+                    cur.push_str(&format!(" [{}]", r));
+                }
+            }
+            "img" => {
+                let alt = self.doc.attr(id, "alt").unwrap_or("");
+                if self.opts.include_images && !alt.trim().is_empty() {
+                    cur.push_str(&format!(" [img: {}]", collapse_ws(alt)));
+                }
+            }
+            "code" => {
+                let mut t = String::new();
+                for &c in &node.children {
+                    self.render_inline(c, &mut t, depth + 1);
+                }
+                let t = squeeze(&t);
+                if !t.is_empty() {
+                    cur.push_str(&format!("`{}`", t.replace('`', "'")));
+                }
+            }
+            "input" | "select" | "textarea" | "button" => {}
+            _ => {
+                for &c in &node.children {
+                    self.render_inline(c, cur, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn inline_children(&mut self, id: usize) -> String {
+        let mut cur = String::new();
+        for &c in &self.doc.nodes[id].children {
+            self.render_inline(c, &mut cur, 0);
+        }
+        squeeze(&cur)
+    }
+
+    fn render(&mut self, id: usize, out: &mut Vec<String>, cur: &mut String, depth: usize) {
+        if depth > 200 {
+            return;
+        }
+        let node = &self.doc.nodes[id];
+        if &*node.tag == "#text" {
+            Self::push_text(cur, &node.text);
+            return;
+        }
+        if self.skip(id) {
+            return;
+        }
+        let tag = node.tag.clone();
+        match &*tag {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                Self::flush(cur, out);
+                let lvl: u8 = (&*tag)[1..].parse().unwrap_or(1);
+                let t = self.inline_children(id);
+                if !t.is_empty() {
+                    self.outline.push(OutlineItem { level: lvl, text: t.clone() });
+                    out.push(format!("{} {}", "#".repeat(lvl as usize), t));
+                }
+            }
+            "p" => {
+                Self::flush(cur, out);
+                let t = self.inline_children(id);
+                if !t.is_empty() {
+                    out.push(t);
+                }
+            }
+            "pre" => {
+                Self::flush(cur, out);
+                let raw = self.doc.subtree_text(id, 64);
+                let raw = raw.trim_matches('\n');
+                out.push("```".to_string());
+                if !raw.is_empty() {
+                    out.push(raw.to_string());
+                }
+                out.push("```".to_string());
+            }
+            "blockquote" => {
+                Self::flush(cur, out);
+                let mut inner: Vec<String> = Vec::new();
+                let mut icur = String::new();
+                for &c in &self.doc.nodes[id].children {
+                    self.render(c, &mut inner, &mut icur, depth + 1);
+                }
+                Self::flush(&mut icur, &mut inner);
+                for line in inner {
+                    out.push(format!("> {}", line));
+                }
+            }
+            "ul" | "ol" => {
+                Self::flush(cur, out);
+                self.render_list(id, out, depth, 0);
+            }
+            "li" => {
+                Self::flush(cur, out);
+                self.render_list_item(id, out, depth, "- ".to_string(), 0);
+            }
+            "table" => {
+                Self::flush(cur, out);
+                self.render_table(id, out);
+            }
+            "hr" => {
+                Self::flush(cur, out);
+                out.push("---".to_string());
+            }
+            "br" => {
+                Self::flush(cur, out);
+            }
+            "figure" => {
+                Self::flush(cur, out);
+                for &c in &self.doc.nodes[id].children {
+                    self.render(c, out, cur, depth + 1);
+                }
+                Self::flush(cur, out);
+            }
+            "figcaption" => {
+                Self::flush(cur, out);
+                let t = self.inline_children(id);
+                if !t.is_empty() {
+                    out.push(format!("_{}_", t));
+                }
+            }
+            "div" | "section" | "article" | "main" | "body" | "html" | "header" | "span" | "fieldset" | "details" | "summary"
+            | "#root" => {
+                for &c in &self.doc.nodes[id].children {
+                    self.render(c, out, cur, depth + 1);
+                }
+                if matches!(&*tag, "div" | "section" | "article" | "main" | "fieldset") {
+                    Self::flush(cur, out);
+                }
+            }
+            _ => {
+                // inline-level or unknown element inside a block context
+                self.render_inline(id, cur, depth);
+            }
+        }
+    }
+
+    fn render_list(&mut self, id: usize, out: &mut Vec<String>, depth: usize, indent: usize) {
+        let ordered = &*self.doc.nodes[id].tag == "ol";
+        let mut counter: usize = self
+            .doc
+            .attr(id, "start")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        for &c in &self.doc.nodes[id].children {
+            let ctag = self.doc.nodes[c].tag.clone();
+            if &*ctag == "li" {
+                let marker = if ordered { format!("{}. ", counter) } else { "- ".to_string() };
+                counter += 1;
+                self.render_list_item(c, out, depth + 1, marker, indent);
+            } else if &*ctag == "ul" || &*ctag == "ol" {
+                self.render_list(c, out, depth + 1, indent + 1);
+            } else if !self.skip(c) {
+                let mut cur = String::new();
+                self.render(c, out, &mut cur, depth + 1);
+                Self::flush(&mut cur, out);
+            }
+        }
+    }
+
+    fn render_list_item(&mut self, id: usize, out: &mut Vec<String>, depth: usize, marker: String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut nested: Vec<usize> = Vec::new();
+        for &c in &self.doc.nodes[id].children {
+            let ct = self.doc.nodes[c].tag.clone();
+            if &*ct == "ul" || &*ct == "ol" {
+                nested.push(c);
+            } else {
+                self.render(c, &mut lines, &mut cur, depth + 1);
+            }
+        }
+        Self::flush(&mut cur, &mut lines);
+        if lines.is_empty() {
+            return;
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if i == 0 {
+                out.push(format!("{}{}{}", pad, marker, line));
+            } else {
+                out.push(format!("{}  {}", pad, line));
+            }
+        }
+        for n in nested {
+            self.render_list(n, out, depth + 1, indent + 1);
+        }
+    }
+
+    fn render_table(&mut self, id: usize, out: &mut Vec<String>) {
+        self.tables += 1;
+        // collect rows in document order without descending into nested tables
+        let mut rows: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = self.doc.nodes[id].children.iter().rev().cloned().collect();
+        while let Some(x) = stack.pop() {
+            let t = &self.doc.nodes[x].tag;
+            if &**t == "tr" {
+                rows.push(x);
+            } else if &**t != "table" {
+                for &c in self.doc.nodes[x].children.iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        let mut first_header = false;
+        for (ri, &row) in rows.iter().enumerate() {
+            let mut cells: Vec<String> = Vec::new();
+            let mut all_th = true;
+            let mut any_cell = false;
+            for &cell in &self.doc.nodes[row].children {
+                let ct = self.doc.nodes[cell].tag.clone();
+                if &*ct == "td" || &*ct == "th" {
+                    any_cell = true;
+                    if &*ct == "td" {
+                        all_th = false;
+                    }
+                    let t = self.inline_children(cell).replace('|', "/");
+                    let span: usize = doc_colspan(self.doc, cell);
+                    for _ in 0..span {
+                        cells.push(t.clone());
+                    }
+                }
+            }
+            if !any_cell || cells.iter().all(|c| c.is_empty()) {
+                continue;
+            }
+            out.push(format!("| {} |", cells.join(" | ")));
+            if ri == 0 && all_th {
+                first_header = true;
+                let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
+                out.push(format!("| {} |", sep.join(" | ")));
+            }
+        }
+        let _ = first_header;
+    }
+}
+
+fn doc_colspan(doc: &Document, cell: usize) -> usize {
+    doc.attr(cell, "colspan")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 20))
+        .unwrap_or(1)
+}
+
+fn squeeze(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_ws = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !last_ws {
+                out.push(' ');
+                last_ws = true;
+            }
+        } else {
+            out.push(c);
+            last_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usize, String) {
+    if full {
+        return (body, "body(full)".to_string());
+    }
+    let mut best: Option<(usize, f64)> = None;
+    // (node, ancestor_blocked): a candidate inside a skipped subtree (nav,
+    // footer, script, hidden widget...) would render empty, because the
+    // renderer skips that whole subtree — never pick one.
+    let mut stack: Vec<(usize, bool)> = vec![(body, false)];
+    while let Some((id, ancestor_blocked)) = stack.pop() {
+        let node = &doc.nodes[id];
+        let role_main = doc.attr(id, "role") == Some("main");
+        let candidate = role_main || matches!(&*node.tag, "main" | "article" | "section" | "div");
+        let blocked = ancestor_blocked
+            || is_skip_tag(&node.tag)
+            || is_soft_skip_tag(&node.tag)
+            || has_skip_role(doc, id, false)
+            || (stats[id].text_len < 2000 && boilerplate_hint(doc, id));
+        if candidate && !blocked {
+            let st = &stats[id];
+            let substantive = st.text_len.saturating_sub(st.link_len);
+            if substantive >= 80 {
+                let density = substantive as f64 / (st.text_len as f64 + 1.0);
+                let mut score = substantive as f64 * (0.25 + density) + st.p_count as f64 * 300.0 + st.heading_count as f64 * 150.0;
+                match &*node.tag {
+                    "article" => score += 400.0,
+                    "main" => score += 500.0,
+                    "section" => score += 100.0,
+                    _ => {}
+                }
+                if role_main {
+                    score += 500.0;
+                }
+                if best.map(|(_, bs)| score > bs).unwrap_or(true) {
+                    best = Some((id, score));
+                }
+            }
+        }
+        if blocked && id != body {
+            continue; // renderer will skip this subtree entirely
+        }
+        for &c in node.children.iter().rev() {
+            stack.push((c, blocked));
+        }
+    }
+    match best {
+        Some((id, score)) if stats[id].text_len >= 200 => {
+            let n = &doc.nodes[id];
+            let idattr = doc.attr(id, "id").unwrap_or("");
+            let class = doc.attr(id, "class").unwrap_or("");
+            let desc = if idattr.is_empty() {
+                format!("{} {} score={:.0} text={}", n.tag, truncate_chars(&collapse_ws(class), 40), score, stats[id].text_len)
+            } else {
+                format!("{}#{} {} score={:.0} text={}", n.tag, idattr, truncate_chars(&collapse_ws(class), 40), score, stats[id].text_len)
+            };
+            (id, desc.trim().to_string())
+        }
+        _ => (body, "body(fallback)".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------- controls
+
+#[derive(Debug, Clone)]
+struct FormCtx {
+    action: Option<String>,
+    method: String,
+    index: usize,
+}
+
+/// Every anchor href in the document — including nav/header/footer chrome
+/// that page extraction deliberately ignores in main-content mode —
+/// resolved against the page base, fragment-stripped and de-duplicated
+/// (first-seen order kept). Used by `crawl` for site discovery.
+pub fn all_anchor_hrefs(doc: &Document, final_url: &str) -> Vec<String> {
+    let base = match &doc.base_href {
+        Some(b) => resolve_url(final_url, b),
+        None => final_url.to_string(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<usize> = vec![0];
+    while let Some(id) = stack.pop() {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if matches!(tag, "script" | "style" | "template" | "noscript") {
+            continue;
+        }
+        if tag == "a" {
+            if let Some(href) = doc.attr(id, "href") {
+                let href = href.trim();
+                if !href.is_empty() && !href.starts_with('#') {
+                    let abs = resolve_url(&base, href);
+                    let abs = abs.split('#').next().unwrap_or(&abs).to_string();
+                    if seen.insert(abs.clone()) {
+                        out.push(abs);
+                    }
+                }
+            }
+        }
+        for &c in node.children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    out
+}
+
+fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control> {
+    // label-for map
+    let mut for_labels: HashMap<String, String> = HashMap::new();
+    for (i, n) in doc.nodes.iter().enumerate() {
+        if &*n.tag == "label" {
+            if let Some(f) = doc.attr(i, "for") {
+                for_labels.insert(f.to_string(), collapse_ws(&doc.subtree_text(i, 32)));
+            }
+        }
+    }
+
+    let mut controls: Vec<Control> = Vec::new();
+    let mut next_form_index = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        doc: &Document,
+        id: usize,
+        form: Option<Rc<FormCtx>>,
+        base: &str,
+        for_labels: &HashMap<String, String>,
+        out: &mut Vec<Control>,
+        next_form_index: &mut usize,
+        depth: usize,
+    ) {
+        if depth > 400 {
+            return;
+        }
+        let node = &doc.nodes[id];
+        let tag_rc = node.tag.clone();
+        let tag: &str = &tag_rc;
+        if tag == "template" {
+            return; // inert content: controls inside <template> are not live
+        }
+        let mut form_ctx = form;
+        if tag == "form" && form_ctx.is_none() {
+            let action = doc.attr(id, "action").map(|a| resolve_url(base, a));
+            let method = doc
+                .attr(id, "method")
+                .map(|m| m.to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "get".to_string());
+            let index = *next_form_index;
+            *next_form_index += 1;
+            form_ctx = Some(Rc::new(FormCtx { action, method, index }));
+        }
+        // NOTE: hidden inputs ARE collected (kind == "hidden"): forms need
+        // them for submission (CSRF tokens etc.). Their values are masked
+        // in JSON/REPL output (see render_output), never in submissions.
+        macro_rules! make {
+            ($kind:expr, $name:expr, $label:expr, $value:expr, $checked:expr, $options:expr) => {{
+                let (action, method, form_index) = match &form_ctx {
+                    Some(f) => (f.action.clone(), f.method.clone(), Some(f.index)),
+                    None => (None, "get".to_string(), None),
+                };
+                let cid = format!("C{}", out.len() + 1);
+                out.push(Control { id: cid, kind: $kind, name: $name, label: $label, value: $value, checked: $checked, options: $options, action, method, form_index });
+            }};
+        }
+        match tag {
+            "input" => {
+                let kind = doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase();
+                let name = doc.attr(id, "name").unwrap_or("").to_string();
+                let idattr = doc.attr(id, "id").unwrap_or("");
+                let label = if kind == "hidden" {
+                    name.clone()
+                } else {
+                    doc.attr(id, "aria-label")
+                        .or_else(|| for_labels.get(idattr).map(|s| s.as_str()))
+                        .or_else(|| doc.attr(id, "placeholder"))
+                        .or_else(|| doc.attr(id, "value").filter(|_| matches!(kind.as_str(), "submit" | "button" | "reset")))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| name.clone())
+                };
+                let value = doc.attr(id, "value").unwrap_or("").to_string();
+                let checked = doc.has_attr(id, "checked");
+                make!(kind, name, label, value, checked, Vec::new());
+            }
+            "button" => {
+                let kind = doc.attr(id, "type").unwrap_or("submit").to_ascii_lowercase();
+                let name = doc.attr(id, "name").unwrap_or("").to_string();
+                let text = collapse_ws(&doc.subtree_text(id, 32));
+                let label = doc.attr(id, "aria-label").map(|s| s.to_string()).unwrap_or(text);
+                let value = doc.attr(id, "value").unwrap_or("").to_string();
+                make!(kind, name, label, value, false, Vec::new());
+            }
+            "select" => {
+                let name = doc.attr(id, "name").unwrap_or("").to_string();
+                let idattr = doc.attr(id, "id").unwrap_or("");
+                let label = doc
+                    .attr(id, "aria-label")
+                    .or_else(|| for_labels.get(idattr).map(|s| s.as_str()))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| name.clone());
+                let mut options: Vec<String> = Vec::new();
+                let mut value = String::new();
+                let mut stack: Vec<usize> = doc.nodes[id].children.iter().rev().cloned().collect();
+                while let Some(x) = stack.pop() {
+                    if &*doc.nodes[x].tag == "option" {
+                        let lab = collapse_ws(&doc.subtree_text(x, 8));
+                        let v = doc.attr(x, "value").unwrap_or("").to_string();
+                        if doc.has_attr(x, "selected") {
+                            value = if v.is_empty() { lab.clone() } else { v.clone() };
+                        }
+                        if v.is_empty() || v == lab {
+                            options.push(lab);
+                        } else {
+                            options.push(format!("{}={}", v, lab));
+                        }
+                    } else {
+                        for &c in doc.nodes[x].children.iter().rev() {
+                            stack.push(c);
+                        }
+                    }
+                }
+                if value.is_empty() {
+                    if let Some(first) = options.first() {
+                        value = first.split('=').next().unwrap_or(first).to_string();
+                    }
+                }
+                make!("select".to_string(), name, label, value, false, options);
+            }
+            "textarea" => {
+                let name = doc.attr(id, "name").unwrap_or("").to_string();
+                let idattr = doc.attr(id, "id").unwrap_or("");
+                let label = doc
+                    .attr(id, "aria-label")
+                    .or_else(|| for_labels.get(idattr).map(|s| s.as_str()))
+                    .or_else(|| doc.attr(id, "placeholder"))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| name.clone());
+                let value = doc.subtree_text(id, 16);
+                make!("textarea".to_string(), name, label, value, false, Vec::new());
+            }
+            _ => {}
+        }
+        for &c in &doc.nodes[id].children {
+            visit(doc, c, form_ctx.clone(), base, for_labels, out, next_form_index, depth + 1);
+        }
+    }
+
+    visit(doc, 0, None, base, &for_labels, &mut controls, &mut next_form_index, 0);
+    let _ = final_url;
+    controls
+}
+
+// ---------------------------------------------------------------- page assembly
+
+pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
+    let base = match &doc.base_href {
+        Some(b) => resolve_url(final_url, b),
+        None => final_url.to_string(),
+    };
+    let body = doc.find_first("body").unwrap_or(0);
+    let stats = compute_stats(doc);
+    let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full);
+
+    let mut r = Renderer {
+        doc,
+        base: base.clone(),
+        opts,
+        stats: &stats,
+        links: Vec::new(),
+        link_ids: HashMap::new(),
+        outline: Vec::new(),
+        tables: 0,
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    r.render(main_id, &mut lines, &mut cur, 0);
+    Renderer::flush(&mut cur, &mut lines);
+
+    // drop boilerplate repeated lines (keep first two occurrences)
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_in_fence = false;
+    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
+    let mut dropped = 0usize;
+    for line in lines {
+        if line.starts_with("```") {
+            seen_in_fence = !seen_in_fence;
+            kept.push(line);
+            continue;
+        }
+        let dedupeable = !seen_in_fence && !line.starts_with('#') && !line.contains('|') && line.trim().len() >= 8;
+        if dedupeable {
+            let e = counts.entry(line.clone()).or_insert(0);
+            *e += 1;
+            if *e > 2 {
+                dropped += 1;
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    let markdown = kept.join("\n");
+    let plain = strip_markdown(&markdown);
+
+    let mut title = doc.title.clone();
+    if title.is_empty() {
+        if let Some(h) = r.outline.first() {
+            title = h.text.clone();
+        }
+    }
+    let controls = collect_controls(doc, final_url, &base);
+    Page {
+        title,
+        description: doc.meta_description.clone(),
+        markdown,
+        plain,
+        outline: r.outline,
+        links: r.links,
+        controls,
+        main_tag: main_desc,
+        dropped_dup_lines: dropped,
+        tables: r.tables,
+    }
+}
+
+pub fn strip_markdown(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in md.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            out.push(line.to_string());
+            continue;
+        }
+        let mut s = line.trim_start().to_string();
+        if s == "---" {
+            continue;
+        }
+        if s.starts_with('|') && s.contains("---") {
+            continue;
+        }
+        while s.starts_with('#') {
+            s.remove(0);
+        }
+        s = s.trim_start().to_string();
+        if let Some(rest) = s.strip_prefix("> ") {
+            s = rest.to_string();
+        }
+        if let Some(rest) = s.strip_prefix("- ") {
+            s = rest.to_string();
+        }
+        // ordered list markers "12. "
+        let digits: usize = s.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && s[digits..].starts_with(". ") {
+            s = s[digits + 2..].to_string();
+        }
+        if s.starts_with('|') {
+            s = s.trim_matches(|c| c == '|' || c == ' ').replace(" | ", "  ");
+        }
+        s = remove_link_refs(&s).replace('`', "");
+        let s = s.trim_end().to_string();
+        if s.is_empty() {
+            if out.last().map(|l: &String| !l.is_empty()).unwrap_or(false) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        out.push(s);
+    }
+    while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+fn remove_link_refs(s: &str) -> String {
+    // remove " [L12]" sequences (ASCII pattern; byte scan is UTF-8 safe
+    // because every byte matched is < 0x80 and slices fall on ASCII boundaries)
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 3 < b.len() {
+        if b[i] == b' ' && b[i + 1] == b'[' && b[i + 2] == b'L' {
+            let mut j = i + 3;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 3 && j < b.len() && b[j] == b']' {
+                out.push_str(&s[start..i]);
+                start = j + 1;
+                i = start;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[start..]);
+    out
+}
+
+// ---------------------------------------------------------------- chunking / diff / find
+
+/// Split markdown into chunks of at most ~max_tokens tokens, breaking at
+/// heading/paragraph boundaries (sentences/chars only for huge paragraphs).
+pub fn chunk_markdown(md: &str, max_tokens: usize) -> Vec<String> {
+    let budget = if max_tokens == 0 { 1000 } else { max_tokens };
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_tokens = 0usize;
+    let flush = |cur: &mut String, cur_tokens: &mut usize, chunks: &mut Vec<String>| {
+        let t = cur.trim();
+        if !t.is_empty() {
+            chunks.push(t.to_string());
+        }
+        cur.clear();
+        *cur_tokens = 0;
+    };
+    for line in md.lines() {
+        let lt = est_tokens(line) + 1;
+        let is_heading = line.starts_with('#');
+        if is_heading && !cur.trim().is_empty() {
+            flush(&mut cur, &mut cur_tokens, &mut chunks);
+        }
+        if lt > budget {
+            flush(&mut cur, &mut cur_tokens, &mut chunks);
+            // split very long line by sentences, then by chars if needed
+            let pieces = split_long_line(line, budget);
+            for (idx, p) in pieces.iter().enumerate() {
+                if idx + 1 == pieces.len() {
+                    cur.push_str(p);
+                    cur_tokens = est_tokens(p);
+                } else {
+                    chunks.push(p.clone());
+                }
+            }
+            continue;
+        }
+        if cur_tokens + lt > budget && !cur.trim().is_empty() {
+            flush(&mut cur, &mut cur_tokens, &mut chunks);
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+        cur_tokens += lt;
+    }
+    flush(&mut cur, &mut cur_tokens, &mut chunks);
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+fn split_long_line(line: &str, budget_tokens: usize) -> Vec<String> {
+    let max_chars = budget_tokens.saturating_mul(4).max(200);
+    let mut pieces: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    for sent in line.split_inclusive(". ") {
+        let sent_chars = sent.chars().count();
+        if cur_chars + sent_chars > max_chars && !cur.is_empty() {
+            pieces.push(cur.trim().to_string());
+            cur.clear();
+            cur_chars = 0;
+        }
+        // a single huge "sentence": hard-split by chars (count tracked, not rescanned)
+        let mut rest = sent;
+        let mut rest_chars = sent_chars;
+        while rest_chars > max_chars {
+            if !cur.is_empty() {
+                pieces.push(cur.trim().to_string());
+                cur.clear();
+                cur_chars = 0;
+            }
+            let cut: String = rest.chars().take(max_chars).collect();
+            pieces.push(cut);
+            let cut_end = rest.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(rest.len());
+            rest = &rest[cut_end..];
+            rest_chars -= max_chars;
+        }
+        cur.push_str(rest);
+        cur_chars += rest_chars;
+    }
+    if !cur.trim().is_empty() {
+        pieces.push(cur.trim().to_string());
+    }
+    if pieces.is_empty() {
+        pieces.push(line.to_string());
+    }
+    pieces
+}
+
+/// Count chunks without building them (mirrors `chunk_markdown` limits).
+pub fn count_chunks(md: &str, max_tokens: usize) -> usize {
+    let budget = if max_tokens == 0 { 1000 } else { max_tokens };
+    let mut count = 0usize;
+    let mut cur_nonempty = false;
+    let mut cur_tokens = 0usize;
+    for line in md.lines() {
+        let lt = est_tokens(line) + 1;
+        if line.starts_with('#') && cur_nonempty {
+            count += 1;
+            cur_nonempty = false;
+            cur_tokens = 0;
+        }
+        if lt > budget {
+            if cur_nonempty {
+                count += 1;
+            }
+            let pieces = split_long_line(line, budget);
+            let n = pieces.len();
+            count += n.saturating_sub(1);
+            cur_nonempty = pieces.last().map(|p| !p.trim().is_empty()).unwrap_or(false);
+            cur_tokens = pieces.last().map(|p| est_tokens(p)).unwrap_or(0);
+            continue;
+        }
+        if cur_tokens + lt > budget && cur_nonempty {
+            count += 1;
+            cur_nonempty = false;
+            cur_tokens = 0;
+        }
+        if line.chars().any(|c| !c.is_whitespace()) {
+            cur_nonempty = true;
+        }
+        cur_tokens += lt;
+    }
+    if cur_nonempty {
+        count += 1;
+    }
+    count.max(1)
+}
+
+/// Unified-style line diff: common prefix/suffix trimmed, LCS on the middle
+/// (falls back to delete-all/insert-all when the middle is enormous).
+pub fn diff_texts(old: &str, new: &str) -> String {
+    if old == new {
+        return "no changes\n".to_string();
+    }
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+        suf += 1;
+    }
+    let a_mid = &a[pre..a.len() - suf];
+    let b_mid = &b[pre..b.len() - suf];
+    let mut out = String::new();
+    out.push_str(&format!("@@ -{},{} +{},{} @@\n", pre + 1, a_mid.len(), pre + 1, b_mid.len()));
+    let product = a_mid.len().saturating_mul(b_mid.len());
+    if product <= 2_000_000 && !a_mid.is_empty() && !b_mid.is_empty() {
+        // LCS lengths
+        let cols = b_mid.len() + 1;
+        let mut dp = vec![0u32; (a_mid.len() + 1) * cols];
+        let at = |dp: &Vec<u32>, i: usize, j: usize| dp[i * cols + j];
+        for i in (0..a_mid.len()).rev() {
+            for j in (0..b_mid.len()).rev() {
+                dp[i * cols + j] = if a_mid[i] == b_mid[j] {
+                    at(&dp, i + 1, j + 1) + 1
+                } else {
+                    at(&dp, i + 1, j).max(at(&dp, i, j + 1))
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a_mid.len() && j < b_mid.len() {
+            if a_mid[i] == b_mid[j] {
+                out.push_str(&format!(" {}\n", a_mid[i]));
+                i += 1;
+                j += 1;
+            } else if at(&dp, i + 1, j) >= at(&dp, i, j + 1) {
+                out.push_str(&format!("-{}\n", a_mid[i]));
+                i += 1;
+            } else {
+                out.push_str(&format!("+{}\n", b_mid[j]));
+                j += 1;
+            }
+        }
+        while i < a_mid.len() {
+            out.push_str(&format!("-{}\n", a_mid[i]));
+            i += 1;
+        }
+        while j < b_mid.len() {
+            out.push_str(&format!("+{}\n", b_mid[j]));
+            j += 1;
+        }
+    } else {
+        for l in a_mid {
+            out.push_str(&format!("-{}\n", l));
+        }
+        for l in b_mid {
+            out.push_str(&format!("+{}\n", l));
+        }
+    }
+    out.push_str(&format!("({} unchanged context lines omitted)\n", pre + suf));
+    out
+}
+
+/// Extract the markdown section under a heading (exact heading-text match
+/// first, then case-insensitive contains). Ends at the next heading of the
+/// same or higher level. Returns None when no heading matches.
+pub fn slice_section(md: &str, needle: &str) -> Option<String> {
+    let lines: Vec<&str> = md.lines().collect();
+    let heading_of = |line: &str| -> Option<(usize, String)> {
+        let t = line.trim_start();
+        let level = t.chars().take_while(|c| *c == '#').count();
+        if level == 0 || !t[level..].starts_with(' ') && !t[level..].is_empty() {
+            return None;
+        }
+        let text = t[level..].trim().trim_end_matches('#').trim().to_string();
+        Some((level, text))
+    };
+    let mut start: Option<(usize, usize)> = None; // (line idx, level)
+    for pass in 0..2 {
+        for (i, line) in lines.iter().enumerate() {
+            if let Some((level, text)) = heading_of(line) {
+                let hit = if pass == 0 {
+                    text.eq_ignore_ascii_case(needle.trim())
+                } else {
+                    contains_ci_ascii(&text, &needle.trim().to_ascii_lowercase())
+                };
+                if hit {
+                    start = Some((i, level));
+                    break;
+                }
+            }
+        }
+        if start.is_some() {
+            break;
+        }
+    }
+    let (s, lvl) = start?;
+    let mut e = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(s + 1) {
+        if let Some((l2, _)) = heading_of(line) {
+            if l2 <= lvl {
+                e = i;
+                break;
+            }
+        }
+    }
+    Some(lines[s..e].join("\n"))
+}
+
+/// Only the table lines of a markdown document (fenced code excluded).
+pub fn table_lines(md: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in md.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && line.starts_with('|') {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+/// Find excerpts around query matches. Returns (text, total_match_count).
+pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
+    let q = query.to_ascii_lowercase();
+    if q.trim().is_empty() {
+        return ("(empty query — nothing to find)".to_string(), 0);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut shown = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if contains_ci_ascii(line, &q) {
+            count += 1;
+            if shown < 30 {
+                shown += 1;
+                if !out.is_empty() {
+                    out.push_str("\n---\n");
+                }
+                let start = i.saturating_sub(1);
+                let end = (i + 2).min(lines.len());
+                for k in start..end {
+                    let mark = if k == i { ">>" } else { "  " };
+                    out.push_str(&format!("{} {}: {}\n", mark, k + 1, lines[k]));
+                }
+            }
+        }
+    }
+    (out, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chunks_small() {
+        let md = "# A\npara one two three\n\n## B\npara four five six";
+        let c = chunk_markdown(md, 5);
+        assert!(c.len() >= 2);
+        assert!(c.iter().all(|x| est_tokens(x) <= 12));
+    }
+    #[test]
+    fn diff_basic() {
+        let d = diff_texts("a\nb\nc", "a\nx\nc");
+        assert!(d.contains("-b") && d.contains("+x"));
+        assert_eq!(diff_texts("a", "a"), "no changes\n");
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::html;
+
+    #[test]
+    fn auto_close_and_stripping() {
+        let doc = html::parse(
+            "<html><head><title>T &amp; C</title><script>evil()</script></head><body>\
+             <nav><a href='/menu'>Menu</a></nav><main><article>\
+             <h1>Head</h1><ul><li>one<li>two<li>three</ul>\
+             <p>first para<p>second para with <a href='/x'>a link</a> &copy; 2026\
+             </article></main><footer>footer noise</footer></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/dir/", &ExtractOpts::default());
+        assert_eq!(page.title, "T & C");
+        assert!(page.markdown.contains("- one"), "markdown: {}", page.markdown);
+        assert!(page.markdown.contains("- two"));
+        assert!(page.markdown.contains("second para"));
+        assert!(page.markdown.contains("[L1]"));
+        assert!(!page.markdown.contains("footer noise"));
+        assert!(!page.markdown.contains("evil"));
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].url, "https://ex.com/x");
+        assert!(page.plain.contains("© 2026"));
+    }
+
+    #[test]
+    fn form_controls_collected() {
+        let doc = html::parse(
+            "<body><form action='/go' method='post'><label for='e'>Email</label>\
+             <input id='e' name='email' type='email'>\
+             <select name='p'><option value='a'>A</option><option selected value='b'>B</option></select>\
+             <input type='checkbox' name='ok' checked>\
+             <button type='submit' name='via' value='1'>Go</button></form></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert_eq!(page.controls.len(), 4);
+        assert_eq!(page.controls[0].label, "Email");
+        assert_eq!(page.controls[1].value, "b");
+        assert!(page.controls[2].checked);
+        assert_eq!(page.controls[3].method, "post");
+        assert_eq!(page.controls[0].action.as_deref(), Some("https://ex.com/go"));
+    }
+
+    #[test]
+    fn hidden_control_and_form_index() {
+        let doc = html::parse(
+            "<body><form action='/a'><input type='hidden' name='tok' value='sekrit'><input name='q'></form>             <form action='/a'><input name='other'></form></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        // hidden input collected; distinct forms get distinct indexes even with same action
+        assert_eq!(page.controls.len(), 3);
+        assert_eq!(page.controls[0].kind, "hidden");
+        assert_eq!(page.controls[0].value, "sekrit");
+        assert_eq!(page.controls[0].form_index, Some(0));
+        assert_eq!(page.controls[2].form_index, Some(1));
+    }
+
+    #[test]
+    fn section_and_tables() {
+        let md = "# Top\nintro\n\n## Bench\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n## Other\ntext";
+        let s = slice_section(md, "bench").unwrap();
+        assert!(s.starts_with("## Bench"));
+        assert!(s.contains("| 1 | 2 |"));
+        assert!(!s.contains("Other"));
+        assert!(slice_section(md, "missing").is_none());
+        let tbl = table_lines(md);
+        assert!(tbl.contains("| a | b |"));
+        assert!(!tbl.contains("intro"));
+    }
+
+    #[test]
+    fn find_empty_query() {
+        let (text, n) = find_excerpts("a\nb", "");
+        assert_eq!(n, 0);
+        assert!(text.contains("empty"));
+    }
+
+    #[test]
+    fn colspan_repeats_cell() {
+        let doc = html::parse("<body><table><tr><td colspan='2'>wide</td><td>x</td></tr></table></body>");
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("| wide | wide | x |"), "md: {}", page.markdown);
+    }
+}
