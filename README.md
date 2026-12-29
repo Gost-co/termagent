@@ -22,7 +22,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.3.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.4.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -215,6 +215,8 @@ One compact JSON line per page: title, outline heads, link count, est. tokens.
 Discovery walks **every** anchor in each document (nav/header included), so
 hub pages are mapped properly; fetching uses bounded parallelism (8 pooled
 workers, stable input order). Use `--any-host` to follow off-origin links.
+Point it at a `sitemap.xml` and it walks the listed URLs instead. `--query X`
+adds a per-page `matches` count to each JSONL line.
 
 ### Local HTTP API for agents
 
@@ -248,6 +250,21 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--no-images`, `--no-cache`, `--ignore-robots`, `--timeout S` (20),
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
+
+## v1.4.0 changes
+
+- **Feeds**: RSS (`<item>`) and Atom (`<entry>`) documents extract to lean
+  item lists (title, summary, resolvable `[L#]` link) in fetch/paste/crawl/serve;
+  readable JSON shows `"mt":"feed"`.
+- **Sitemap crawl**: `crawl <sitemap.xml>` walks every `<loc>`; `--query`
+  annotates each page with a match count.
+- **TUI mouse**: wheel scrolls, click selects a link on that line,
+  double-click follows it; footer shows `~N tok · -P%` for the open page.
+- **Fixes**: `--fail` honours min-format statuses; `bench` exits 1 when a
+  target fails; stdout is broken-pipe safe (no panic under `head`);
+  REPL `view` after `paste` explains itself; pathologically deep nesting
+  flattens instead of dropping content; min format drops link text when the
+  link already appears inline in `c`.
 
 ## Minimum-token format (default for agents)
 
@@ -335,7 +352,7 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 24 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 29 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls

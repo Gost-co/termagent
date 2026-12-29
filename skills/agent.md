@@ -47,10 +47,13 @@ termagent repl URL     # interactive: open/text/md/json/outline/links/controls/c
 termagent view URL     # humans: full-screen TUI on a TTY; piped => plain markdown (safe for agents)
 ```
 
+Feeds: RSS/Atom URLs extract like pages (items as `##` headings, `[L#]` refs; readable JSON `"mt":"feed"`).
+
 ## Bigger jobs
 
 ```bash
 termagent crawl URL --depth 1 --max-pages 20   # JSONL site map, parallel (nav links included), same-host (add --any-host)
+termagent crawl URL/sitemap.xml --depth 1 --max-pages 50 --query TERM  # sitemap walk + per-page matches count
 termagent serve --port 8787                    # threaded API: GET/POST /fetch?url=...&format=json&max_tokens=1500 (POST JSON body ok), GET /health
 termagent parse saved.html --json              # offline extraction (--base URL fixes relative links)
 termagent bench URL file.html                  # ms + raw→extracted tokens + saved %

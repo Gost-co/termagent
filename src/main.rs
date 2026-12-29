@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.3.0";
+const VERSION: &str = "1.4.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -300,10 +300,12 @@ fn run(cli: Cli) -> i32 {
                             return 1;
                         }
                     } else {
-                        print!("{}", out);
+                        let mut so = std::io::stdout();
+                        let _ = so.write_all(out.as_bytes());
                         if !out.ends_with('\n') {
-                            println!();
+                            let _ = so.write_all(b"\n");
                         }
+                        let _ = so.flush();
                     }
                     if status_bad {
                         1
@@ -345,11 +347,13 @@ fn output_status_bad(out: &str, params: &FetchParams) -> bool {
     if params.resolved_format() != "json" {
         return false;
     }
-    if let Some(p) = out.find("\"status\":") {
-        let rest = &out[p + 9..];
-        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(code) = num.parse::<u32>() {
-            return code >= 400;
+    for key in ["\"status\":", "\"st\":"] {
+        if let Some(pos) = out.find(key) {
+            let rest = &out[pos + key.len()..];
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = num.parse::<u32>() {
+                return code >= 400;
+            }
         }
     }
     false
@@ -407,7 +411,9 @@ fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
 /// text) passes through as-is with a heading outline.
 fn source_page(source: &str, base_url: &str, params: &FetchParams) -> (FetchResult, Page) {
     let t0 = std::time::Instant::now();
-    let (page, content_type) = if looks_like_html(source) {
+    let (page, content_type) = if extract::looks_like_feed(source) {
+        (feed_page(source, base_url), "application/xml")
+    } else if looks_like_html(source) {
         let doc = html::parse(source);
         (extract::extract(&doc, base_url, &params.extract_opts()), "text/html")
     } else {
@@ -472,10 +478,12 @@ fn emit_rendered(cli: &Cli, params: &FetchParams, res: &FetchResult, page: &Page
                     return 1;
                 }
             } else {
-                print!("{}", out);
+                let mut so = std::io::stdout();
+                let _ = so.write_all(out.as_bytes());
                 if !out.ends_with('\n') {
-                    println!();
+                    let _ = so.write_all(b"\n");
                 }
+                let _ = so.flush();
             }
             0
         }
@@ -596,7 +604,16 @@ fn plain_page(body: &str) -> Page {
     }
 }
 
+fn feed_page(body: &str, final_url: &str) -> Page {
+    let cleaned = body.replace("<![CDATA[", "").replace("]]>", "");
+    let doc = html::parse(&cleaned);
+    extract::extract_feed(&doc, final_url)
+}
+
 fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
+    if extract::looks_like_feed(&res.body) {
+        return feed_page(&res.body, &res.final_url);
+    }
     if is_probably_html(res) {
         let doc = html::parse(&res.body);
         extract::extract(&doc, &res.final_url, opts)
@@ -1211,7 +1228,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                             Some(b) => l.url.strip_prefix(b.as_str()).unwrap_or(&l.url),
                             None => &l.url,
                         };
-                        if l.text.is_empty() || l.text == l.url {
+                        if l.text.is_empty() || l.text == l.url || kind != "links" {
                             format!("[{},{}]", json_str(&l.id), json_str(u))
                         } else {
                             format!("[{},{},{}]", json_str(&l.id), json_str(&l.text), json_str(u))
@@ -1452,7 +1469,18 @@ fn run_repl(cli: &Cli) -> i32 {
 
     loop {
         if interactive {
-            print!("termagent> ");
+            let label = match &current {
+                Some((_, pg, _)) => {
+                    let tt = pg.title.trim();
+                    if tt.is_empty() {
+                        "termagent".to_string()
+                    } else {
+                        tt.chars().take(28).collect::<String>()
+                    }
+                }
+                None => "termagent".to_string(),
+            };
+            print!("{}> ", label);
             let _ = std::io::stdout().flush();
         }
         let mut line = String::new();
@@ -1646,7 +1674,14 @@ fn run_repl(cli: &Cli) -> i32 {
                 }
             }
             "view" => {
-                let start_opt = current.as_ref().map(|(_, _, u)| u.clone());
+                let start_opt = match &current {
+                    Some((_, _, k)) if k == "paste" => {
+                        println!("pasted page: use text/md/json/find commands (view needs a URL or file)");
+                        None
+                    }
+                    Some((_, _, u)) => Some(u.clone()),
+                    None => None,
+                };
                 match start_opt {
                     Some(start) => {
                         if let Some((r2, p2, url2)) = tui::run_with_agent(&agent, &params, &start) {
@@ -1656,7 +1691,11 @@ fn run_repl(cli: &Cli) -> i32 {
                             current = Some((r2, p2, url2));
                         }
                     }
-                    None => println!("nothing open"),
+                    None => {
+                        if current.is_none() {
+                            println!("nothing open");
+                        }
+                    }
                 }
             }
             "click" => {
@@ -1755,13 +1794,58 @@ struct CrawlItem {
     est_tokens: usize,
     outline: Vec<extract::OutlineItem>,
     links: Vec<String>,
+    matches: Option<usize>,
     error: Option<String>,
+}
+
+fn sitemap_locs(body: &str) -> Option<Vec<String>> {
+    if !body.contains("<urlset") && !body.contains("<sitemapindex") {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(i) = rest.find("<loc>") {
+        let after = &rest[i + 5..];
+        match after.find("</loc>") {
+            Some(j) => {
+                out.push(after[..j].trim().to_string());
+                rest = &after[j + 6..];
+            }
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn count_ci(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.to_ascii_lowercase();
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(i) = h[from..].find(&n) {
+        count += 1;
+        from += i + n.len();
+    }
+    count
 }
 
 fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem {
     match fetch::fetch(agent, url, &params.fetch_opts(), &Request::get()) {
         Ok(res) => {
-            let (page, links) = if is_probably_html(&res) {
+            let (page, links) = if let Some(locs) = sitemap_locs(&res.body) {
+                let mut pg = plain_page(&res.final_url);
+                pg.title = "sitemap".to_string();
+                pg.markdown = format!("sitemap: {} urls", locs.len());
+                pg.plain = pg.markdown.clone();
+                (pg, locs.iter().map(|u| strip_fragment(u)).collect())
+            } else if is_probably_html(&res) {
                 let doc = html::parse(&res.body);
                 let main_page = extract::extract(&doc, &res.final_url, &params.extract_opts());
                 // Discovery walks every anchor in the document (nav/header
@@ -1778,6 +1862,7 @@ fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem
                 status: res.status,
                 title: page.title.clone(),
                 est_tokens: est_tokens(&page.markdown),
+                matches: params.query.as_ref().map(|q| count_ci(&page.markdown, q)),
                 outline: page.outline.iter().take(6).cloned().collect(),
                 links,
                 error: None,
@@ -1791,6 +1876,7 @@ fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem
             est_tokens: 0,
             outline: Vec::new(),
             links: Vec::new(),
+            matches: None,
             error: Some(e),
         },
     }
@@ -1811,6 +1897,8 @@ fn run_crawl(cli: &Cli) -> i32 {
     let mut level: Vec<String> = vec![strip_fragment(&seed)];
     let mut budget: usize = params.max_pages;
 
+    let mut stdout = std::io::stdout().lock();
+    let mut broken_pipe = false;
     for _depth in 0..=params.depth {
         if level.is_empty() || budget == 0 {
             break;
@@ -1846,19 +1934,31 @@ fn run_crawl(cli: &Cli) -> i32 {
 
         let mut next: Vec<String> = Vec::new();
         for item in &results {
+            if broken_pipe {
+                break;
+            }
             let outline_json: Vec<String> = item.outline.iter().map(|o| format!("{{\"level\":{},\"text\":{}}}", o.level, json_str(&o.text))).collect();
+            let matches_part = match item.matches {
+                Some(m) => format!(",\"matches\":{}", m),
+                None => String::new(),
+            };
             match &item.error {
-                Some(e) => println!("{{\"url\":{},\"error\":{}}}", json_str(&item.url), json_str(e)),
-                None => println!(
-                    "{{\"url\":{},\"final_url\":{},\"status\":{},\"title\":{},\"est_tokens\":{},\"links\":{},\"outline\":[{}]}}",
+                Some(e) => {
+                    if writeln!(stdout, "{{\"url\":{},\"error\":{}}}", json_str(&item.url), json_str(e)).is_err() {
+                        broken_pipe = true;
+                    }
+                }
+                None => { if writeln!(stdout,
+                    "{{\"url\":{},\"final_url\":{},\"status\":{},\"title\":{},\"est_tokens\":{},\"links\":{},\"outline\":[{}]{}}}",
                     json_str(&item.url),
                     json_str(&item.final_url),
                     item.status,
                     json_str(&item.title),
                     item.est_tokens,
                     item.links.len(),
-                    outline_json.join(",")
-                ),
+                    outline_json.join(","),
+                    matches_part
+                ).is_err() { broken_pipe = true; } }
             }
             for l in &item.links {
                 if visited.insert(l.clone()) {
@@ -1868,12 +1968,26 @@ fn run_crawl(cli: &Cli) -> i32 {
                 }
             }
         }
+        if broken_pipe {
+            break;
+        }
         level = next;
+        if std::io::stderr().is_terminal() {
+            eprintln!("crawl: depth {} done, {} queued", _depth, level.len());
+        }
     }
     0
 }
 
 // ---------------------------------------------------------------- bench
+
+fn looks_like_file_path(s: &str) -> bool {
+    if s.contains("://") {
+        return false;
+    }
+    let l = s.to_ascii_lowercase();
+    l.ends_with(".html") || l.ends_with(".htm") || l.ends_with(".xhtml") || l.ends_with(".shtml") || l.ends_with(".xml")
+}
 
 fn run_bench(cli: &Cli) -> i32 {
     if cli.positional.is_empty() {
@@ -1883,16 +1997,22 @@ fn run_bench(cli: &Cli) -> i32 {
     let params = cli.params.clone();
     let agent = fetch::make_agent(params.timeout);
     let json = params.resolved_format() == "json";
+    let mut failures = 0usize;
     for target in &cli.positional {
         let t0 = std::time::Instant::now();
         let (body, final_url, from_cache) = if PathBuf::from(target).exists() {
             match std::fs::read_to_string(target) {
                 Ok(s) => (s, target.clone(), false),
                 Err(e) => {
+                    failures += 1;
                     eprintln!("{}: error {}", target, e);
                     continue;
                 }
             }
+        } else if looks_like_file_path(target) {
+            failures += 1;
+            eprintln!("{}: error reading file: not found (or pass a full URL)", target);
+            continue;
         } else {
             let mut p = params.clone();
             p.no_cache = true;
@@ -1903,6 +2023,7 @@ fn run_bench(cli: &Cli) -> i32 {
                     (r.body, fu, fc)
                 }
                 Err(e) => {
+                    failures += 1;
                     eprintln!("{}: error {}", target, e);
                     continue;
                 }
@@ -1933,7 +2054,7 @@ fn run_bench(cli: &Cli) -> i32 {
             );
         }
     }
-    0
+    if failures > 0 { 1 } else { 0 }
 }
 
 // ---------------------------------------------------------------- serve
@@ -2477,7 +2598,7 @@ mod tests {
         let (res, page) = source_page("<html><head><title>Tt</title></head><body><article><h1>Tt</h1><p>Body text</p><p><a href=\"https://example.com/x\">x</a></p></article></body></html>", "https://example.com/", &params);
         let out = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out.starts_with("{\"v\":2"), "out={}", out);
-        assert!(out.contains("\"li\":[[\"L1\",\"x\""), "out={}", out);
+        assert!(out.contains("\"li\":[[\"L1\",\"https://example.com/x\"]]"), "out={}", out);
         assert!(!out.contains("\"tool\""), "out={}", out);
     }
 
@@ -2502,5 +2623,37 @@ mod tests {
         let (res, page) = source_page("<html><head><title>T</title></head><body><nav><a href=\"/x\">nav</a></nav><article><h1>Head</h1><p>Real content here.</p></article></body></html>", "https://example.com/", &params);
         assert_eq!(res.status, 200);
         assert!(page.markdown.contains("Real content here."));
+    }
+}
+
+#[cfg(test)]
+mod tests2 {
+    use super::*;
+
+    #[test]
+    fn sitemap_locs_parse() {
+        let xml = "<urlset><url><loc>https://ex.com/a</loc></url><url><loc>https://ex.com/b</loc></url></urlset>";
+        let locs = sitemap_locs(xml).unwrap();
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[1], "https://ex.com/b");
+        assert!(sitemap_locs("<html>nope</html>").is_none());
+    }
+
+    #[test]
+    fn status_bad_min_and_readable() {
+        let mut p = FetchParams::default();
+        p.format = "json".into();
+        assert!(output_status_bad("{\"v\":2,\"st\":404}", &p));
+        assert!(!output_status_bad("{\"v\":2,\"f\":\"x\"}", &p));
+        assert!(output_status_bad("{\"status\":500}", &p));
+        assert!(!output_status_bad("{\"status\":200}", &p));
+    }
+
+    #[test]
+    fn bench_file_path_detection() {
+        assert!(looks_like_file_path("/tmp/nope.html"));
+        assert!(looks_like_file_path("page.xml"));
+        assert!(!looks_like_file_path("https://example.com/page.html"));
+        assert!(!looks_like_file_path("https://example.com"));
     }
 }

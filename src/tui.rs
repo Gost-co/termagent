@@ -45,7 +45,7 @@ pub fn run_with_agent(agent: &ureq::Agent, params: &FetchParams, start_url: &str
 
     let _guard = RawGuard::new();
     let mut out = std::io::stdout();
-    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J"); // alternate screen, hide cursor
+    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?1000h\x1b[?1006h"); // alternate screen, hide cursor, mouse on
     let _ = out.flush();
 
     let mut tui = Tui {
@@ -66,11 +66,13 @@ pub fn run_with_agent(agent: &ureq::Agent, params: &FetchParams, start_url: &str
         match_pos: 0,
         status: String::new(),
         show_help: false,
+        last_click: None,
+        stats: String::new(),
     };
     tui.load(start_url, true);
     tui.run_loop(&mut out);
 
-    let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l"); // reset, show cursor, leave alternate screen
+    let _ = out.write_all(b"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"); // reset, mouse off, show cursor, leave alternate screen
     let _ = out.flush();
     tui.current.take()
 }
@@ -136,6 +138,7 @@ enum Key {
     Home,
     End,
     CtrlC,
+    Mouse(u8, i32, i32, bool), // button, x, y, press
     Unknown,
 }
 
@@ -178,6 +181,9 @@ fn read_escape() -> Key {
         Some(b) => b,
         None => return Key::Unknown,
     };
+    if third == b'<' {
+        return read_mouse_sgr();
+    }
     match third {
         b'A' => Key::Up,
         b'B' => Key::Down,
@@ -203,6 +209,34 @@ fn read_escape() -> Key {
             Key::End
         }
         _ => Key::Unknown,
+    }
+}
+
+fn read_mouse_sgr() -> Key {
+    let mut buf = String::new();
+    for _ in 0..16 {
+        if !poll_readable(25) {
+            break;
+        }
+        match read_byte() {
+            Some(b'M') => return parse_mouse(&buf, true),
+            Some(b'm') => return parse_mouse(&buf, false),
+            Some(b) if b.is_ascii_digit() || b == b';' => buf.push(b as char),
+            _ => break,
+        }
+    }
+    Key::Unknown
+}
+
+fn parse_mouse(s: &str, press: bool) -> Key {
+    let mut it = s.split(';');
+    let b: i32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(-1);
+    let x: i32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let y: i32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if b < 0 {
+        Key::Unknown
+    } else {
+        Key::Mouse(b as u8, x, y, press)
     }
 }
 
@@ -344,6 +378,8 @@ const HELP_LINES: &[&str] = &[
     "/                       search text (n / N = next / previous)",
     "o                       open URL",
     "?                       toggle this help",
+    "mouse wheel           scroll",
+    "click link            select (double-click follows)",
     "q / Esc / Ctrl-C        quit",
     "",
     "Content is extracted article text: main content only,",
@@ -375,6 +411,8 @@ struct Tui<'a> {
     match_pos: usize,
     status: String,
     show_help: bool,
+    last_click: Option<(usize, std::time::Instant)>,
+    stats: String,
 }
 
 fn term_size() -> (usize, usize) {
@@ -437,6 +475,10 @@ impl<'a> Tui<'a> {
                     self.history.push(key.clone());
                     self.hist_pos = self.history.len();
                 }
+                let tok = crate::util::est_tokens(&page.markdown);
+                let raw = crate::util::est_tokens(&res.body);
+                let saved = if raw > tok && raw > 0 { 100 * (raw - tok) / raw } else { 0 };
+                self.stats = format!("~{} tok · -{}%", tok, saved);
                 self.current = Some((res, page, key));
                 self.scroll = 0;
                 self.selected = 0;
@@ -486,6 +528,28 @@ impl<'a> Tui<'a> {
             self.scroll = line;
         } else if line >= self.scroll + rows {
             self.scroll = line + 1 - rows;
+        }
+    }
+
+    fn select_link_on_line(&mut self, line_idx: usize) {
+        if line_idx >= self.lines.len() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let again = self.last_click.map(|(l, tm)| l == line_idx && tm.elapsed() < std::time::Duration::from_millis(400)).unwrap_or(false);
+        self.last_click = Some((line_idx, now));
+        let found = self.refs.iter().position(|l| self.lines[line_idx].text.contains(&format!("[{}]", l.id)));
+        match found {
+            Some(i) => {
+                self.selected = i;
+                if again {
+                    let url = self.refs[i].url.clone();
+                    self.load(&url, true);
+                }
+            }
+            None => {
+                self.status = "no link on that line".to_string();
+            }
         }
     }
 
@@ -625,11 +689,12 @@ impl<'a> Tui<'a> {
                         None => "-".to_string(),
                     };
                     format!(
-                        " {}/{} · links:{} sel:{} · [Tab]link [Enter]follow [/]search [o]open [?]help [q]quit ",
+                        " {}/{} · links:{} sel:{} · {} · [Tab]link [Enter]follow [/]search [o]open [?]help [q]quit ",
                         if self.content_len() == 0 { 0 } else { self.scroll + 1 },
                         self.content_len(),
                         self.refs.len(),
-                        sel
+                        sel,
+                        self.stats
                     )
                 }
             }
@@ -695,6 +760,18 @@ impl<'a> Tui<'a> {
                     Key::Char('G') | Key::End => self.scroll = usize::MAX / 2,
                     Key::Tab => self.cycle_link(1),
                     Key::BackTab => self.cycle_link(-1),
+                    Key::Mouse(btn, _x, y, press) => {
+                        if press {
+                            if btn & 67 == 64 {
+                                self.scroll = self.scroll.saturating_sub(3);
+                            } else if btn & 67 == 65 {
+                                self.scroll += 3;
+                            } else if btn & 3 == 0 {
+                                let row = self.scroll + (y as usize).saturating_sub(2);
+                                self.select_link_on_line(row);
+                            }
+                        }
+                    }
                     Key::Enter => {
                         if let Some(link) = self.refs.get(self.selected).cloned() {
                             let mut target = link.url.clone();

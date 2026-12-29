@@ -339,6 +339,24 @@ impl<'a> Renderer<'a> {
 
     fn render(&mut self, id: usize, out: &mut Vec<String>, cur: &mut String, depth: usize) {
         if depth > 200 {
+            // Pathologically deep nesting: flatten the remaining text
+            // iteratively instead of dropping it (recursion guard).
+            let mut stack: Vec<usize> = vec![id];
+            let mut guard = 0usize;
+            while let Some(nid) = stack.pop() {
+                let node = &self.doc.nodes[nid];
+                if &*node.tag == "#text" {
+                    Self::push_text(cur, &node.text);
+                } else if !self.skip(nid) {
+                    for &c in node.children.iter().rev() {
+                        stack.push(c);
+                    }
+                }
+                guard += 1;
+                if guard > 200_000 {
+                    break;
+                }
+            }
             return;
         }
         let node = &self.doc.nodes[id];
@@ -828,6 +846,128 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
 }
 
 // ---------------------------------------------------------------- page assembly
+
+pub fn looks_like_feed(body: &str) -> bool {
+    let head: String = body.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    head.contains("<rss")
+        || head.contains("<feed")
+        || head.contains("<rdf")
+        || (head.contains("<?xml") && (head.contains("<channel") || head.contains("<entry") || head.contains("<item")))
+}
+
+fn feed_node_text(doc: &Document, id: usize) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<usize> = vec![id];
+    while let Some(nid) = stack.pop() {
+        let node = &doc.nodes[nid];
+        if &*node.tag == "#text" {
+            out.push_str(&node.text);
+            out.push(' ');
+        } else {
+            for &c in node.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+    collapse_ws(&out).trim().to_string()
+}
+
+fn feed_child(doc: &Document, item: usize, tags: &[&str]) -> Option<usize> {
+    doc.nodes[item].children.iter().copied().find(|&c| tags.iter().any(|t| *t == &*doc.nodes[c].tag))
+}
+
+/// RSS/Atom extraction: feed title + up to 50 items (title, link ref,
+/// summary) as lean markdown with resolvable [L#] refs.
+pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
+    let mut feed_title = String::new();
+    let mut items: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = vec![0];
+    while let Some(id) = stack.pop() {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if tag == "channel" && feed_title.is_empty() {
+            if let Some(tc) = feed_child(doc, id, &["title"]) {
+                feed_title = feed_node_text(doc, tc);
+            }
+        }
+        if tag == "feed" && feed_title.is_empty() {
+            if let Some(tc) = feed_child(doc, id, &["title"]) {
+                feed_title = feed_node_text(doc, tc);
+            }
+        }
+        if tag == "item" || tag == "entry" {
+            items.push(id);
+        }
+        for &c in node.children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    let mut links: Vec<LinkRef> = Vec::new();
+    let mut outline: Vec<OutlineItem> = Vec::new();
+    let mut md = String::new();
+    for item in items.into_iter().take(50) {
+        let title = feed_child(doc, item, &["title"]).map(|c| feed_node_text(doc, c)).unwrap_or_default();
+        let title = if title.is_empty() { "(untitled)".to_string() } else { title };
+        let mut url = String::new();
+        if let Some(lc) = feed_child(doc, item, &["link"]) {
+            if let Some(h) = doc.attr(lc, "href") {
+                if !h.trim().is_empty() {
+                    url = resolve_url(final_url, h.trim());
+                }
+            }
+            if url.is_empty() {
+                let mut txt = feed_node_text(doc, lc);
+                if txt.is_empty() {
+                    // RSS <link>text</link>: the HTML parser treats <link>
+                    // as void, so the URL text lands in the next sibling.
+                    let sibs = &doc.nodes[item].children;
+                    if let Some(pos) = sibs.iter().position(|&c| c == lc) {
+                        if let Some(&nx) = sibs.get(pos + 1) {
+                            if &*doc.nodes[nx].tag == "#text" {
+                                txt = doc.nodes[nx].text.trim().to_string();
+                            }
+                        }
+                    }
+                }
+                if txt.starts_with("http") {
+                    url = resolve_url(final_url, &txt);
+                }
+            }
+        }
+        let summary = ["description", "summary", "content"]
+            .iter()
+            .filter_map(|tg| feed_child(doc, item, &[*tg]).map(|c| feed_node_text(doc, c)))
+            .find(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, 400))
+            .unwrap_or_default();
+        md.push_str(&format!("## {}", title));
+        if !url.is_empty() {
+            let id = format!("L{}", links.len() + 1);
+            links.push(LinkRef { id: id.clone(), text: truncate_chars(&title, 120), url });
+            md.push_str(&format!(" [{}]", id));
+        }
+        md.push('\n');
+        if !summary.is_empty() {
+            md.push_str(&summary);
+            md.push('\n');
+        }
+        md.push('\n');
+        outline.push(OutlineItem { level: 2, text: title });
+    }
+    let markdown = md.trim_end().to_string();
+    Page {
+        title: feed_title,
+        description: String::new(),
+        plain: strip_markdown(&markdown),
+        markdown,
+        outline,
+        links,
+        controls: Vec::new(),
+        main_tag: "feed".to_string(),
+        dropped_dup_lines: 0,
+        tables: 0,
+    }
+}
 
 pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     let base = match &doc.base_href {
@@ -1373,5 +1513,31 @@ mod integration_tests {
         let doc = html::parse("<body><table><tr><td colspan='2'>wide</td><td>x</td></tr></table></body>");
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(page.markdown.contains("| wide | wide | x |"), "md: {}", page.markdown);
+    }
+}
+
+#[cfg(test)]
+mod tests2 {
+    use super::*;
+
+    #[test]
+    fn feed_extraction() {
+        let xml = "<rss><channel><title>Example Feed</title><item><title>First Post</title><link>https://ex.com/1</link><description>Summary one</description></item><item><title>Second</title><link>https://ex.com/2</link><description>Summary two</description></item></channel></rss>";
+        assert!(looks_like_feed(xml));
+        let doc = crate::html::parse(xml);
+        let page = extract_feed(&doc, "https://ex.com/feed.xml");
+        assert_eq!(page.title, "Example Feed");
+        assert!(page.markdown.contains("First Post"), "md={}", page.markdown);
+        assert!(page.markdown.contains("Summary two"), "md={}", page.markdown);
+        assert_eq!(page.links.len(), 2);
+        assert_eq!(page.links[0].url, "https://ex.com/1");
+    }
+
+    #[test]
+    fn deep_nesting_flattens() {
+        let xml = format!("{}<p>deep text</p>{}", "<div>".repeat(2000), "</div>".repeat(2000));
+        let doc = crate::html::parse(&xml);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("deep text"), "md={}", page.markdown);
     }
 }
