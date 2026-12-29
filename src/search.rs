@@ -35,19 +35,19 @@ pub fn engine_name(engine: Engine) -> &'static str {
 
 pub fn search_url(query: &str, engine: Engine, page: usize) -> String {
     let q = pct_encode(query, true);
-    let page = page.max(1);
+    let page = page.max(1).min(10_000);
     match engine {
         Engine::DdgHtml => {
             let base = format!("https://html.duckduckgo.com/html/?q={}", q);
-            if page > 1 { format!("{}&s={}", base, (page - 1) * 10) } else { base }
+            if page > 1 { format!("{}&s={}", base, (page - 1).saturating_mul(10)) } else { base }
         }
         Engine::DdgLite => {
             let base = format!("https://lite.duckduckgo.com/lite/?q={}", q);
-            if page > 1 { format!("{}&s={}", base, (page - 1) * 10) } else { base }
+            if page > 1 { format!("{}&s={}", base, (page - 1).saturating_mul(10)) } else { base }
         }
         Engine::Bing => {
             let base = format!("https://www.bing.com/search?q={}", q);
-            if page > 1 { format!("{}&first={}", base, 1 + (page - 1) * 10) } else { base }
+            if page > 1 { format!("{}&first={}", base, 1 + (page - 1).saturating_mul(10)) } else { base }
         }
         // Marginalia's pagination needs a session token (sst=…) minted by
         // a first-page response, so stateless --page>1 cannot page there;
@@ -430,6 +430,7 @@ mod tests {
         assert_eq!(search_url("x", Engine::Bing, 1), "https://www.bing.com/search?q=x");
         assert_eq!(search_url("rust lang", Engine::Marginalia, 1), "https://search.marginalia.nu/search?query=rust+lang");
         assert_eq!(search_url("rust lang", Engine::Marginalia, 3), search_url("rust lang", Engine::Marginalia, 1));
+        assert!(search_url("x", Engine::DdgHtml, usize::MAX).ends_with("&s=99990"));
     }
 
     #[test]

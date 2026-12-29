@@ -1308,7 +1308,12 @@ fn j_expect(c: &[char], i: &mut usize, lit: &str) -> Option<()> {
     Some(())
 }
 
-fn j_parse_value(c: &[char], i: &mut usize) -> Option<JVal> {
+fn j_parse_value(c: &[char], i: &mut usize, depth: usize) -> Option<JVal> {
+    // Hostile/deeply-nested JSON-LD must not overflow the stack (parser,
+    // writer, and JVal drop all recurse); real-world JSON-LD is shallow.
+    if depth > 200 {
+        return None;
+    }
     j_skip_ws(c, i);
     match *c.get(*i)? {
         '{' => {
@@ -1327,7 +1332,7 @@ fn j_parse_value(c: &[char], i: &mut usize) -> Option<JVal> {
                     return None;
                 }
                 *i += 1;
-                let val = j_parse_value(c, i)?;
+                let val = j_parse_value(c, i, depth + 1)?;
                 obj.push((key, val));
                 j_skip_ws(c, i);
                 match c.get(*i) {
@@ -1352,7 +1357,7 @@ fn j_parse_value(c: &[char], i: &mut usize) -> Option<JVal> {
                 return Some(JVal::Arr(arr));
             }
             loop {
-                arr.push(j_parse_value(c, i)?);
+                arr.push(j_parse_value(c, i, depth + 1)?);
                 j_skip_ws(c, i);
                 match c.get(*i) {
                     Some(',') => {
@@ -1396,7 +1401,7 @@ fn j_parse_value(c: &[char], i: &mut usize) -> Option<JVal> {
 fn parse_json(s: &str) -> Option<JVal> {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
-    j_parse_value(&chars, &mut i)
+    j_parse_value(&chars, &mut i, 0)
 }
 
 fn jval_write(v: &JVal, out: &mut String) {
@@ -2832,5 +2837,21 @@ mod tests8 {
         let hpos = out.find("Borrowing Guide").unwrap_or(usize::MAX);
         let ppos = out.find("plain borrowing").unwrap_or(usize::MAX);
         assert!(hpos < ppos, "heading not ranked first: {}", out);
+    }
+}
+
+#[cfg(test)]
+mod tests_deep {
+    use super::*;
+    #[test]
+    fn deep_json_rejected_not_crash() {
+        let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+        assert!(parse_json(&deep).is_none());
+        let html = format!(
+            "<html><head><script type=\"application/ld+json\">{{\"@type\":\"Article\",\"headline\":\"x\",\"w\":{}}}</script></head><body><p>b</p></body></html>",
+            deep
+        );
+        let doc = crate::html::parse(&html);
+        let _ = extract_structured(&doc); // must return, not abort
     }
 }

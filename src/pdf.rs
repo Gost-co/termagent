@@ -447,6 +447,8 @@ fn inc_code(code: &[u8], k: usize) -> Option<Vec<u8>> {
     }
 }
 
+const MAX_CMAP_ENTRIES: usize = 262_144;
+
 fn parse_cmap(text: &str) -> Option<CMap> {
     let mut map: HashMap<Vec<u8>, String> = HashMap::new();
     let mut code_len = 1usize;
@@ -459,6 +461,9 @@ fn parse_cmap(text: &str) -> Option<CMap> {
         let toks = hex_tokens(sec);
         let mut it = toks.iter();
         while let (Some(code), Some(dst)) = (it.next(), it.next()) {
+            if map.len() >= MAX_CMAP_ENTRIES {
+                break;
+            }
             map.insert(hex_bytes(code), utf16be_of(dst));
         }
     }
@@ -472,6 +477,9 @@ fn parse_cmap(text: &str) -> Option<CMap> {
             let hi = hex_bytes(&toks[1]);
             if line.contains('[') {
                 for (k, dst) in toks[2..].iter().enumerate() {
+                    if map.len() >= MAX_CMAP_ENTRIES {
+                        break;
+                    }
                     if let Some(code) = inc_code(&lo, k) {
                         map.insert(code, utf16be_of(dst));
                     }
@@ -482,7 +490,7 @@ fn parse_cmap(text: &str) -> Option<CMap> {
                 let base_units: Vec<u16> = utf16be_of(&toks[2]).encode_utf16().collect();
                 if let Some(&last0) = base_units.last() {
                     let mut n = lo_n;
-                    while n <= hi_n {
+                    while n <= hi_n && map.len() < MAX_CMAP_ENTRIES {
                         let off = (n - lo_n) as u16;
                         let mut u = base_units.clone();
                         if let Some(l) = u.last_mut() {
@@ -941,3 +949,19 @@ mod tests2 {
     }
 }
 
+
+#[cfg(test)]
+mod tests3 {
+    use super::*;
+    #[test]
+    fn cmap_total_entries_capped() {
+        let mut text = String::from("begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n400 beginbfrange\n");
+        for i in 0..400u32 {
+            let lo = i * 2000;
+            text.push_str(&format!("<{:06X}> <{:06X}> <0000>\n", lo, lo + 1999));
+        }
+        text.push_str("endbfrange\nendcmap\n");
+        let cm = parse_cmap(&text).expect("cmap");
+        assert_eq!(cm.map.len(), MAX_CMAP_ENTRIES);
+    }
+}

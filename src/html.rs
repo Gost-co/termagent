@@ -115,6 +115,14 @@ const MAX_DEPTH: usize = 512;
 const MAX_NODES: usize = 2_000_000;
 
 pub fn parse(html: &str) -> Document {
+    // NUL bytes (binary garbage in pasted input) are not text; drop them
+    // rather than emitting thousands of junk tokens downstream.
+    let cleaned: std::borrow::Cow<str> = if html.contains('\0') {
+        std::borrow::Cow::Owned(html.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    };
+    let html = &*cleaned;
     let bytes = html.as_bytes();
     let n = bytes.len();
     let mut tags: HashMap<String, Rc<str>> = HashMap::new();

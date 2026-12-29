@@ -12,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::net::TcpStream;
-use util::{collapse_ws, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
+use util::{collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.8.0";
+const VERSION: &str = "1.8.1";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -453,7 +453,7 @@ fn source_page(source: &str, base_url: &str, params: &FetchParams, display_url: 
         let doc = html::parse(source);
         (extract::extract(&doc, base_url, &params.extract_opts()), "text/html")
     } else {
-        let md = source.trim_end().to_string();
+        let md = clean_controls(source).trim_end().to_string();
         let tables = md.lines().filter(|l| l.trim_start().starts_with('|')).count();
         (
             Page {
@@ -485,6 +485,19 @@ fn source_page(source: &str, base_url: &str, params: &FetchParams, display_url: 
         redirects: 0,
     };
     (res, page)
+}
+
+/// Read a whole file/stdin as text with charset sniffing (UTF-8 with
+/// western fallback), so latin-1 pages piped through paste/parse don't
+/// hard-fail with "stream did not contain valid UTF-8".
+fn read_decoded_file(path: &str) -> std::io::Result<String> {
+    Ok(decode_charset(&std::fs::read(path)?, None))
+}
+
+fn read_decoded_stdin() -> std::io::Result<String> {
+    let mut b = Vec::new();
+    std::io::stdin().read_to_end(&mut b)?;
+    Ok(decode_charset(&b, None))
 }
 
 fn read_clipboard() -> Result<String, String> {
@@ -551,14 +564,15 @@ fn run_parse(cli: &Cli) -> i32 {
         };
     }
     let html = if path == "-" {
-        let mut s = String::new();
-        if let Err(e) = std::io::stdin().read_to_string(&mut s) {
-            eprintln!("error reading stdin: {}", e);
-            return 1;
+        match read_decoded_stdin() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading stdin: {}", e);
+                return 1;
+            }
         }
-        s
     } else {
-        match std::fs::read_to_string(&path) {
+        match read_decoded_file(&path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error reading {}: {}", path, e);
@@ -593,7 +607,7 @@ fn run_paste(cli: &Cli) -> i32 {
             }
         }
     } else if let Some(path) = cli.positional.first().filter(|x| x.as_str() != "-") {
-        match std::fs::read_to_string(path) {
+        match read_decoded_file(path) {
             Ok(s) => (s, path.clone()),
             Err(e) => {
                 params.url = path.clone();
@@ -602,9 +616,8 @@ fn run_paste(cli: &Cli) -> i32 {
             }
         }
     } else {
-        let mut s = String::new();
-        match std::io::stdin().read_to_string(&mut s) {
-            Ok(_) => (s, "stdin".to_string()),
+        match read_decoded_stdin() {
+            Ok(s) => (s, "stdin".to_string()),
             Err(e) => {
                 params.url = "stdin".to_string();
                 print_error(&params, &format!("error reading stdin: {}", e));
@@ -642,12 +655,25 @@ fn is_probably_html(res: &FetchResult) -> bool {
     head.contains("<html") || head.contains("<body") || head.contains("<!doctype") || head.contains("<p>") || head.contains("<div")
 }
 
+/// Strip C0 controls (keeping tab/newline; CR normalized to LF) from
+/// raw-body text. Raw-body pages (pasted plain text, XML text, fallbacks)
+/// bypass the HTML parser, so without this, binary garbage becomes
+/// thousands of junk tokens.
+fn clean_controls(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| *c == '\t' || *c == '\n' || !c.is_control())
+        .collect()
+}
+
 fn plain_page(body: &str) -> Page {
+    let cleaned = clean_controls(body);
     Page {
         title: String::new(),
         description: String::new(),
-        markdown: body.trim_end().to_string(),
-        plain: body.trim_end().to_string(),
+        markdown: cleaned.trim_end().to_string(),
+        plain: cleaned.trim_end().to_string(),
         outline: Vec::new(),
         links: Vec::new(),
         controls: Vec::new(),
@@ -800,7 +826,7 @@ pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req
             let (res, page) = pdf_result_page(bytes, &base, "application/pdf");
             return Ok((res, page, url.to_string()));
         }
-        let html = std::fs::read_to_string(url).map_err(|e| format!("error reading {}: {}", url, e))?;
+        let html = read_decoded_file(url).map_err(|e| format!("error reading {}: {}", url, e))?;
         let explicit_base = params.base.clone();
         let base = explicit_base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
         let doc = html::parse(&html);
@@ -2112,8 +2138,17 @@ fn run_repl(cli: &Cli) -> i32 {
                 let id = parts.next().unwrap_or("").trim().to_string();
                 let val = parts.next().unwrap_or("").to_string();
                 if id.starts_with('C') {
-                    fills.insert(id, val);
-                    println!("filled");
+                    match &current {
+                        Some((_, pg, _)) => {
+                            if pg.controls.iter().any(|c| c.id == id) {
+                                fills.insert(id.clone(), val);
+                                println!("filled");
+                            } else {
+                                println!("unknown control ref {}", id);
+                            }
+                        }
+                        None => println!("nothing open"),
+                    }
                 } else {
                     println!("usage: fill <C#> <value>");
                 }
@@ -2145,7 +2180,7 @@ fn run_repl(cli: &Cli) -> i32 {
                 }
             }
             "parse" => {
-                let html = match std::fs::read_to_string(&rest) {
+                let html = match read_decoded_file(&rest) {
                     Ok(s) => s,
                     Err(e) => {
                         println!("error: {}", e);
@@ -2870,7 +2905,7 @@ fn run_bench(cli: &Cli) -> i32 {
     for target in &cli.positional {
         let t0 = std::time::Instant::now();
         let (body, final_url, from_cache) = if PathBuf::from(target).exists() {
-            match std::fs::read_to_string(target) {
+            match read_decoded_file(target) {
                 Ok(s) => (s, target.clone(), false),
                 Err(e) => {
                     failures += 1;
@@ -3153,10 +3188,26 @@ fn json_object_pairs(body: &str, key: &str) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
+/// Map internal error strings to HTTP status: client errors (bad params,
+/// invalid URL, unsupported scheme) are 400, everything else 502.
+fn serve_error_code(e: &str) -> u16 {
+    if e.starts_with("bad request:")
+        || e.starts_with("invalid URL")
+        || e.starts_with("unsupported scheme")
+        || e.starts_with("missing ")
+    {
+        400
+    } else {
+        502
+    }
+}
+
 fn http_response(code: u16, ctype: &str, body: &str) -> String {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        405 => "Method Not Allowed",
         404 => "Not Found",
         413 => "Payload Too Large",
         502 => "Bad Gateway",
@@ -3236,6 +3287,10 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             return;
         }
     }
+    if method != "GET" && method != "POST" {
+        let _ = stream.write_all(http_response(405, "application/json", "{\"error\":\"method not allowed\"}").as_bytes());
+        return;
+    }
     if content_length > MAXHTTP_BODY {
         let _ = stream.write_all(http_response(413, "application/json", "{\"error\":\"request body too large\"}").as_bytes());
         return;
@@ -3265,12 +3320,13 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
             }
             for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top", "page"] {
-                if let Some(v) = json_number_value(&body_str, key) {
+                // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
+                if let Some(v) = json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key)) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
             for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only", "min", "full_json", "no_links", "structured_only", "tables_json"] {
-                if let Some(v) = json_bool_value(&body_str, key) {
+                if let Some(v) = json_bool_value(&body_str, key).or_else(|| json_string_value(&body_str, key)) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
@@ -3307,7 +3363,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                         let ct = if rp.format == "json" { "application/json" } else if rp.format == "text" { "text/plain; charset=utf-8" } else { "text/markdown; charset=utf-8" };
                         (200, ct, out)
                     }
-                    Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                    Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
                 }
             }
         }
@@ -3324,7 +3380,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                             (200, ct, out)
                         }
                         Err(e) => {
-                            let code = if e.starts_with("bad request:") { 400 } else { 502 };
+                            let code = serve_error_code(&e);
                             (code, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)))
                         }
                     }
@@ -3341,7 +3397,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 } else {
                     let max: usize = query.get("max").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 20);
                     match search_results(&p, &q, max, query.get("engine").map(|s| s.as_str()).unwrap_or(""), query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1)) {
-                        Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                        Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
                         Ok(results) => {
                             let open_raw = query.get("open");
                             let open_n = open_raw.and_then(|v| v.parse::<usize>().ok());
@@ -3354,7 +3410,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                                 p2.url = results[n - 1].url.clone();
                                 match execute_fetch(&p2) {
                                     Ok(out) => (200, ct, out),
-                                    Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                                    Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
                                 }
                             } else {
                                 (200, ct, render_search(&p, &q, &results))
@@ -3375,7 +3431,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     let top: usize = query.get("top").and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 5);
                     let budget = p.max_tokens.unwrap_or(2000);
                     match gather_sources(&p, &q, top) {
-                        Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                        Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
                         Ok((pages, failed)) => {
                             let items = build_sources(&q, pages, budget);
                             let ct = if p.format == "text" { "text/plain; charset=utf-8" } else if p.format == "md" { "text/markdown; charset=utf-8" } else { "application/json" };
@@ -3780,5 +3836,36 @@ mod tests9 {
         let out3 = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out3.contains("\"kind\":\"structured\""), "out={}", out3);
         assert!(out3.contains("Hi There"), "out={}", out3);
+    }
+}
+
+#[cfg(test)]
+mod tests10 {
+    use super::*;
+    #[test]
+    fn nul_bytes_stripped_from_text() {
+        let doc = crate::html::parse("<p>a\0b\0c</p>");
+        assert_eq!(doc.subtree_text(0, 8), "abc");
+    }
+    #[test]
+    fn serve_error_codes() {
+        assert_eq!(serve_error_code("invalid URL: x"), 400);
+        assert_eq!(serve_error_code("unsupported scheme 'ftp' (only http/https)"), 400);
+        assert_eq!(serve_error_code("missing url"), 400);
+        assert_eq!(serve_error_code("bad request: chunk 9 out of range (page has 1 chunks)"), 400);
+        assert_eq!(serve_error_code("network error fetching x: timed out"), 502);
+    }
+    #[test]
+    fn plain_page_strips_controls() {
+        let pg = plain_page("a\0b\x07c\td\ne\r\nf");
+        assert_eq!(pg.markdown, "abc\td\ne\nf");
+    }
+    #[test]
+    fn read_decoded_file_latin1() {
+        let p = std::env::temp_dir().join(format!("ta-decode-test-{}.html", std::process::id()));
+        std::fs::write(&p, b"<p>caf\xe9</p>").unwrap();
+        let s = read_decoded_file(p.to_str().unwrap()).unwrap();
+        assert!(s.contains("caf\u{e9}"), "got {:?}", s);
+        let _ = std::fs::remove_file(&p);
     }
 }
