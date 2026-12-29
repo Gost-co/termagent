@@ -4,7 +4,6 @@
 //! The only external code is `ureq` used as the TLS/HTTP transport.
 
 use crate::util::{charset_param, decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset, strip_fragment};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -281,13 +280,83 @@ fn robots_allows(agent: &ureq::Agent, url: &str, opts: &FetchOpts, cache_dir: Op
     parse_robots(&robots_txt, &path_q)
 }
 
+
+/// Read up to `limit` bytes against an overall *deadline*. Ureq's
+/// per-read timeout alone lets a drip-feeding server (a few bytes just
+/// inside each read timeout) hold a fetch — and a serve/crawl worker —
+/// indefinitely; `--timeout` is therefore enforced as a total budget
+/// from fetch start. Returns (bytes, completed_cleanly). On abort the
+/// reader thread stays blocked at most one ureq read-timeout, then
+/// exits when its send fails.
+fn read_until<R>(reader: R, limit: u64, deadline: std::time::Instant) -> (Vec<u8>, bool)
+where
+    R: std::io::Read + Send + 'static,
+{
+    use std::io::Read as _;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut r = reader.take(limit);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Some(chunk[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+            }
+        }
+    });
+    let mut buf: Vec<u8> = Vec::new();
+    let mut ok = true;
+    loop {
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        if remain.is_zero() {
+            ok = false;
+            break;
+        }
+        match rx.recv_timeout(remain) {
+            Ok(Some(bytes)) => buf.extend_from_slice(&bytes),
+            Ok(None) => { ok = false; break; }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { ok = false; break; }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    (buf, ok)
+}
+
+/// Compressed/unknown-encoded bodies that reach us raw decode to text
+/// that is mostly C0/C1 control characters. Feeding that to the
+/// extractor burns tokens on junk; report it honestly instead.
+/// (Legitimate decoded text — any charset — has ~0 C0 controls.)
+fn binary_junk_note(text: &str, nbytes: usize) -> Option<String> {
+    let mut total = 0usize;
+    let mut bad = 0usize;
+    for c in text.chars() {
+        total += 1;
+        if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+            bad += 1;
+        }
+    }
+    if total >= 64 && bad * 10 > total * 3 {
+        Some(format!("(binary or unsupported-encoded body — {} bytes; not decoded as text)", nbytes))
+    } else {
+        None
+    }
+}
+
 fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
     let url = format!("{}/robots.txt", origin);
     let req = agent.get(&url).set("User-Agent", &opts.user_agent);
     match req.call() {
         Ok(r) => {
-            let mut buf = Vec::with_capacity(4096);
-            let _ = r.into_reader().take(64 * 1024).read_to_end(&mut buf);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(opts.timeout_secs.max(1));
+            let (buf, _ok) = read_until(r.into_reader(), 64 * 1024, deadline);
             decode_charset(&buf, None)
         }
         Err(ureq::Error::Status(_, _)) => String::new(), // no robots file => allow
@@ -448,7 +517,7 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         r = r.set("User-Agent", &opts.user_agent);
         // Ask for identity encoding unless gzip: keeps decoding simple/fast.
         r = r.set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        r = r.set("Accept-Encoding", "gzip");
+        r = r.set("Accept-Encoding", "gzip, deflate");
         if is_get {
             // Send validators only to the URL they belong to: the cached
             // final_url, reached directly or after redirects. (Previously
@@ -508,6 +577,9 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
                             body304 = decode_charset(&body_bytes, Some(&cs));
                         }
                     }
+                    if let Some(note) = binary_junk_note(&body304, body_bytes.len()) {
+                        body304 = note;
+                    }
                     return Ok(FetchResult {
                         requested_url: clean_url.clone(),
                         final_url: meta.final_url.clone(),
@@ -543,12 +615,25 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         }
 
         let content_type = resp.header("Content-Type").unwrap_or("").to_string();
+        let content_encoding = resp.header("Content-Encoding").unwrap_or("").to_ascii_lowercase();
         let etag = resp.header("ETag").map(|s| s.to_string());
         let last_modified = resp.header("Last-Modified").map(|s| s.to_string());
-        let mut buf: Vec<u8> = Vec::new();
         let limit = (opts.max_bytes as u64).saturating_add(1);
-        if resp.into_reader().take(limit).read_to_end(&mut buf).is_err() {
+        let deadline = t0 + std::time::Duration::from_secs(opts.timeout_secs.max(1));
+        let (mut buf, read_ok) = read_until(resp.into_reader(), limit, deadline);
+        if !read_ok {
             return Err(format!("failed reading body from {}", current_url));
+        }
+        // Content-Encoding: deflate bypasses ureq's gzip decoder, so
+        // inflate it here (output capped at the read limit: zip-bomb safe).
+        if content_encoding.contains("deflate") {
+            use std::io::Read as _;
+            let mut dec: Vec<u8> = Vec::new();
+            let ok = flate2::read::ZlibDecoder::new(&buf[..]).take(limit).read_to_end(&mut dec).is_ok()
+                || { dec.clear(); flate2::read::DeflateDecoder::new(&buf[..]).take(limit).read_to_end(&mut dec).is_ok() };
+            if ok {
+                buf = dec;
+            }
         }
         let truncated = buf.len() > opts.max_bytes;
         if truncated {
@@ -562,13 +647,19 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
                 body_text = decode_charset(&buf, Some(&cs));
             }
         }
-        if truncated {
+        if let Some(note) = binary_junk_note(&body_text, buf.len()) {
+            body_text = note;
+        } else if truncated {
             body_text.push_str("\n<!-- truncated by termagent --max-bytes -->\n");
         }
 
         // Cache successful GETs — but never a truncated body: its ETag
         // would make later conditional requests return the truncated copy.
-        if is_get && status == 200 && !truncated {
+        let enc_known = content_encoding.is_empty()
+            || content_encoding.contains("gzip")
+            || content_encoding.contains("deflate")
+            || content_encoding.contains("identity");
+        if is_get && status == 200 && !truncated && enc_known {
             if let Some(dir) = cache_dir.as_deref() {
                 let _ = std::fs::create_dir_all(dir);
                 let _ = std::fs::write(body_path(dir, &clean_url), &buf);
@@ -631,6 +722,18 @@ pub fn clear_cache(dir: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binary_junk_note_detects_compressed_bytes() {
+        // Raw compressed bytes decoded as western text: mostly controls.
+        let junk: String = (0x01u8..=0x5A).map(|b| b as char).collect::<String>().repeat(4);
+        assert!(binary_junk_note(&junk, junk.len()).is_some());
+        // Ordinary markup and CJK text: almost no C0 controls.
+        assert!(binary_junk_note("<html><body><main>hello world</main></body></html>", 54).is_none());
+        let jp = "こんにちは世界これはテストです".repeat(4);
+        assert!(binary_junk_note(&jp, jp.len() * 2).is_none());
+        // Short bodies are left alone.
+        assert!(binary_junk_note("\u{1}\u{2}hi", 4).is_none());
+    }
     #[test]
     fn robots_basic() {
         let txt = "User-agent: *\nDisallow: /private/\nAllow: /private/public\n";
