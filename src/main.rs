@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{collapse_ws, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.7.0";
+const VERSION: &str = "1.8.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -1853,7 +1853,7 @@ fn run_repl(cli: &Cli) -> i32 {
                 }
                 let q = qw.join(" ");
                 if q.is_empty() {
-                    println!("usage: search <words> [--open N] [--engine auto|ddg|bing] [--page N]");
+                    println!("usage: search <words> [--open N] [--engine auto|ddg|bing|marginalia] [--page N]");
                 } else {
                     match search_results(&params, &q, 10, &eng, pg.clamp(1, 10)) {
                         Ok(results) => {
@@ -2289,9 +2289,63 @@ fn write_stdout(s: &str) {
     let _ = so.flush();
 }
 
-/// Search the web via DuckDuckGo (html endpoint, lite fallback) and return
-/// parsed results. Search requests bypass cache + robots (they are
-/// user-triggered queries, not crawls) and are never cached.
+/// Search the web with multi-engine fallback and return parsed results.
+/// `auto` walks ddg-html → ddg-lite → bing → marginalia, falling through on
+/// transport errors, HTTP errors, and unparseable/empty pages alike; the
+/// final error names what each engine did. Search requests bypass cache +
+/// robots (they are user-triggered queries, not crawls) and are never cached.
+
+/// Marginalia fetch sequence: the old interface is deterministic — a
+/// first hit returns a bot-check page carrying an `sst=` token link, and
+/// following it serves full results (old-UI markup). The new UI endpoint
+/// load-balances flakily between full results and a no-results lite
+/// interstitial, so it is only the fallback. Returns a labelled error.
+fn marginalia_results(agent: &ureq::Agent, p: &FetchParams, query: &str, max: usize) -> Result<Vec<search::SearchResult>, String> {
+    let old = format!("https://old-search.marginalia.nu/search?query={}", pct_encode(query, true));
+    let parse = |body: &str| search::parse_marginalia(&html::parse(body), max);
+    if let Ok(res) = fetch::fetch(agent, &old, &p.fetch_opts(), &Request::get()) {
+        if res.status < 400 {
+            let results = parse(&res.body);
+            if !results.is_empty() {
+                return Ok(results);
+            }
+            if let Some(tok) = sst_token(&res.body) {
+                let u2 = format!("{}&sst={}", old, tok);
+                if let Ok(r2) = fetch::fetch(agent, &u2, &p.fetch_opts(), &Request::get()) {
+                    if r2.status < 400 {
+                        let results2 = parse(&r2.body);
+                        if !results2.is_empty() {
+                            return Ok(results2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let new_url = search::search_url(query, search::Engine::Marginalia, 1);
+    match fetch::fetch(agent, &new_url, &p.fetch_opts(), &Request::get()) {
+        Ok(res) if res.status < 400 => {
+            let results = parse(&res.body);
+            if results.is_empty() {
+                Err("marginalia: no parseable results".to_string())
+            } else {
+                Ok(results)
+            }
+        }
+        Ok(res) => Err(format!("marginalia: http {}", res.status)),
+        Err(e) => {
+            let short: String = e.chars().take(80).collect();
+            Err(format!("marginalia: {}", short.trim()))
+        }
+    }
+}
+
+fn sst_token(body: &str) -> Option<String> {
+    let pos = body.find("sst=")? + 4;
+    let tok: String = body[pos..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
 fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, page: usize) -> Result<Vec<search::SearchResult>, String> {
     let mut p = params.clone();
     p.no_cache = true;
@@ -2300,12 +2354,32 @@ fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, p
     let chain: &[search::Engine] = match engine {
         "bing" => &[search::Engine::Bing],
         "ddg" => &[search::Engine::DdgHtml, search::Engine::DdgLite],
-        _ => &[search::Engine::DdgHtml, search::Engine::DdgLite, search::Engine::Bing],
+        "marginalia" => &[search::Engine::Marginalia],
+        _ => &[search::Engine::DdgHtml, search::Engine::DdgLite, search::Engine::Bing, search::Engine::Marginalia],
     };
+    let mut tried: Vec<String> = Vec::new();
     for eng in chain {
+        let label = search::engine_name(*eng);
+        if *eng == search::Engine::Marginalia {
+            match marginalia_results(&agent, &p, query, max) {
+                Ok(results) => return Ok(results),
+                Err(e) => {
+                    tried.push(e);
+                    continue;
+                }
+            }
+        }
         let url = search::search_url(query, *eng, page);
-        let res = fetch::fetch(&agent, &url, &p.fetch_opts(), &Request::get())?;
+        let res = match fetch::fetch(&agent, &url, &p.fetch_opts(), &Request::get()) {
+            Ok(r) => r,
+            Err(e) => {
+                let short: String = e.chars().take(80).collect();
+                tried.push(format!("{}: {}", label, short.trim()));
+                continue;
+            }
+        };
         if res.status >= 400 {
+            tried.push(format!("{}: http {}", label, res.status));
             continue;
         }
         let doc = html::parse(&res.body);
@@ -2316,10 +2390,12 @@ fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, p
         if !results.is_empty() {
             return Ok(results);
         }
+        tried.push(format!("{}: no parseable results", label));
     }
     Err(format!(
-        "search returned no results for {:?} (engine blocked the request or no matches; try different words)",
-        query
+        "search returned no results for {:?} (tried {}; engines blocked/down or no matches — try different words)",
+        query,
+        tried.join(", ")
     ))
 }
 
@@ -3362,7 +3438,7 @@ Usage:
   termagent paste [file.html] [--clipboard]  extract pasted HTML/text from stdin (no fetch)
   termagent repl [url]                   scripted interactive session
   termagent crawl <url> --depth 1        site map as JSONL (parallel)
-  termagent search <words> [--open N]    web search, min-token results [--engine auto|ddg|bing] [--page N]
+  termagent search <words> [--open N]    web search, min-token results [--engine auto|ddg|bing|marginalia] [--page N]
   termagent source <words> [--top N]     sourcing agent: top hits opened in parallel, excerpts under one token budget
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787 [--serve-token T] [--serve-allow-linklocal]
@@ -3425,7 +3501,7 @@ Structured data: JSON-LD records ship in `structured` (full-json) / `sd` (min) w
 Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
 Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
 Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
-Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit; --engine bing, --page 2 supported)
+Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit; --engine bing|marginalia, --page 2 supported; auto falls back ddg-html→lite→bing→marginalia)
                    termagent search words here --open 1           (search + open hit 1 in one call)
 Sourcing agent:    termagent source words here --top 3 --max-tokens 2000  (search + parallel-open top hits + query excerpts, one budget)
 Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)

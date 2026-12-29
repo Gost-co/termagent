@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.1 MB** (3,062,336 bytes, stripped).
+the bottleneck. The release binary is **3.1 MB** (3,078,720 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -284,7 +284,7 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--no-images`, `--no-cache`, `--ignore-robots`, `--timeout S` (20),
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
-Search flags: `--engine auto|ddg|bing`, `--page N` (best-effort),
+Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 `--max-results N`, `--open N`; source flag: `--top N`.
 
 ## v1.7.0 changes
@@ -297,6 +297,10 @@ Search flags: `--engine auto|ddg|bing`, `--page N` (best-effort),
   HTML → DDG lite → Bing) with `--page N` pagination (best-effort: engines
   may ignore offsets for stateless clients). Bing `ck/a` redirect URLs are
   unwrapped from scratch.
+- **Multi-engine fallback**: `auto` now ends with Marginalia (independent
+  index, `--engine marginalia`) and falls through on transport errors too,
+  not just HTTP/empty results; the final error names each engine's outcome
+  (e.g. `tried ddg-html: …, bing: http 429, marginalia: …`).
 - **Real content handling**: PDF text extraction (FlateDecode streams),
   JSON APIs minified to one line, generic XML extracted as text, SVG
   text/labels, raster images described by format/dimensions header.
@@ -393,11 +397,13 @@ and megabytes finding out.
   embedded app state (`__NEXT_DATA__`, Next.js flight payloads, ld+json, `<noscript>`, hydration
   payloads) is mined and returned as `embedded-data` content. Check
   `--full` and `--query` before concluding a page is empty.
-* Search engines: DuckDuckGo (HTML/lite) and Bing via `--engine` (`auto`
-  chains DDG → Bing). `--page N` is best-effort — both engines may ignore
-  offsets for stateless clients, so refining the query usually beats
-  paging. Heavy automated use can be rate-limited (clean JSON error,
-  exit 1). `site:` operators work inside the query.
+* Search engines: DuckDuckGo (HTML/lite), Bing, and Marginalia via
+  `--engine` (`auto` chains DDG HTML → lite → Bing → Marginalia, falling
+  through on transport errors, HTTP errors, and empty parses).
+  `--page N` is best-effort — engines may ignore offsets for stateless
+  clients, so refining the query usually beats paging. Heavy automated
+  use can be rate-limited (clean JSON error, exit 1). `site:` operators
+  work inside the query (Marginalia's index is small/niche by design).
 * PDFs: text-layer extraction with `ToUnicode` CMap decoding (CID fonts
   included), `/Length`-aware stream slicing, and control-char cleanup —
   no layout, no scanned/image-only or encrypted PDFs (reported honestly

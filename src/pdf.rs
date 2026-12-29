@@ -640,8 +640,6 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
 enum Tok {
     Str(Vec<u8>),
     Num(f64),
-    Arr(Vec<Tok>),
-    Op(String),
 }
 
 /// Extract showing text from one content stream (latin1 view of its bytes).

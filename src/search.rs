@@ -20,6 +20,17 @@ pub enum Engine {
     DdgHtml,
     DdgLite,
     Bing,
+    Marginalia,
+}
+
+/// Short label for error reporting ("tried ddg-html (…), bing (…), …").
+pub fn engine_name(engine: Engine) -> &'static str {
+    match engine {
+        Engine::DdgHtml => "ddg-html",
+        Engine::DdgLite => "ddg-lite",
+        Engine::Bing => "bing",
+        Engine::Marginalia => "marginalia",
+    }
 }
 
 pub fn search_url(query: &str, engine: Engine, page: usize) -> String {
@@ -38,6 +49,10 @@ pub fn search_url(query: &str, engine: Engine, page: usize) -> String {
             let base = format!("https://www.bing.com/search?q={}", q);
             if page > 1 { format!("{}&first={}", base, 1 + (page - 1) * 10) } else { base }
         }
+        // Marginalia's pagination needs a session token (sst=…) minted by
+        // a first-page response, so stateless --page>1 cannot page there;
+        // serve page 1 (best-effort, like the other engines).
+        Engine::Marginalia => format!("https://search.marginalia.nu/search?query={}", q),
     }
 }
 
@@ -285,6 +300,85 @@ pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
     out
 }
 
+fn inside_node(doc: &Document, parent: &[usize], mut id: usize, stop: usize) -> bool {
+    let _ = doc;
+    loop {
+        if id == stop {
+            return true;
+        }
+        if id == usize::MAX {
+            return false;
+        }
+        id = parent[id];
+    }
+}
+
+/// Parse Marginalia Search results (independent index, server-rendered).
+/// Two layouts exist in the wild: the new UI (`h2.font-serif` title link,
+/// `p.leading-relaxed` snippet; titles carry `<wbr>` soft-breaks) and the
+/// old UI (`h2 > a.title`, `p.description`). Both are direct external
+/// hrefs; a result heading is any `h2` whose title link qualifies.
+pub fn parse_marginalia(doc: &Document, max: usize) -> Vec<SearchResult> {
+    let mut parent: Vec<usize> = vec![usize::MAX; doc.nodes.len()];
+    for (id, node) in doc.nodes.iter().enumerate() {
+        for &c in &node.children {
+            parent[c] = id;
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(doc.nodes.len());
+    let mut stack: Vec<usize> = vec![0];
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        for &c in doc.nodes[id].children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    let starts: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, &id)| &*doc.nodes[id].tag == "h2")
+        .map(|(i, _)| i)
+        .collect();
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (k, &start) in starts.iter().enumerate() {
+        if out.len() >= max {
+            break;
+        }
+        let h2 = order[start];
+        let end = starts.get(k + 1).copied().unwrap_or(order.len());
+        let mut title = String::new();
+        let mut url = String::new();
+        let mut snippet = String::new();
+        for &nid in &order[start..end] {
+            let tag = &*doc.nodes[nid].tag;
+            let title_anchor = class_contains(doc, h2, "font-serif") || class_contains(doc, nid, "title");
+            if url.is_empty() && tag == "a" && title_anchor && inside_node(doc, &parent, nid, h2) {
+                if let Some(href) = doc.attr(nid, "href") {
+                    let href = href.replace("&amp;", "&");
+                    if (href.starts_with("http://") || href.starts_with("https://"))
+                        && !href.contains("marginalia.nu")
+                        && !href.contains("web.archive.org")
+                    {
+                        url = href;
+                        title = trunc(&node_text(doc, nid), 160);
+                    }
+                }
+            }
+            if snippet.is_empty() && (class_contains(doc, nid, "leading-relaxed") || class_contains(doc, nid, "description")) {
+                snippet = trunc(&node_text(doc, nid), 200);
+            }
+            if !url.is_empty() && !snippet.is_empty() {
+                break;
+            }
+        }
+        if !url.is_empty() && !title.is_empty() && seen.insert(url.clone()) {
+            out.push(SearchResult { title, url, snippet });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +428,35 @@ mod tests {
         assert!(search_url("x", Engine::DdgHtml, 3).ends_with("&s=20"));
         assert!(search_url("x", Engine::Bing, 2).ends_with("&first=11"));
         assert_eq!(search_url("x", Engine::Bing, 1), "https://www.bing.com/search?q=x");
+        assert_eq!(search_url("rust lang", Engine::Marginalia, 1), "https://search.marginalia.nu/search?query=rust+lang");
+        assert_eq!(search_url("rust lang", Engine::Marginalia, 3), search_url("rust lang", Engine::Marginalia, 1));
+    }
+
+    #[test]
+    fn marginalia_parse_fixture() {
+        let html = r#"<div class="bg-white rounded">
+          <h2 class="text-md font-serif"><a href="https://ex.com/one">Day 5<wbr>4 — Rust <wbr>ownership</a></h2>
+          <div class="text-sm mt-1"><a class="text-liteblue break-all" href="https://ex.com/one">https://ex.com/one</a></div>
+          <p class="mt-2 leading-relaxed break-words">Ownership is Rust's central feature...</p>
+          <a href="https://web.archive.org/web/*/https://ex.com/one">Wayback</a></div>
+        <div class="bg-white rounded">
+          <h2 class="text-md font-serif"><a href="https://ex.com/two">Second Result</a></h2>
+          <p class="mt-2 leading-relaxed break-words">Second snippet text.</p></div>
+        <h2 class="font-serif">Heading without a link</h2>"#;
+        let doc = crate::html::parse(html);
+        let r = parse_marginalia(&doc, 10);
+        assert_eq!(r.len(), 2, "results={:?}", r.iter().map(|x| &x.title).collect::<Vec<_>>());
+        assert_eq!(r[0].url, "https://ex.com/one");
+        assert_eq!(r[0].title, "Day 54 — Rust ownership");
+        assert!(r[0].snippet.contains("central feature"), "snip={}", r[0].snippet);
+        assert_eq!(r[1].url, "https://ex.com/two");
+        // old-UI layout: h2 > a.title + p.description
+        let old_html = r#"<div class="card search-result"><h2><a tabindex="-1" class="title" rel="nofollow external" href="https://ex.com/old">Old Title</a></h2><p class="description">Old snippet here.</p></div>"#;
+        let doc2 = crate::html::parse(old_html);
+        let r2 = parse_marginalia(&doc2, 10);
+        assert_eq!(r2.len(), 1, "old-ui results={:?}", r2);
+        assert_eq!(r2[0].url, "https://ex.com/old");
+        assert_eq!(r2[0].snippet, "Old snippet here.");
     }
 
     #[test]
