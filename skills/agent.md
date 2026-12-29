@@ -66,6 +66,7 @@ termagent crawl URL/sitemap.xml --depth 1 --max-pages 50 --query TERM  # sitemap
 termagent serve --port 8787 [--serve-token T]  # threaded API: GET/POST /fetch?url=...&format=json&max_tokens=1500&jar=NAME (POST JSON body ok), GET /crawl?url=...&depth=1&max_pages=20&filter=GLOB (NDJSON), GET /health; token auth recommended before exposing
 termagent parse saved.html --json              # offline extraction (--base URL fixes relative links)
 termagent bench URL file.html                  # ms + raw→extracted tokens + saved %
+termagent mcp                                    # MCP server (stdio) for MCP hosts: fetch_url / parse_html / search_web / source_search tools, same pipeline
 ```
 
 ## Rules & expectations
@@ -75,3 +76,4 @@ termagent bench URL file.html                  # ms + raw→extracted tokens + s
 - Static HTML only: JS-rendered substance will be missing. If extraction looks empty, try `--full`, then `--query`, before concluding.
 - `serve` binds localhost by default. If exposed: `--serve-token <t>` (Bearer auth built in); link-local/metadata addresses are refused unless `--serve-allow-linklocal`. Cookies live in `~/.cache/termagent` (cookie file is `0600`).
 - Plain-text / JSON / XML endpoints pass through raw as `content`.
+- Hidden text is filtered in every mode (incl. `--full`): `hidden` attr, `aria-hidden`, display/visibility/opacity/font-size/transparent/off-screen/clipped inline + internal-stylesheet rules, `hidden`/`d-none`/`sr-only`-style utility classes, hidden table rows/cells, controls in hidden forms, closed `<details>` bodies. Linked external CSS is never fetched, so CSS-only hiding there is invisible to the extractor.
