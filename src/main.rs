@@ -134,6 +134,14 @@ impl FetchParams {
 }
 
 fn main() {
+    // Die quietly on SIGPIPE (like every Unix filter) instead of
+    // panicking inside eprintln!/println! when a downstream pipe
+    // closes early (`| head`, closed stderr under cron/supervisors).
+    // With panic=abort that panic is a SIGABRT and a lost error path.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = match parse_cli() {
         Ok(c) => c,
         Err(e) => {
