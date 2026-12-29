@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<head>
+<title>Hidden-text fixture</title>
+<style>
+  .fixture-ghost { display: none; }
+  .fixture-faint { visibility: hidden; }
+</style>
+</head>
+<body>
+<nav><p>Fixture navigation chrome.</p></nav>
+<article>
+<h1>Hidden-text fixture article</h1>
+<p>This visible lead paragraph carries enough ordinary prose that the
+extractor selects this article as the main content of the page.</p>
+<p hidden>SECRET1 hidden attribute</p>
+<p aria-hidden="true">SECRET2 aria hidden</p>
+<p aria-hidden="TRUE">SECRET3 aria hidden uppercase value</p>
+<div style="display:none">SECRET4 inline display none</div>
+<div style="DISPLAY : NONE !important">SECRET5 inline display none spaced important</div>
+<div style="visibility:hidden">SECRET6 inline visibility hidden</div>
+<div style="opacity:0">SECRET7 inline opacity zero</div>
+<div style="font-size:0">SECRET8 inline font size zero</div>
+<div style="color:transparent">SECRET9 transparent text</div>
+<div style="position:absolute;left:-9999px;top:-9999px">SECRET10 offscreen positioned</div>
+<div style="width:0;height:0;overflow:hidden">SECRET11 zero size clipped</div>
+<div style="text-indent:-9999px">SECRET12 negative text indent</div>
+<div style="clip-path:inset(100%)">SECRET13 fully clipped</div>
+<div class="hidden">SECRET14 tailwind hidden class</div>
+<div class="d-none">SECRET15 bootstrap d-none class</div>
+<div class="sr-only">SECRET16 screen reader only class</div>
+<div class="visually-hidden">SECRET17 visually hidden class</div>
+<div class="invisible">SECRET18 invisible class</div>
+<p class="fixture-ghost">SECRET19 stylesheet display none</p>
+<p class="fixture-faint">SECRET20 stylesheet visibility hidden</p>
+<p>Visible paragraph with an inline <span style="display:none">SECRET21 hidden span</span> span inside it.</p>
+<pre>visible code <span style="display:none">SECRET22 hidden span in pre</span> tail</pre>
+<table>
+<tr><th>Name</th><th>Note</th></tr>
+<tr style="display:none"><td>SECRET23</td><td>hidden table row</td></tr>
+<tr><td>visible cell</td><td style="visibility:hidden">SECRET24 hidden table cell</td></tr>
+</table>
+<details><summary>Closed fixture summary</summary><p>SECRET25 closed details body</p></details>
+<details open><summary>Open fixture summary</summary><p>Visible open details body text.</p></details>
+<h2 hidden>SECRET26 hidden heading</h2>
+<p><span hidden><a href="https://example.com/secret">SECRET27 hidden link</a></span>
+<a href="https://example.com/visible">visible link</a></p>
+<form action="/ghost" style="display:none"><input name="ghostfield" value="x"><button>SECRET28 hidden button</button></form>
+<form action="/go"><input name="normalfield" value="y"></form>
+<p>Closing visible paragraph so the article has a complete visible arc.</p>
+</article>
+<footer><p>Fixture footer chrome.</p></footer>
+</body>
+</html>
