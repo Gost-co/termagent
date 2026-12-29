@@ -35,19 +35,31 @@ pub fn engine_name(engine: Engine) -> &'static str {
 
 pub fn search_url(query: &str, engine: Engine, page: usize) -> String {
     let q = pct_encode(query, true);
-    let page = page.max(1).min(10_000);
+    let page = page.clamp(1, 10_000);
     match engine {
         Engine::DdgHtml => {
             let base = format!("https://html.duckduckgo.com/html/?q={}", q);
-            if page > 1 { format!("{}&s={}", base, (page - 1).saturating_mul(10)) } else { base }
+            if page > 1 {
+                format!("{}&s={}", base, (page - 1).saturating_mul(10))
+            } else {
+                base
+            }
         }
         Engine::DdgLite => {
             let base = format!("https://lite.duckduckgo.com/lite/?q={}", q);
-            if page > 1 { format!("{}&s={}", base, (page - 1).saturating_mul(10)) } else { base }
+            if page > 1 {
+                format!("{}&s={}", base, (page - 1).saturating_mul(10))
+            } else {
+                base
+            }
         }
         Engine::Bing => {
             let base = format!("https://www.bing.com/search?q={}", q);
-            if page > 1 { format!("{}&first={}", base, 1 + (page - 1).saturating_mul(10)) } else { base }
+            if page > 1 {
+                format!("{}&first={}", base, 1 + (page - 1).saturating_mul(10))
+            } else {
+                base
+            }
         }
         // Marginalia's pagination needs a session token (sst=…) minted by
         // a first-page response, so stateless --page>1 cannot page there;
@@ -85,7 +97,12 @@ fn trunc(s: &str, max_chars: usize) -> String {
 }
 
 fn class_contains(doc: &Document, id: usize, needle: &str) -> bool {
-    doc.attr(id, "class").map(|c| c.split_whitespace().any(|t| t == needle || t.contains(needle))).unwrap_or(false)
+    doc.attr(id, "class")
+        .map(|c| {
+            c.split_whitespace()
+                .any(|t| t == needle || t.contains(needle))
+        })
+        .unwrap_or(false)
 }
 
 fn is_result_anchor(doc: &Document, id: usize, parent: &[usize]) -> bool {
@@ -150,20 +167,25 @@ pub fn parse_results(doc: &Document, max: usize) -> Vec<SearchResult> {
                     if is_result_anchor(doc, nid, &parent) {
                         break;
                     }
-                    if class_contains(doc, nid, "result__snippet") || class_contains(doc, nid, "result-snippet") {
+                    if class_contains(doc, nid, "result__snippet")
+                        || class_contains(doc, nid, "result-snippet")
+                    {
                         snippet = trunc(&node_text(doc, nid), 200);
                         break;
                     }
                     j += 1;
                 }
-                out.push(SearchResult { title, url, snippet });
+                out.push(SearchResult {
+                    title,
+                    url,
+                    snippet,
+                });
             }
         }
         i += 1;
     }
     out
 }
-
 
 fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
@@ -186,7 +208,7 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
         for (k, &c) in chunk.iter().enumerate() {
             vals[k] = val(c)?;
         }
-        let n = vals[0] << 18 | vals[1] << 12 | vals[2] << 6 | vals[3];
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
         out.push((n >> 16) as u8);
         if chunk.len() > 2 && chunk[2] != b'=' {
             out.push((n >> 8) as u8);
@@ -214,7 +236,9 @@ pub fn unwrap_bing(href: &str) -> Option<String> {
         }
         return None;
     }
-    if (href.starts_with("http://") || href.starts_with("https://")) && !href.contains("bing.com/ck/") {
+    if (href.starts_with("http://") || href.starts_with("https://"))
+        && !href.contains("bing.com/ck/")
+    {
         Some(href.to_string())
     } else {
         None
@@ -256,7 +280,8 @@ pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
             stack.push(c);
         }
     }
-    let pos_in_order: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let pos_in_order: std::collections::HashMap<usize, usize> =
+        order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut idx = 0usize;
@@ -269,8 +294,7 @@ pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
         // block = from li until the next b_algo li
         let start = pos_in_order[&li];
         let mut end = order.len();
-        for j in (start + 1)..order.len() {
-            let nid = order[j];
+        for (j, &nid) in order.iter().enumerate().skip(start + 1) {
             if &*doc.nodes[nid].tag == "li" && class_contains(doc, nid, "b_algo") {
                 end = j;
                 break;
@@ -289,12 +313,19 @@ pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
                     }
                 }
             }
-            if snippet.is_empty() && (class_contains(doc, nid, "b_caption") || class_contains(doc, nid, "b_lineclamp")) {
+            if snippet.is_empty()
+                && (class_contains(doc, nid, "b_caption")
+                    || class_contains(doc, nid, "b_lineclamp"))
+            {
                 snippet = trunc(&node_text(doc, nid), 200);
             }
         }
         if !url.is_empty() && !title.is_empty() && seen.insert(url.clone()) {
-            out.push(SearchResult { title, url, snippet });
+            out.push(SearchResult {
+                title,
+                url,
+                snippet,
+            });
         }
     }
     out
@@ -352,7 +383,8 @@ pub fn parse_marginalia(doc: &Document, max: usize) -> Vec<SearchResult> {
         let mut snippet = String::new();
         for &nid in &order[start..end] {
             let tag = &*doc.nodes[nid].tag;
-            let title_anchor = class_contains(doc, h2, "font-serif") || class_contains(doc, nid, "title");
+            let title_anchor =
+                class_contains(doc, h2, "font-serif") || class_contains(doc, nid, "title");
             if url.is_empty() && tag == "a" && title_anchor && inside_node(doc, &parent, nid, h2) {
                 if let Some(href) = doc.attr(nid, "href") {
                     let href = href.replace("&amp;", "&");
@@ -365,7 +397,10 @@ pub fn parse_marginalia(doc: &Document, max: usize) -> Vec<SearchResult> {
                     }
                 }
             }
-            if snippet.is_empty() && (class_contains(doc, nid, "leading-relaxed") || class_contains(doc, nid, "description")) {
+            if snippet.is_empty()
+                && (class_contains(doc, nid, "leading-relaxed")
+                    || class_contains(doc, nid, "description"))
+            {
                 snippet = trunc(&node_text(doc, nid), 200);
             }
             if !url.is_empty() && !snippet.is_empty() {
@@ -373,7 +408,11 @@ pub fn parse_marginalia(doc: &Document, max: usize) -> Vec<SearchResult> {
             }
         }
         if !url.is_empty() && !title.is_empty() && seen.insert(url.clone()) {
-            out.push(SearchResult { title, url, snippet });
+            out.push(SearchResult {
+                title,
+                url,
+                snippet,
+            });
         }
     }
     out
@@ -389,7 +428,10 @@ mod tests {
             unwrap_redirect("//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2Flearn&rut=abc"),
             "https://rust-lang.org/learn"
         );
-        assert_eq!(unwrap_redirect("https://example.com/x"), "https://example.com/x");
+        assert_eq!(
+            unwrap_redirect("https://example.com/x"),
+            "https://example.com/x"
+        );
         assert_eq!(unwrap_redirect("//example.com/y"), "https://example.com/y");
     }
 
@@ -404,7 +446,12 @@ mod tests {
         </div>"#;
         let doc = crate::html::parse(html);
         let r = parse_results(&doc, 10);
-        assert_eq!(r.len(), 3, "results={:?}", r.iter().map(|x| &x.title).collect::<Vec<_>>());
+        assert_eq!(
+            r.len(),
+            3,
+            "results={:?}",
+            r.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
         assert_eq!(r[0].url, "https://ex.com/one");
         assert_eq!(r[0].snippet, "Snippet one");
         assert_eq!(r[2].title, "Second Title");
@@ -423,13 +470,25 @@ mod tests {
 
     #[test]
     fn search_url_encodes() {
-        assert_eq!(search_url("rust lang", Engine::DdgHtml, 1), "https://html.duckduckgo.com/html/?q=rust+lang");
+        assert_eq!(
+            search_url("rust lang", Engine::DdgHtml, 1),
+            "https://html.duckduckgo.com/html/?q=rust+lang"
+        );
         assert!(search_url("a&b", Engine::DdgLite, 1).contains("a%26b"));
         assert!(search_url("x", Engine::DdgHtml, 3).ends_with("&s=20"));
         assert!(search_url("x", Engine::Bing, 2).ends_with("&first=11"));
-        assert_eq!(search_url("x", Engine::Bing, 1), "https://www.bing.com/search?q=x");
-        assert_eq!(search_url("rust lang", Engine::Marginalia, 1), "https://search.marginalia.nu/search?query=rust+lang");
-        assert_eq!(search_url("rust lang", Engine::Marginalia, 3), search_url("rust lang", Engine::Marginalia, 1));
+        assert_eq!(
+            search_url("x", Engine::Bing, 1),
+            "https://www.bing.com/search?q=x"
+        );
+        assert_eq!(
+            search_url("rust lang", Engine::Marginalia, 1),
+            "https://search.marginalia.nu/search?query=rust+lang"
+        );
+        assert_eq!(
+            search_url("rust lang", Engine::Marginalia, 3),
+            search_url("rust lang", Engine::Marginalia, 1)
+        );
         assert!(search_url("x", Engine::DdgHtml, usize::MAX).ends_with("&s=99990"));
     }
 
@@ -446,10 +505,19 @@ mod tests {
         <h2 class="font-serif">Heading without a link</h2>"#;
         let doc = crate::html::parse(html);
         let r = parse_marginalia(&doc, 10);
-        assert_eq!(r.len(), 2, "results={:?}", r.iter().map(|x| &x.title).collect::<Vec<_>>());
+        assert_eq!(
+            r.len(),
+            2,
+            "results={:?}",
+            r.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
         assert_eq!(r[0].url, "https://ex.com/one");
         assert_eq!(r[0].title, "Day 54 — Rust ownership");
-        assert!(r[0].snippet.contains("central feature"), "snip={}", r[0].snippet);
+        assert!(
+            r[0].snippet.contains("central feature"),
+            "snip={}",
+            r[0].snippet
+        );
         assert_eq!(r[1].url, "https://ex.com/two");
         // old-UI layout: h2 > a.title + p.description
         let old_html = r#"<div class="card search-result"><h2><a tabindex="-1" class="title" rel="nofollow external" href="https://ex.com/old">Old Title</a></h2><p class="description">Old snippet here.</p></div>"#;
@@ -462,15 +530,28 @@ mod tests {
 
     #[test]
     fn bing_unwrap_and_parse() {
-        let enc = b64url_decode("aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvUnVzdF8ocHJvZ3JhbW1pbmdfbGFuZ3VhZ2Up").unwrap();
-        assert_eq!(String::from_utf8(enc).unwrap(), "https://en.wikipedia.org/wiki/Rust_(programming_language)");
-        let html = format!(r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;p=x&amp;u=a1{}&amp;ntb=1">First Result</a></h2><div class="b_caption"><p class="b_lineclamp2">Snippet for the first result here.</p></div></li><li class="b_algo"><h2><a href="https://direct.example/two">Second Result</a></h2><p class="b_lineclamp1">Second snippet text.</p></li></ol>"#, "aHR0cHM6Ly9leGFtcGxlLmNvbS9vbmU");
+        let enc = b64url_decode(
+            "aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvUnVzdF8ocHJvZ3JhbW1pbmdfbGFuZ3VhZ2Up",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(enc).unwrap(),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        let html = format!(
+            r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;p=x&amp;u=a1{}&amp;ntb=1">First Result</a></h2><div class="b_caption"><p class="b_lineclamp2">Snippet for the first result here.</p></div></li><li class="b_algo"><h2><a href="https://direct.example/two">Second Result</a></h2><p class="b_lineclamp1">Second snippet text.</p></li></ol>"#,
+            "aHR0cHM6Ly9leGFtcGxlLmNvbS9vbmU"
+        );
         let doc = crate::html::parse(&html);
         let r = parse_bing(&doc, 10);
         assert_eq!(r.len(), 2, "r={:?}", r);
         assert_eq!(r[0].url, "https://example.com/one");
         assert_eq!(r[0].title, "First Result");
-        assert!(r[0].snippet.contains("Snippet for the first"), "snip={}", r[0].snippet);
+        assert!(
+            r[0].snippet.contains("Snippet for the first"),
+            "snip={}",
+            r[0].snippet
+        );
         assert_eq!(r[1].url, "https://direct.example/two");
     }
 }

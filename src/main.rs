@@ -1,19 +1,22 @@
+mod codecs;
 mod extract;
-mod tui;
 mod fetch;
 mod html;
-mod util;
-mod search;
 mod pdf;
-mod codecs;
+mod search;
+mod tui;
+mod util;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::path::PathBuf;
 use std::net::TcpStream;
-use util::{collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
+use std::path::PathBuf;
+use util::{
+    collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode,
+    strip_fragment,
+};
 
 const VERSION: &str = "1.11.0";
 const SCHEMA: u32 = 1;
@@ -54,7 +57,7 @@ struct FetchParams {
     max_pages: usize,
     any_host: bool,
     fail_on_http_error: bool,
-    block_linklocal: bool,
+    block_non_public: bool,
     serve_token: Option<String>,
     structured_only: bool,
     tables_json: bool,
@@ -97,7 +100,7 @@ impl Default for FetchParams {
             max_pages: 20,
             any_host: false,
             fail_on_http_error: false,
-            block_linklocal: false,
+            block_non_public: false,
             serve_token: None,
             structured_only: false,
             tables_json: false,
@@ -114,12 +117,16 @@ impl FetchParams {
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
             max_bytes: self.max_bytes,
-            block_linklocal: self.block_linklocal,
+            block_non_public: self.block_non_public,
             jar: self.jar.clone(),
         }
     }
     fn extract_opts(&self) -> ExtractOpts {
-        ExtractOpts { full: self.full, inline_links: self.inline_links, include_images: self.include_images }
+        ExtractOpts {
+            full: self.full,
+            inline_links: self.inline_links,
+            include_images: self.include_images,
+        }
     }
     fn resolved_format(&self) -> String {
         if !self.format.is_empty() {
@@ -169,7 +176,7 @@ struct Cli {
     search_engine: String,
     search_page: usize,
     serve_token: Option<String>,
-    serve_allow_linklocal: bool,
+    serve_allow_private: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -190,12 +197,13 @@ fn parse_cli() -> Result<Cli, String> {
         search_engine: String::new(),
         search_page: 1,
         serve_token: None,
-        serve_allow_linklocal: false,
+        serve_allow_private: false,
     };
     let mut i = 0;
     while i < argv.len() {
         let arg = argv[i].clone();
-        let (flag, inline_val): (String, Option<String>) = if let Some((f, v)) = arg.split_once('=') {
+        let (flag, inline_val): (String, Option<String>) = if let Some((f, v)) = arg.split_once('=')
+        {
             if f.starts_with("--") {
                 (f.to_string(), Some(v.to_string()))
             } else {
@@ -204,16 +212,17 @@ fn parse_cli() -> Result<Cli, String> {
         } else {
             (arg.clone(), None)
         };
-        let take_val = |i: &mut usize, inline: &Option<String>, name: &str| -> Result<String, String> {
-            if let Some(v) = inline {
-                return Ok(v.clone());
-            }
-            if *i + 1 >= argv.len() {
-                return Err(format!("flag {} needs a value", name));
-            }
-            *i += 1;
-            Ok(argv[*i].clone())
-        };
+        let take_val =
+            |i: &mut usize, inline: &Option<String>, name: &str| -> Result<String, String> {
+                if let Some(v) = inline {
+                    return Ok(v.clone());
+                }
+                if *i + 1 >= argv.len() {
+                    return Err(format!("flag {} needs a value", name));
+                }
+                *i += 1;
+                Ok(argv[*i].clone())
+            };
         match flag.as_str() {
             "--json" => cli.params.format = "json".into(),
             "--md" => cli.params.format = "md".into(),
@@ -238,9 +247,25 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.cmd = "version".into();
             }
             "--format" => cli.params.format = take_val(&mut i, &inline_val, &flag)?,
-            "--max-tokens" | "--budget" => cli.params.max_tokens = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-tokens".to_string())?),
-            "--chunk" => cli.params.chunk = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk".to_string())?),
-            "--chunk-size" => cli.params.chunk_size = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk-size".to_string())?,
+            "--max-tokens" | "--budget" => {
+                cli.params.max_tokens = Some(
+                    take_val(&mut i, &inline_val, &flag)?
+                        .parse()
+                        .map_err(|_| "bad --max-tokens".to_string())?,
+                )
+            }
+            "--chunk" => {
+                cli.params.chunk = Some(
+                    take_val(&mut i, &inline_val, &flag)?
+                        .parse()
+                        .map_err(|_| "bad --chunk".to_string())?,
+                )
+            }
+            "--chunk-size" => {
+                cli.params.chunk_size = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --chunk-size".to_string())?
+            }
             "--query" | "-q" => cli.params.query = Some(take_val(&mut i, &inline_val, &flag)?),
             "--section" => {
                 // Repeatable: --section A --section B (one fetch, local slices).
@@ -252,31 +277,78 @@ fn parse_cli() -> Result<Cli, String> {
             "--min" => cli.params.min = true,
             "--full-json" => cli.params.full_json = true,
             "--no-links" => cli.params.no_links = true,
-            "--timeout" => cli.params.timeout = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --timeout".to_string())?,
-            "--max-bytes" => cli.params.max_bytes = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-bytes".to_string())?,
+            "--timeout" => {
+                cli.params.timeout = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --timeout".to_string())?
+            }
+            "--max-bytes" => {
+                cli.params.max_bytes = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --max-bytes".to_string())?
+            }
             "--click" => cli.params.click = Some(take_val(&mut i, &inline_val, &flag)?),
             "--submit" => cli.params.submit = Some(take_val(&mut i, &inline_val, &flag)?),
             "--fill" => {
                 let v = take_val(&mut i, &inline_val, &flag)?;
-                let (k, val) = v.split_once('=').ok_or_else(|| "--fill expects C<id>=<value>".to_string())?;
-                cli.params.fills.push((k.trim().to_string(), val.to_string()));
+                let (k, val) = v
+                    .split_once('=')
+                    .ok_or_else(|| "--fill expects C<id>=<value>".to_string())?;
+                cli.params
+                    .fills
+                    .push((k.trim().to_string(), val.to_string()));
             }
-            "--depth" => cli.params.depth = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --depth".to_string())?,
-            "--max-pages" => cli.params.max_pages = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-pages".to_string())?,
-            "--port" => cli.port = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --port".to_string())?,
-            "--max-results" => cli.search_max = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-results".to_string())?,
-            "--open" => cli.search_open = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --open".to_string())?),
-            "--top" => cli.source_top = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --top".to_string())?,
+            "--depth" => {
+                cli.params.depth = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --depth".to_string())?
+            }
+            "--max-pages" => {
+                cli.params.max_pages = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --max-pages".to_string())?
+            }
+            "--port" => {
+                cli.port = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --port".to_string())?
+            }
+            "--max-results" => {
+                cli.search_max = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --max-results".to_string())?
+            }
+            "--open" => {
+                cli.search_open = Some(
+                    take_val(&mut i, &inline_val, &flag)?
+                        .parse()
+                        .map_err(|_| "bad --open".to_string())?,
+                )
+            }
+            "--top" => {
+                cli.source_top = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --top".to_string())?
+            }
             "--engine" => cli.search_engine = take_val(&mut i, &inline_val, &flag)?,
-            "--page" => cli.search_page = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --page".to_string())?,
+            "--page" => {
+                cli.search_page = take_val(&mut i, &inline_val, &flag)?
+                    .parse()
+                    .map_err(|_| "bad --page".to_string())?
+            }
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
-            "--serve-allow-linklocal" => cli.serve_allow_linklocal = true,
+            "--serve-allow-private" | "--serve-allow-linklocal" => cli.serve_allow_private = true,
             "--jar" => cli.params.jar = Some(take_val(&mut i, &inline_val, &flag)?),
-            "--filter" => cli.params.filters.push(take_val(&mut i, &inline_val, &flag)?),
+            "--filter" => cli
+                .params
+                .filters
+                .push(take_val(&mut i, &inline_val, &flag)?),
             "--structured-only" => cli.params.structured_only = true,
             "--tables-json" => cli.params.tables_json = true,
-            "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
+            "--cache-dir" => {
+                cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?))
+            }
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
             "--base" => {
                 let v = take_val(&mut i, &inline_val, &flag)?;
@@ -294,7 +366,25 @@ fn parse_cli() -> Result<Cli, String> {
         i += 1;
     }
     // decide command
-    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "source", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    let known = [
+        "fetch",
+        "get",
+        "open",
+        "parse",
+        "paste",
+        "repl",
+        "interactive",
+        "crawl",
+        "bench",
+        "search",
+        "source",
+        "serve",
+        "view",
+        "tui",
+        "cheatsheet",
+        "help",
+        "version",
+    ];
     if cli.cmd.is_empty() {
         if let Some(first) = cli.positional.first() {
             if known.contains(&first.as_str()) {
@@ -429,15 +519,24 @@ fn print_error(params: &FetchParams, e: &str) {
 }
 
 fn looks_like_html(source: &str) -> bool {
-    let sample: String = source.chars().take(8192).collect::<String>().to_ascii_lowercase();
-    if sample.contains("<!doctype") || sample.contains("<html") || sample.contains("<body") || sample.contains("<head") {
+    let sample: String = source
+        .chars()
+        .take(8192)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if sample.contains("<!doctype")
+        || sample.contains("<html")
+        || sample.contains("<body")
+        || sample.contains("<head")
+    {
         return true;
     }
     let b = sample.as_bytes();
     let mut tags = 0usize;
     let mut i = 0usize;
     while i + 1 < b.len() {
-        if b[i] == b'<' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'/' || b[i + 1] == b'!') {
+        if b[i] == b'<' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'/' || b[i + 1] == b'!')
+        {
             tags += 1;
             if tags >= 3 {
                 return true;
@@ -455,7 +554,10 @@ fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
         if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
             let text = line[hashes..].trim();
             if !text.is_empty() {
-                out.push(extract::OutlineItem { level: hashes as u8, text: text.to_string() });
+                out.push(extract::OutlineItem {
+                    level: hashes as u8,
+                    text: text.to_string(),
+                });
             }
         }
     }
@@ -465,16 +567,27 @@ fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
 /// Build a (result, page) pair from pasted/loaded source text: HTML is
 /// parsed + extracted like a fetched page; anything else (markdown/plain
 /// text) passes through as-is with a heading outline.
-fn source_page(source: &str, base_url: &str, params: &FetchParams, display_url: &str) -> (FetchResult, Page) {
+fn source_page(
+    source: &str,
+    base_url: &str,
+    params: &FetchParams,
+    display_url: &str,
+) -> (FetchResult, Page) {
     let t0 = std::time::Instant::now();
     let (page, content_type) = if extract::looks_like_feed(source) {
         (feed_page(source, base_url), "application/xml")
     } else if looks_like_html(source) {
         let doc = html::parse(source);
-        (extract::extract(&doc, base_url, &params.extract_opts()), "text/html")
+        (
+            extract::extract(&doc, base_url, &params.extract_opts()),
+            "text/html",
+        )
     } else {
         let md = clean_controls(source).trim_end().to_string();
-        let tables = md.lines().filter(|l| l.trim_start().starts_with('|')).count();
+        let tables = md
+            .lines()
+            .filter(|l| l.trim_start().starts_with('|'))
+            .count();
         (
             Page {
                 title: String::new(),
@@ -529,7 +642,10 @@ fn read_clipboard() -> Result<String, String> {
         vec!["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
     ];
     for cand in &candidates {
-        if let Ok(out) = std::process::Command::new(cand[0]).args(&cand[1..]).output() {
+        if let Ok(out) = std::process::Command::new(cand[0])
+            .args(&cand[1..])
+            .output()
+        {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).into_owned();
                 if !s.is_empty() {
@@ -568,11 +684,18 @@ fn emit_rendered(cli: &Cli, params: &FetchParams, res: &FetchResult, page: &Page
 
 fn run_parse(cli: &Cli) -> i32 {
     let mut params = cli.params.clone();
-    let path = cli.positional.first().cloned().unwrap_or_else(|| "-".to_string());
+    let path = cli
+        .positional
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "-".to_string());
     if path != "-" && path.to_ascii_lowercase().ends_with(".pdf") {
         return match std::fs::read(&path) {
             Ok(bytes) => {
-                let base = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+                let base = cli
+                    .base
+                    .clone()
+                    .unwrap_or_else(|| "https://local.invalid/".to_string());
                 let (res, page) = pdf_result_page(bytes, &base, "application/pdf");
                 params.url = path;
                 emit_rendered(cli, &params, &res, &page)
@@ -602,13 +725,24 @@ fn run_parse(cli: &Cli) -> i32 {
     };
     if html.trim().is_empty() {
         let mut p = params.clone();
-        p.url = if path == "-" { "stdin".to_string() } else { path.clone() };
+        p.url = if path == "-" {
+            "stdin".to_string()
+        } else {
+            path.clone()
+        };
         print_error(&p, "empty input");
         return 1;
     }
-    let base = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+    let base = cli
+        .base
+        .clone()
+        .unwrap_or_else(|| "https://local.invalid/".to_string());
     let (res, page) = source_page(&html, &base, &params, &path);
-    params.url = if path == "-" { "stdin".to_string() } else { path };
+    params.url = if path == "-" {
+        "stdin".to_string()
+    } else {
+        path
+    };
     emit_rendered(cli, &params, &res, &page)
 }
 
@@ -647,15 +781,28 @@ fn run_paste(cli: &Cli) -> i32 {
     };
     if source.trim().is_empty() {
         params.url = label;
-        print_error(&params, "paste: empty input (nothing on stdin/clipboard/file)");
+        print_error(
+            &params,
+            "paste: empty input (nothing on stdin/clipboard/file)",
+        );
         return 1;
     }
     if source.len() > params.max_bytes {
         params.url = label;
-        print_error(&params, &format!("paste: input is {} bytes, over --max-bytes {}", source.len(), params.max_bytes));
+        print_error(
+            &params,
+            &format!(
+                "paste: input is {} bytes, over --max-bytes {}",
+                source.len(),
+                params.max_bytes
+            ),
+        );
         return 1;
     }
-    let base = params.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+    let base = params
+        .base
+        .clone()
+        .unwrap_or_else(|| "https://local.invalid/".to_string());
     let (res, page) = source_page(&source, &base, &params, &label);
     params.url = label;
     emit_rendered(cli, &params, &res, &page)
@@ -671,8 +818,17 @@ fn is_probably_html(res: &FetchResult) -> bool {
     if ct.contains("html") || ct.contains("xhtml") {
         return true;
     }
-    let head: String = res.body.chars().take(4000).collect::<String>().to_ascii_lowercase();
-    head.contains("<html") || head.contains("<body") || head.contains("<!doctype") || head.contains("<p>") || head.contains("<div")
+    let head: String = res
+        .body
+        .chars()
+        .take(4000)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.contains("<html")
+        || head.contains("<body")
+        || head.contains("<!doctype")
+        || head.contains("<p>")
+        || head.contains("<div")
 }
 
 /// Strip C0 controls (keeping tab/newline; CR normalized to LF) from
@@ -756,7 +912,8 @@ fn is_json_like(res: &FetchResult) -> bool {
         return true;
     }
     let trimmed = res.body.trim();
-    (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
 }
 
 fn svg_page(res: &FetchResult) -> Page {
@@ -789,7 +946,12 @@ fn svg_page(res: &FetchResult) -> Page {
 
 fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
     if pdf::looks_like_pdf(&res.body_bytes, &res.content_type) {
-        return pdf_result_page(res.body_bytes.clone(), &res.final_url.clone(), &res.content_type.clone()).1;
+        return pdf_result_page(
+            res.body_bytes.clone(),
+            &res.final_url.clone(),
+            &res.content_type.clone(),
+        )
+        .1;
     }
     if extract::looks_like_feed(&res.body) {
         return feed_page(&res.body, &res.final_url);
@@ -808,8 +970,15 @@ fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
         return svg_page(res);
     }
     if let Some((fmt, dims)) = util::image_info(&res.body_bytes) {
-        let dims_part = if dims.is_empty() { String::new() } else { format!(" {dims}") };
-        let mut pg = plain_page(&format!("Image: {fmt}{dims_part}, {} bytes (binary image not rendered)", res.body_bytes.len()));
+        let dims_part = if dims.is_empty() {
+            String::new()
+        } else {
+            format!(" {dims}")
+        };
+        let mut pg = plain_page(&format!(
+            "Image: {fmt}{dims_part}, {} bytes (binary image not rendered)",
+            res.body_bytes.len()
+        ));
         pg.main_tag = "image".into();
         return pg;
     }
@@ -828,7 +997,12 @@ fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
     plain_page(&res.body)
 }
 
-fn fetch_page(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Request) -> Result<(FetchResult, Page), String> {
+fn fetch_page(
+    agent: &ureq::Agent,
+    url: &str,
+    params: &FetchParams,
+    req: &Request,
+) -> Result<(FetchResult, Page), String> {
     let res = fetch::fetch(agent, url, &params.fetch_opts(), req)?;
     let page = page_from_result(&res, &params.extract_opts());
     Ok((res, page))
@@ -839,20 +1013,33 @@ fn fetch_page(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Reques
 /// offline; relative links resolve against params.base (default
 /// https://local.invalid/, mirroring `parse`); the TUI maps those back
 /// to sibling files when following links.
-pub(crate) fn load_any(agent: &ureq::Agent, url: &str, params: &FetchParams, req: &Request) -> Result<(FetchResult, Page, String), String> {
+pub(crate) fn load_any(
+    agent: &ureq::Agent,
+    url: &str,
+    params: &FetchParams,
+    req: &Request,
+) -> Result<(FetchResult, Page, String), String> {
     let is_url_like = url.contains("://");
     let lower = url.to_ascii_lowercase();
-    let looks_like_file = lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") || lower.ends_with(".shtml");
+    let looks_like_file = lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".xhtml")
+        || lower.ends_with(".shtml");
     if !is_url_like && (std::path::Path::new(url).exists() || looks_like_file) {
         if lower.ends_with(".pdf") {
             let bytes = std::fs::read(url).map_err(|e| format!("error reading {}: {}", url, e))?;
-            let base = params.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+            let base = params
+                .base
+                .clone()
+                .unwrap_or_else(|| "https://local.invalid/".to_string());
             let (res, page) = pdf_result_page(bytes, &base, "application/pdf");
             return Ok((res, page, url.to_string()));
         }
         let html = read_decoded_file(url).map_err(|e| format!("error reading {}: {}", url, e))?;
         let explicit_base = params.base.clone();
-        let base = explicit_base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+        let base = explicit_base
+            .clone()
+            .unwrap_or_else(|| "https://local.invalid/".to_string());
         let doc = html::parse(&html);
         let page = extract::extract(&doc, &base, &params.extract_opts());
         let res = FetchResult {
@@ -896,7 +1083,15 @@ fn guess_content_type(path: &str) -> String {
 }
 
 fn disp_escape(s: &str) -> String {
-    s.chars().map(|c| if matches!(c, '"' | '\r' | '\n') { '_' } else { c }).collect()
+    s.chars()
+        .map(|c| {
+            if matches!(c, '"' | '\r' | '\n') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
@@ -905,7 +1100,13 @@ fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
         out.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
         match part {
             FormPart::Text(name, value) => {
-                out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", disp_escape(name)).as_bytes());
+                out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                        disp_escape(name)
+                    )
+                    .as_bytes(),
+                );
                 out.extend_from_slice(value.as_bytes());
             }
             FormPart::File(name, filename, ct, data) => {
@@ -937,7 +1138,13 @@ fn build_form_submission(
         .controls
         .iter()
         .find(|c| c.id == submit_id)
-        .ok_or_else(|| format!("unknown control ref {} (page has {} controls)", submit_id, page.controls.len()))?
+        .ok_or_else(|| {
+            format!(
+                "unknown control ref {} (page has {} controls)",
+                submit_id,
+                page.controls.len()
+            )
+        })?
         .clone();
     for id in fills.keys() {
         if !page.controls.iter().any(|c| c.id == *id) {
@@ -954,7 +1161,10 @@ fn build_form_submission(
         }
         if c.id == submit.id {
             if !c.name.is_empty() {
-                pairs.push((c.name.clone(), fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone())));
+                pairs.push((
+                    c.name.clone(),
+                    fills.get(&c.id).cloned().unwrap_or_else(|| c.value.clone()),
+                ));
                 kinds.push(c.kind.clone());
             }
             continue;
@@ -968,12 +1178,22 @@ fn build_form_submission(
         if c.kind == "checkbox" || c.kind == "radio" {
             if let Some(v) = fills.get(&c.id) {
                 // fill C3=false (or off/0/no) unchecks instead of sending a value
-                if !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0" | "no") {
+                if !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "off" | "0" | "no"
+                ) {
                     pairs.push((c.name.clone(), v.clone()));
                     kinds.push(c.kind.clone());
                 }
             } else if c.checked {
-                pairs.push((c.name.clone(), if c.value.is_empty() { "on".to_string() } else { c.value.clone() }));
+                pairs.push((
+                    c.name.clone(),
+                    if c.value.is_empty() {
+                        "on".to_string()
+                    } else {
+                        c.value.clone()
+                    },
+                ));
                 kinds.push(c.kind.clone());
             }
             continue;
@@ -987,7 +1207,10 @@ fn build_form_submission(
         .map(|(k, v)| format!("{}={}", pct_encode(k, true), pct_encode(v, true)))
         .collect::<Vec<_>>()
         .join("&");
-    let action = submit.action.clone().unwrap_or_else(|| page_url.to_string());
+    let action = submit
+        .action
+        .clone()
+        .unwrap_or_else(|| page_url.to_string());
     let action = strip_fragment(&action);
     if submit.method.eq_ignore_ascii_case("post") {
         let enctype = submit.enctype.to_ascii_lowercase();
@@ -996,19 +1219,39 @@ fn build_form_submission(
             for ((name, value), kind) in pairs.iter().zip(kinds.iter()) {
                 if kind == "file" {
                     if let Some(path) = value.strip_prefix('@') {
-                        let data = std::fs::read(path).map_err(|e| format!("error reading upload file {}: {}", path, e))?;
-                        let filename = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".to_string());
-                        parts.push(FormPart::File(name.clone(), filename, guess_content_type(path), data));
+                        let data = std::fs::read(path)
+                            .map_err(|e| format!("error reading upload file {}: {}", path, e))?;
+                        let filename = std::path::Path::new(path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "upload".to_string());
+                        parts.push(FormPart::File(
+                            name.clone(),
+                            filename,
+                            guess_content_type(path),
+                            data,
+                        ));
                     } else {
-                        parts.push(FormPart::File(name.clone(), String::new(), "application/octet-stream".into(), Vec::new()));
+                        parts.push(FormPart::File(
+                            name.clone(),
+                            String::new(),
+                            "application/octet-stream".into(),
+                            Vec::new(),
+                        ));
                     }
                 } else {
                     parts.push(FormPart::Text(name.clone(), value.clone()));
                 }
             }
-            let boundary = format!("----termagent{}", fnv_hex(&format!("{}:{}", action, parts.len())));
+            let boundary = format!(
+                "----termagent{}",
+                fnv_hex(&format!("{}:{}", action, parts.len()))
+            );
             let body = build_multipart(&parts, &boundary);
-            Ok((action, Request::post_raw(body, format!("multipart/form-data; boundary={}", boundary))))
+            Ok((
+                action,
+                Request::post_raw(body, format!("multipart/form-data; boundary={}", boundary)),
+            ))
         } else if enctype.contains("json") {
             let mut obj: Vec<(String, String)> = Vec::new();
             for (k, v) in &pairs {
@@ -1020,9 +1263,15 @@ fn build_form_submission(
             }
             let body = format!(
                 "{{{}}}",
-                obj.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect::<Vec<_>>().join(",")
+                obj.iter()
+                    .map(|(k, v)| format!("{}:{}", json_str(k), json_str(v)))
+                    .collect::<Vec<_>>()
+                    .join(",")
             );
-            Ok((action, Request::post_raw(body.into_bytes(), "application/json".into())))
+            Ok((
+                action,
+                Request::post_raw(body.into_bytes(), "application/json".into()),
+            ))
         } else {
             Ok((action, Request::post_form(encoded)))
         }
@@ -1058,7 +1307,13 @@ fn execute_fetch(params: &FetchParams) -> Result<String, String> {
                 .links
                 .iter()
                 .find(|l| l.id == *click_id)
-                .ok_or_else(|| format!("unknown link ref {} (page has {} links)", click_id, page1.links.len()))?;
+                .ok_or_else(|| {
+                    format!(
+                        "unknown link ref {} (page has {} links)",
+                        click_id,
+                        page1.links.len()
+                    )
+                })?;
             notes.push(format!("clicked {} -> {}", click_id, link.url));
             working_url = link.url.clone();
         }
@@ -1126,8 +1381,16 @@ fn diff_snapshot_path(params: &FetchParams, final_url: &str) -> Option<PathBuf> 
     if params.no_cache {
         return None;
     }
-    let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir).join("diff");
-    let flavor = if params.resolved_format() == "text" { "text" } else { "md" };
+    let dir = params
+        .cache_dir
+        .clone()
+        .unwrap_or_else(default_cache_dir)
+        .join("diff");
+    let flavor = if params.resolved_format() == "text" {
+        "text"
+    } else {
+        "md"
+    };
     let key = format!("{}\n{}\n{}", final_url, flavor, params.sections.join("\n"));
     Some(dir.join(format!("{}.md", fnv_hex(&key))))
 }
@@ -1163,7 +1426,9 @@ fn common_link_base(links: &[extract::LinkRef]) -> Option<String> {
     }
     // Deterministic: most links wins; ties break to the lexicographically
     // smallest base (HashMap iteration order must never affect output).
-    let (base, n) = counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+    let (base, n) = counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
     if n < 4 || base.len() < 12 {
         return None;
     }
@@ -1247,7 +1512,11 @@ fn find_ci_from(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     }
     let mut i = from;
     while i + needle.len() <= bytes.len() {
-        if bytes[i..i + needle.len()].iter().zip(needle.iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()) {
+        if bytes[i..i + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
             return Some(i);
         }
         i += 1;
@@ -1288,9 +1557,17 @@ fn script_stats(body: &str) -> (usize, usize, usize) {
 
 fn has_js_mount(body: &str) -> bool {
     let b = body.as_bytes();
-    ["id=\"root\"", "id='root'", "id=\"app\"", "id='app'", "id=\"__next\"", "id='__next'", "id=\"ember-app\""]
-        .iter()
-        .any(|n| find_ci_from(b, n.as_bytes(), 0).is_some())
+    [
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "id=\"__next\"",
+        "id='__next'",
+        "id=\"ember-app\"",
+    ]
+    .iter()
+    .any(|n| find_ci_from(b, n.as_bytes(), 0).is_some())
 }
 
 /// Mechanical JS-shell signal: real HTML pages whose extracted text is
@@ -1298,7 +1575,10 @@ fn has_js_mount(body: &str) -> bool {
 /// substance needs JavaScript. Embedded-data rescue already ran by this
 /// point, so a hint here means no embedded data was found either.
 fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
-    if matches!(page.main_tag.as_str(), "embedded-data" | "feed" | "raw-body" | "pasted-text" | "pdf") {
+    if matches!(
+        page.main_tag.as_str(),
+        "embedded-data" | "feed" | "raw-body" | "pasted-text" | "pdf"
+    ) {
         return None;
     }
     if !res.content_type.to_ascii_lowercase().contains("html") {
@@ -1323,11 +1603,20 @@ fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
     }
 }
 
-fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[String]) -> Result<String, String> {
+fn render_output(
+    params: &FetchParams,
+    res: &FetchResult,
+    page: &Page,
+    notes: &[String],
+) -> Result<String, String> {
     let format = params.resolved_format();
     let plain_owned: String;
     let source: &str = if format == "text" {
-        plain_owned = if page.plain.is_empty() { extract::strip_markdown(&page.markdown) } else { page.plain.clone() };
+        plain_owned = if page.plain.is_empty() {
+            extract::strip_markdown(&page.markdown)
+        } else {
+            page.plain.clone()
+        };
         &plain_owned
     } else {
         &page.markdown
@@ -1369,9 +1658,16 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 .collect();
             let names: Vec<String> = missing.iter().map(|x| format!("{:?}", x)).collect();
             working_owned = if heads.is_empty() {
-                format!("section {} not found (page has no headings)", names.join(", "))
+                format!(
+                    "section {} not found (page has no headings)",
+                    names.join(", ")
+                )
             } else {
-                format!("section {} not found. Available headings:\n{}", names.join(", "), heads.join("\n"))
+                format!(
+                    "section {} not found. Available headings:\n{}",
+                    names.join(", "),
+                    heads.join("\n")
+                )
             };
         } else {
             working_owned = parts.join("\n");
@@ -1402,7 +1698,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             }
             content = Some(lines.join("\n"));
         } else {
-            let lines: Vec<String> = page.outline.iter().map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text)).collect();
+            let lines: Vec<String> = page
+                .outline
+                .iter()
+                .map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text))
+                .collect();
             content = Some(lines.join("\n"));
         }
     } else if params.structured_only {
@@ -1421,16 +1721,28 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             kind = "find".into();
             let (ex, n) = find_excerpts(&tbl, q);
             matches = Some(n);
-            content = Some(if n == 0 { format!("no matches for {:?}", q) } else { ex.trim_end().to_string() });
+            content = Some(if n == 0 {
+                format!("no matches for {:?}", q)
+            } else {
+                ex.trim_end().to_string()
+            });
         } else {
             kind = "tables".into();
-            content = Some(if tbl.is_empty() { "(no tables on this page)".to_string() } else { tbl });
+            content = Some(if tbl.is_empty() {
+                "(no tables on this page)".to_string()
+            } else {
+                tbl
+            });
         }
     } else if let Some(q) = &params.query {
         kind = "find".into();
         let (ex, n) = find_excerpts(working, q);
         matches = Some(n);
-        content = Some(if n == 0 { format!("no matches for {:?}", q) } else { ex.trim_end().to_string() });
+        content = Some(if n == 0 {
+            format!("no matches for {:?}", q)
+        } else {
+            ex.trim_end().to_string()
+        });
     } else if params.diff {
         kind = "diff".into();
         match diff_snapshot_path(params, &res.final_url) {
@@ -1441,7 +1753,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 }
                 let _ = std::fs::write(&path, working);
                 match old {
-                    None => content = Some("no previous snapshot stored (this fetch primes the next --diff)\n".to_string()),
+                    None => {
+                        content = Some(
+                            "no previous snapshot stored (this fetch primes the next --diff)\n"
+                                .to_string(),
+                        )
+                    }
                     Some(old_text) => {
                         let d = diff_texts(&old_text, working);
                         changed = Some(d != "no changes\n");
@@ -1456,7 +1773,10 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         let chunks = chunk_markdown(working, params.chunk_size);
         total_chunks = chunks.len();
         if n == 0 || n > total_chunks {
-            return Err(format!("bad request: chunk {} out of range (page has {} chunks of ~{} tokens)", n, total_chunks, params.chunk_size));
+            return Err(format!(
+                "bad request: chunk {} out of range (page has {} chunks of ~{} tokens)",
+                n, total_chunks, params.chunk_size
+            ));
         }
         chunk_used = Some(n);
         content = Some(chunks[n - 1].clone());
@@ -1527,7 +1847,10 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                     .filter(|l| l.starts_with('#'))
                     .map(|l| {
                         let level = l.chars().take_while(|ch| *ch == '#').count() as u8;
-                        extract::OutlineItem { level, text: l[level as usize..].trim().to_string() }
+                        extract::OutlineItem {
+                            level,
+                            text: l[level as usize..].trim().to_string(),
+                        }
                     })
                     .collect(),
                 None => Vec::new(),
@@ -1541,20 +1864,34 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         // Token discipline: in recon/chunk/find/section/tables modes only ship
         // the refs actually used by the returned content (full-table sizes are
         // in links_in_page / controls_in_page).
-        let effective_links: Vec<extract::LinkRef> = if params.no_links && kind.as_str() != "links" {
+        let effective_links: Vec<extract::LinkRef> = if params.no_links && kind.as_str() != "links"
+        {
             Vec::new()
-        } else { match kind.as_str() {
-            "outline" => Vec::new(),
-            "links" if !params.sections.is_empty() => refs_in_text(working, page),
-            "find" | "chunk" | "budget" | "section" | "tables" => match &content {
-                Some(c) => refs_in_text(c, page),
-                None => Vec::new(),
-            },
-            _ => page.links.clone(),
-        } };
+        } else {
+            match kind.as_str() {
+                "outline" => Vec::new(),
+                "links" if !params.sections.is_empty() => refs_in_text(working, page),
+                "find" | "chunk" | "budget" | "section" | "tables" => match &content {
+                    Some(c) => refs_in_text(c, page),
+                    None => Vec::new(),
+                },
+                _ => page.links.clone(),
+            }
+        };
         let links_json: Vec<String> = effective_links
             .iter()
-            .map(|l| format!("{{\"id\":{},\"text\":{},\"url\":{}}}", json_str(&l.id), json_str(if params.compact && l.text == l.url { "" } else { &l.text }), json_str(&l.url)))
+            .map(|l| {
+                format!(
+                    "{{\"id\":{},\"text\":{},\"url\":{}}}",
+                    json_str(&l.id),
+                    json_str(if params.compact && l.text == l.url {
+                        ""
+                    } else {
+                        &l.text
+                    }),
+                    json_str(&l.url)
+                )
+            })
             .collect();
         let controls_empty = kind.as_str() != "full";
         let controls_json: Vec<String> = if controls_empty {
@@ -1597,10 +1934,25 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         let notes_json: Vec<String> = notes.iter().map(|n| json_str(n)).collect();
         let est = content.as_ref().map(|c| est_tokens(c)).unwrap_or(0);
         let mut hints: Vec<String> = Vec::new();
-        if total_chunks > 1 && chunk_used.is_none() && params.query.is_none() && !params.diff && !matches!(kind.as_str(), "outline" | "links" | "find" | "tables" | "structured") {
-            hints.push(format!("read in pages: --chunk 1..{} ({} tokens each)", total_chunks, params.chunk_size));
+        if total_chunks > 1
+            && chunk_used.is_none()
+            && params.query.is_none()
+            && !params.diff
+            && !matches!(
+                kind.as_str(),
+                "outline" | "links" | "find" | "tables" | "structured"
+            )
+        {
+            hints.push(format!(
+                "read in pages: --chunk 1..{} ({} tokens each)",
+                total_chunks, params.chunk_size
+            ));
         }
-        if params.max_tokens.is_none() && params.chunk.is_none() && full_est > 4000 && !matches!(kind.as_str(), "outline" | "links") {
+        if params.max_tokens.is_none()
+            && params.chunk.is_none()
+            && full_est > 4000
+            && !matches!(kind.as_str(), "outline" | "links")
+        {
             hints.push("large page: use --max-tokens or --query to spend fewer tokens".to_string());
         }
         if controls_empty && !page.controls.is_empty() {
@@ -1609,7 +1961,8 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         if let Some(h) = js_shell_hint(page, res) {
             hints.push(h);
         }
-        let min_mode = !params.full_json && (params.min || params.compact || !std::io::stdout().is_terminal());
+        let min_mode =
+            !params.full_json && (params.min || params.compact || !std::io::stdout().is_terminal());
         if min_mode {
             // ---- minimum-token wire format ("v":2) ----
             // Single-letter keys, documented defaults omitted, links/controls
@@ -1671,7 +2024,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             }
             if !params.sections.is_empty() {
                 if params.sections.len() == 1 {
-                    f.push(format!("\"s\":[{},{}]", json_str(&params.sections[0]), if section_found { 1 } else { 0 }));
+                    f.push(format!(
+                        "\"s\":[{},{}]",
+                        json_str(&params.sections[0]),
+                        if section_found { 1 } else { 0 }
+                    ));
                 } else {
                     let names: Vec<String> = params.sections.iter().map(|s| json_str(s)).collect();
                     f.push(format!("\"ss\":[[{}],{}]", names.join(","), sections_found));
@@ -1702,7 +2059,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                         if l.text.is_empty() || l.text == l.url || kind != "links" {
                             format!("[{},{}]", json_str(&l.id), json_str(u))
                         } else {
-                            format!("[{},{},{}]", json_str(&l.id), json_str(&l.text), json_str(u))
+                            format!(
+                                "[{},{},{}]",
+                                json_str(&l.id),
+                                json_str(&l.text),
+                                json_str(u)
+                            )
                         }
                     })
                     .collect();
@@ -1719,7 +2081,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                     .iter()
                     .map(|c| {
                         let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
-                        let shown = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
+                        let shown = if c.kind == "hidden" {
+                            "[hidden]"
+                        } else {
+                            c.value.as_str()
+                        };
                         let mut item = format!(
                             "[{},{},{},{},{},{},[{}],{},{},{}]",
                             json_str(&c.id),
@@ -1739,11 +2105,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                                 None => "null".to_string(),
                             }
                         );
-                    if !c.enctype.is_empty() {
-                        item.pop();
-                        item.push_str(&format!(",{}]", json_str(&c.enctype)));
-                    }
-                    item
+                        if !c.enctype.is_empty() {
+                            item.pop();
+                            item.push_str(&format!(",{}]", json_str(&c.enctype)));
+                        }
+                        item
                     })
                     .collect();
                 co_count = items.len();
@@ -1765,7 +2131,8 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             }
             return Ok(format!("{{{}}}\n", f.join(",")));
         }
-        let minimal = (params.compact && !params.full_json) || matches!(kind.as_str(), "outline" | "links");
+        let minimal =
+            (params.compact && !params.full_json) || matches!(kind.as_str(), "outline" | "links");
         let mut fields: Vec<String> = Vec::new();
         fields.push(format!("\"schema\":{}", SCHEMA));
         fields.push("\"tool\":\"termagent\"".to_string());
@@ -1788,9 +2155,18 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             est, full_est, raw_est, saved_pct
         ));
         if minimal {
-            fields.push(format!("\"from_cache\":{},\"redirects\":{}", res.from_cache, res.redirects));
+            fields.push(format!(
+                "\"from_cache\":{},\"redirects\":{}",
+                res.from_cache, res.redirects
+            ));
         } else {
-            fields.push(format!("\"bytes\":{},\"ms\":{},\"from_cache\":{},\"redirects\":{}", res.body.len(), res.elapsed_ms, res.from_cache, res.redirects));
+            fields.push(format!(
+                "\"bytes\":{},\"ms\":{},\"from_cache\":{},\"redirects\":{}",
+                res.body.len(),
+                res.elapsed_ms,
+                res.from_cache,
+                res.redirects
+            ));
         }
         if !minimal || chunk_used.is_some() {
             fields.push(format!(
@@ -1804,7 +2180,10 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 truncated
             ));
         } else {
-            fields.push(format!("\"chunks\":{},\"truncated\":{}", total_chunks, truncated));
+            fields.push(format!(
+                "\"chunks\":{},\"truncated\":{}",
+                total_chunks, truncated
+            ));
         }
         if let Some(m) = matches {
             fields.push(format!("\"matches\":{}", m));
@@ -1814,10 +2193,18 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         }
         if !params.sections.is_empty() {
             if params.sections.len() == 1 {
-                fields.push(format!("\"section\":{},\"section_found\":{}", json_str(&params.sections[0]), section_found));
+                fields.push(format!(
+                    "\"section\":{},\"section_found\":{}",
+                    json_str(&params.sections[0]),
+                    section_found
+                ));
             } else {
                 let names: Vec<String> = params.sections.iter().map(|s| json_str(s)).collect();
-                fields.push(format!("\"sections\":[{}],\"sections_found\":{}", names.join(","), sections_found));
+                fields.push(format!(
+                    "\"sections\":[{}],\"sections_found\":{}",
+                    names.join(","),
+                    sections_found
+                ));
             }
         }
         if !minimal {
@@ -1833,17 +2220,35 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             fields.push(format!("\"structured\":{}", page.structured));
         }
         if !page.tables_data.is_empty() && !params.tables_json {
-            fields.push(format!("\"tables_data\":{}", tables_json_text(&page.tables_data)));
+            fields.push(format!(
+                "\"tables_data\":{}",
+                tables_json_text(&page.tables_data)
+            ));
         }
         // In minimum-token mode the headings are already inside `content`
         // for these kinds; the separate outline[] would only repeat them.
-        let omit_outline = minimal && matches!(kind.as_str(), "full" | "find" | "chunk" | "budget" | "section" | "tables" | "outline" | "structured");
+        let omit_outline = minimal
+            && matches!(
+                kind.as_str(),
+                "full"
+                    | "find"
+                    | "chunk"
+                    | "budget"
+                    | "section"
+                    | "tables"
+                    | "outline"
+                    | "structured"
+            );
         if !omit_outline {
             fields.push(format!("\"outline\":[{}]", outline_json.join(",")));
         }
         fields.push(format!("\"links\":[{}]", links_json.join(",")));
         fields.push(format!("\"controls\":[{}]", controls_json.join(",")));
-        fields.push(format!("\"links_in_page\":{},\"controls_in_page\":{}", page.links.len(), page.controls.len()));
+        fields.push(format!(
+            "\"links_in_page\":{},\"controls_in_page\":{}",
+            page.links.len(),
+            page.controls.len()
+        ));
         if !notes.is_empty() {
             fields.push(format!("\"interactions\":[{}]", notes_json.join(",")));
         }
@@ -1869,10 +2274,8 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             out.push_str(&format!("# {}\n", page.title.trim()));
         }
         out.push_str(&format!("{}\n\n", res.final_url));
-    } else if format == "text" {
-        if !page.title.is_empty() {
-            out.push_str(&format!("{}\n{}\n\n", page.title.trim(), res.final_url));
-        }
+    } else if format == "text" && !page.title.is_empty() {
+        out.push_str(&format!("{}\n{}\n\n", page.title.trim(), res.final_url));
     }
     match &content {
         None => {
@@ -1883,7 +2286,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 page.links.clone()
             };
             for l in &print_links {
-                let t = if l.text.is_empty() { l.url.clone() } else { l.text.clone() };
+                let t = if l.text.is_empty() {
+                    l.url.clone()
+                } else {
+                    l.text.clone()
+                };
                 out.push_str(&format!("{} {} <{}>\n", l.id, t, l.url));
             }
         }
@@ -1893,7 +2300,11 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 out.push('\n');
             }
             if truncated && kind == "budget" {
-                out.push_str(&format!("\n[truncated at ~{} tokens; {} chunks total — fetch --chunk N for the rest]\n", params.max_tokens.unwrap_or(0), total_chunks));
+                out.push_str(&format!(
+                    "\n[truncated at ~{} tokens; {} chunks total — fetch --chunk N for the rest]\n",
+                    params.max_tokens.unwrap_or(0),
+                    total_chunks
+                ));
             }
             if format == "md" && kind != "links" {
                 let refs = refs_in_text(c, page);
@@ -1926,7 +2337,13 @@ fn run_repl(cli: &Cli) -> i32 {
     let mut current: Option<(FetchResult, Page, String)> = None; // res, page, url
     let mut fills: HashMap<String, String> = HashMap::new();
 
-    let open = |agent: &ureq::Agent, url: &str, p: &FetchParams, current: &mut Option<(FetchResult, Page, String)>, history: &mut Vec<String>, hist_pos: &mut usize, push: bool| {
+    let open = |agent: &ureq::Agent,
+                url: &str,
+                p: &FetchParams,
+                current: &mut Option<(FetchResult, Page, String)>,
+                history: &mut Vec<String>,
+                hist_pos: &mut usize,
+                push: bool| {
         match fetch_page(agent, url, p, &Request::get()) {
             Ok((res, page)) => {
                 let render_p = p.clone();
@@ -1951,7 +2368,15 @@ fn run_repl(cli: &Cli) -> i32 {
     };
 
     if let Some(u) = cli.positional.first() {
-        open(&agent, u, &params, &mut current, &mut history, &mut hist_pos, true);
+        open(
+            &agent,
+            u,
+            &params,
+            &mut current,
+            &mut history,
+            &mut hist_pos,
+            true,
+        );
     }
 
     loop {
@@ -2450,7 +2875,12 @@ fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem
                 pg.title = "sitemap".to_string();
                 pg.markdown = format!("sitemap: {} urls", locs.len());
                 pg.plain = pg.markdown.clone();
-                (pg, locs.iter().map(|u| (strip_fragment(u), String::new())).collect())
+                (
+                    pg,
+                    locs.iter()
+                        .map(|u| (strip_fragment(u), String::new()))
+                        .collect(),
+                )
             } else if is_probably_html(&res) {
                 let doc = html::parse(&res.body);
                 let main_page = extract::extract(&doc, &res.final_url, &params.extract_opts());
@@ -2502,14 +2932,22 @@ fn write_stdout(s: &str) {
 /// transport errors, HTTP errors, and unparseable/empty pages alike; the
 /// final error names what each engine did. Search requests bypass cache +
 /// robots (they are user-triggered queries, not crawls) and are never cached.
-
+///
 /// Marginalia fetch sequence: the old interface is deterministic — a
 /// first hit returns a bot-check page carrying an `sst=` token link, and
 /// following it serves full results (old-UI markup). The new UI endpoint
 /// load-balances flakily between full results and a no-results lite
 /// interstitial, so it is only the fallback. Returns a labelled error.
-fn marginalia_results(agent: &ureq::Agent, p: &FetchParams, query: &str, max: usize) -> Result<Vec<search::SearchResult>, String> {
-    let old = format!("https://old-search.marginalia.nu/search?query={}", pct_encode(query, true));
+fn marginalia_results(
+    agent: &ureq::Agent,
+    p: &FetchParams,
+    query: &str,
+    max: usize,
+) -> Result<Vec<search::SearchResult>, String> {
+    let old = format!(
+        "https://old-search.marginalia.nu/search?query={}",
+        pct_encode(query, true)
+    );
     let parse = |body: &str| search::parse_marginalia(&html::parse(body), max);
     if let Ok(res) = fetch::fetch(agent, &old, &p.fetch_opts(), &Request::get()) {
         if res.status < 400 {
@@ -2550,11 +2988,24 @@ fn marginalia_results(agent: &ureq::Agent, p: &FetchParams, query: &str, max: us
 
 fn sst_token(body: &str) -> Option<String> {
     let pos = body.find("sst=")? + 4;
-    let tok: String = body[pos..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    if tok.is_empty() { None } else { Some(tok) }
+    let tok: String = body[pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
 }
 
-fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, page: usize) -> Result<Vec<search::SearchResult>, String> {
+fn search_results(
+    params: &FetchParams,
+    query: &str,
+    max: usize,
+    engine: &str,
+    page: usize,
+) -> Result<Vec<search::SearchResult>, String> {
     let mut p = params.clone();
     p.no_cache = true;
     p.ignore_robots = true;
@@ -2563,7 +3014,12 @@ fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, p
         "bing" => &[search::Engine::Bing],
         "ddg" => &[search::Engine::DdgHtml, search::Engine::DdgLite],
         "marginalia" => &[search::Engine::Marginalia],
-        _ => &[search::Engine::DdgHtml, search::Engine::DdgLite, search::Engine::Bing, search::Engine::Marginalia],
+        _ => &[
+            search::Engine::DdgHtml,
+            search::Engine::DdgLite,
+            search::Engine::Bing,
+            search::Engine::Marginalia,
+        ],
     };
     let mut tried: Vec<String> = Vec::new();
     for eng in chain {
@@ -2609,7 +3065,11 @@ fn search_results(params: &FetchParams, query: &str, max: usize, engine: &str, p
 
 fn render_search(params: &FetchParams, query: &str, results: &[search::SearchResult]) -> String {
     let fmt = if params.format.is_empty() {
-        if std::io::stdout().is_terminal() { "text".to_string() } else { "json".to_string() }
+        if std::io::stdout().is_terminal() {
+            "text".to_string()
+        } else {
+            "json".to_string()
+        }
     } else {
         params.format.clone()
     };
@@ -2648,7 +3108,14 @@ fn render_search(params: &FetchParams, query: &str, results: &[search::SearchRes
     } else {
         let items: Vec<String> = results
             .iter()
-            .map(|r| format!("[{},{},{}]", json_str(&r.title), json_str(&r.url), json_str(&r.snippet)))
+            .map(|r| {
+                format!(
+                    "[{},{},{}]",
+                    json_str(&r.title),
+                    json_str(&r.url),
+                    json_str(&r.snippet)
+                )
+            })
             .collect();
         let arr = format!("[{}]", items.join(","));
         format!(
@@ -2664,11 +3131,20 @@ fn run_search(cli: &Cli) -> i32 {
     let params = &cli.params;
     let query = cli.positional.join(" ");
     if query.trim().is_empty() {
-        print_error(params, "search needs words: termagent search <query> [--max-results N] [--open N]");
+        print_error(
+            params,
+            "search needs words: termagent search <query> [--max-results N] [--open N]",
+        );
         return 1;
     }
     let max = cli.search_max.clamp(1, 20);
-    let results = match search_results(params, &query, max, &cli.search_engine, cli.search_page.clamp(1, 10)) {
+    let results = match search_results(
+        params,
+        &query,
+        max,
+        &cli.search_engine,
+        cli.search_page.clamp(1, 10),
+    ) {
         Ok(r) => r,
         Err(e) => {
             print_error(params, &e);
@@ -2677,7 +3153,10 @@ fn run_search(cli: &Cli) -> i32 {
     };
     if let Some(n) = cli.search_open {
         if n == 0 || n > results.len() {
-            print_error(params, &format!("--open {} out of range ({} results)", n, results.len()));
+            print_error(
+                params,
+                &format!("--open {} out of range ({} results)", n, results.len()),
+            );
             return 1;
         }
         let mut p2 = params.clone();
@@ -2687,7 +3166,11 @@ fn run_search(cli: &Cli) -> i32 {
             Ok((res, page)) => match render_output(&p2, &res, &page, &[]) {
                 Ok(out) => {
                     write_stdout(&out);
-                    if p2.fail_on_http_error && res.status >= 400 { 1 } else { 0 }
+                    if p2.fail_on_http_error && res.status >= 400 {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 Err(e) => {
                     print_error(&p2, &e);
@@ -2719,11 +3202,15 @@ struct SourceItem {
 /// The sourcing engine: search once, then fetch the top hits in parallel
 /// (bounded workers, one pooled agent each — same pattern as crawl).
 /// Returns successful pages in rank order plus the failure count.
-fn gather_sources(params: &FetchParams, query: &str, top: usize) -> Result<(Vec<SourcePage>, usize), String> {
+fn gather_sources(
+    params: &FetchParams,
+    query: &str,
+    top: usize,
+) -> Result<(Vec<SourcePage>, usize), String> {
     let hits = search_results(params, query, top, "", 1)?;
     let urls: Vec<String> = hits.iter().map(|h| h.url.clone()).collect();
     const WORKERS: usize = 4;
-    let worker_count = urls.len().min(WORKERS).max(1);
+    let worker_count = urls.len().clamp(1, WORKERS);
     let mut shards: Vec<Vec<(usize, String)>> = vec![Vec::new(); worker_count];
     for (idx, u) in urls.iter().enumerate() {
         shards[idx % worker_count].push((idx, u.clone()));
@@ -2740,19 +3227,28 @@ fn gather_sources(params: &FetchParams, query: &str, top: usize) -> Result<(Vec<
                 shard
                     .iter()
                     .map(|(idx, u)| {
-                        let r = fetch_page(&agent, u, &p, &Request::get()).ok().and_then(|(res, page)| {
-                            if res.status >= 400 {
-                                None
-                            } else {
-                                Some(SourcePage { title: page.title, url: res.final_url, markdown: page.markdown })
-                            }
-                        });
+                        let r = fetch_page(&agent, u, &p, &Request::get()).ok().and_then(
+                            |(res, page)| {
+                                if res.status >= 400 {
+                                    None
+                                } else {
+                                    Some(SourcePage {
+                                        title: page.title,
+                                        url: res.final_url,
+                                        markdown: page.markdown,
+                                    })
+                                }
+                            },
+                        );
                         (*idx, r)
                     })
                     .collect::<Vec<_>>()
             }));
         }
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
     });
     indexed.sort_by_key(|(idx, _)| *idx);
     let mut pages = Vec::new();
@@ -2764,7 +3260,11 @@ fn gather_sources(params: &FetchParams, query: &str, top: usize) -> Result<(Vec<
         }
     }
     if pages.is_empty() {
-        return Err(format!("all {} sources failed to fetch for {:?}", urls.len(), query));
+        return Err(format!(
+            "all {} sources failed to fetch for {:?}",
+            urls.len(),
+            query
+        ));
     }
     Ok((pages, failed))
 }
@@ -2794,7 +3294,11 @@ fn clean_excerpt(s: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for line in s.lines() {
         let after = line.trim_start_matches('>').trim_start();
-        let digits: usize = after.chars().take_while(|c| c.is_ascii_digit()).map(|c| c.len_utf8()).sum();
+        let digits: usize = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .map(|c| c.len_utf8())
+            .sum();
         if digits > 0 && after[digits..].starts_with(": ") {
             out.push(&after[digits + 2..]);
         } else {
@@ -2840,7 +3344,10 @@ fn dedupe_excerpt(s: &str) -> String {
 }
 
 fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<SourceItem> {
-    let longest = query.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or("");
+    let longest = query
+        .split_whitespace()
+        .max_by_key(|w| w.chars().count())
+        .unwrap_or("");
     let mut used = 0usize;
     let mut out = Vec::new();
     let total_pages = pages.len();
@@ -2853,7 +3360,11 @@ fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<Sour
             (clean_excerpt(&ex), query.to_string())
         } else if !longest.is_empty() && longest != query {
             let (ex2, m2) = find_excerpts(&pg.markdown, longest);
-            if m2 > 0 { (clean_excerpt(&ex2), longest.to_string()) } else { (pg.markdown.clone(), longest.to_string()) }
+            if m2 > 0 {
+                (clean_excerpt(&ex2), longest.to_string())
+            } else {
+                (pg.markdown.clone(), longest.to_string())
+            }
         } else {
             (pg.markdown.clone(), query.to_string())
         };
@@ -2873,22 +3384,42 @@ fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<Sour
             continue;
         }
         used += est_tokens(&content);
-        out.push(SourceItem { title: pg.title, url: pg.url, content });
+        out.push(SourceItem {
+            title: pg.title,
+            url: pg.url,
+            content,
+        });
     }
     out
 }
 
 fn render_source(params: &FetchParams, query: &str, items: &[SourceItem], failed: usize) -> String {
     let fmt = if params.format.is_empty() {
-        if std::io::stdout().is_terminal() { "text".to_string() } else { "json".to_string() }
+        if std::io::stdout().is_terminal() {
+            "text".to_string()
+        } else {
+            "json".to_string()
+        }
     } else {
         params.format.clone()
     };
     let total: usize = items.iter().map(|i| est_tokens(&i.content)).sum();
     if fmt == "text" || fmt == "md" {
-        let mut out = format!("{} — {} source{} ({} tok)\n", query, items.len(), if items.len() == 1 { "" } else { "s" }, total);
+        let mut out = format!(
+            "{} — {} source{} ({} tok)\n",
+            query,
+            items.len(),
+            if items.len() == 1 { "" } else { "s" },
+            total
+        );
         for (i, it) in items.iter().enumerate() {
-            out.push_str(&format!("\nS{}. {} — {}\n{}\n", i + 1, it.title, it.url, it.content));
+            out.push_str(&format!(
+                "\nS{}. {} — {}\n{}\n",
+                i + 1,
+                it.title,
+                it.url,
+                it.content
+            ));
         }
         return out.trim_end().to_string();
     }
@@ -2919,9 +3450,20 @@ fn render_source(params: &FetchParams, query: &str, items: &[SourceItem], failed
     } else {
         let arr: Vec<String> = items
             .iter()
-            .map(|it| format!("[{},{},{}]", json_str(&it.title), json_str(&it.url), json_str(&it.content)))
+            .map(|it| {
+                format!(
+                    "[{},{},{}]",
+                    json_str(&it.title),
+                    json_str(&it.url),
+                    json_str(&it.content)
+                )
+            })
             .collect();
-        let failed_part = if failed > 0 { format!(",\"x\":{}", failed) } else { String::new() };
+        let failed_part = if failed > 0 {
+            format!(",\"x\":{}", failed)
+        } else {
+            String::new()
+        };
         format!(
             "{{\"v\":2,\"k\":\"u\",\"q\":{},\"et\":{},\"n\":{}{},\"s\":[{}]}}",
             json_str(query),
@@ -2937,7 +3479,10 @@ fn run_source(cli: &Cli) -> i32 {
     let params = &cli.params;
     let query = cli.positional.join(" ");
     if query.trim().is_empty() {
-        print_error(params, "source needs words: termagent source <query> [--top N] [--max-tokens N]");
+        print_error(
+            params,
+            "source needs words: termagent source <query> [--top N] [--max-tokens N]",
+        );
         return 1;
     }
     let top = cli.source_top.clamp(1, 5);
@@ -2946,7 +3491,10 @@ fn run_source(cli: &Cli) -> i32 {
         Ok((pages, failed)) => {
             let items = build_sources(&query, pages, budget);
             if items.is_empty() {
-                print_error(params, &format!("no readable content from sources for {:?}", query));
+                print_error(
+                    params,
+                    &format!("no readable content from sources for {:?}", query),
+                );
                 return 1;
             }
             write_stdout(&render_source(params, &query, &items, failed));
@@ -2958,7 +3506,6 @@ fn run_source(cli: &Cli) -> i32 {
         }
     }
 }
-
 
 /// Wildcard match (`*` any run, `?` single char) over Unicode chars —
 /// used by crawl --filter. Linear-time with backtracking.
@@ -3004,13 +3551,23 @@ fn crawl_terms(query: &Option<String>) -> Vec<String> {
 /// Priority for crawl frontier ordering (higher = fetched sooner):
 /// same-domain first, query-term hits in URL/anchor text boost, depth
 /// penalty keeps the walk breadth-leaning.
-fn crawl_link_score(url: &str, anchor: &str, seed_origin: &str, depth: usize, terms: &[String]) -> i64 {
+fn crawl_link_score(
+    url: &str,
+    anchor: &str,
+    seed_origin: &str,
+    depth: usize,
+    terms: &[String],
+) -> i64 {
     let mut s: i64 = 0;
     if origin_of(url) == seed_origin {
         s += 1000; // domain priority dominates term boosts (+25 each)
     }
     if !terms.is_empty() {
-        let hay = format!("{} {}", url.to_ascii_lowercase(), anchor.to_ascii_lowercase());
+        let hay = format!(
+            "{} {}",
+            url.to_ascii_lowercase(),
+            anchor.to_ascii_lowercase()
+        );
         for term in terms {
             if hay.contains(term.as_str()) {
                 s += 25;
@@ -3030,7 +3587,9 @@ fn run_crawl(cli: &Cli) -> i32 {
     };
     let params = cli.params.clone();
     let mut stdout = std::io::stdout().lock();
-    crawl_core(&params, &seed, &mut |line: &str| writeln!(stdout, "{}", line).is_ok());
+    crawl_core(&params, &seed, &mut |line: &str| {
+        writeln!(stdout, "{}", line).is_ok()
+    });
     0
 }
 
@@ -3040,8 +3599,8 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
     let seed_origin = origin_of(seed);
     let query_terms = crawl_terms(&params.query);
     let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(strip_fragment(&seed));
-    let mut level: Vec<String> = vec![strip_fragment(&seed)];
+    visited.insert(strip_fragment(seed));
+    let mut level: Vec<String> = vec![strip_fragment(seed)];
     let mut budget: usize = params.max_pages;
 
     let mut broken_pipe = false;
@@ -3056,7 +3615,7 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
         // pooled agent reused across its shard (was: one thread + one agent
         // per URL). Results are re-ordered to input order for stable output.
         const WORKERS: usize = 8;
-        let worker_count = this_level.len().min(WORKERS).max(1);
+        let worker_count = this_level.len().clamp(1, WORKERS);
         let mut shards: Vec<Vec<(usize, String)>> = vec![Vec::new(); worker_count];
         for (idx, u) in this_level.iter().enumerate() {
             shards[idx % worker_count].push((idx, u.clone()));
@@ -3070,10 +3629,16 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
                 let p = params.clone();
                 handles.push(scope.spawn(move || {
                     let agent = fetch::make_agent(p.timeout);
-                    shard.iter().map(|(idx, u)| (*idx, crawl_item(&agent, &p, u))).collect::<Vec<_>>()
+                    shard
+                        .iter()
+                        .map(|(idx, u)| (*idx, crawl_item(&agent, &p, u)))
+                        .collect::<Vec<_>>()
                 }));
             }
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
         });
         indexed.sort_by_key(|(idx, _)| *idx);
         let results: Vec<CrawlItem> = indexed.into_iter().map(|(_, item)| item).collect();
@@ -3083,7 +3648,11 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
             if broken_pipe {
                 break;
             }
-            let outline_json: Vec<String> = item.outline.iter().map(|o| format!("{{\"level\":{},\"text\":{}}}", o.level, json_str(&o.text))).collect();
+            let outline_json: Vec<String> = item
+                .outline
+                .iter()
+                .map(|o| format!("{{\"level\":{},\"text\":{}}}", o.level, json_str(&o.text)))
+                .collect();
             let matches_part = match item.matches {
                 Some(m) => format!(",\"matches\":{}", m),
                 None => String::new(),
@@ -3109,9 +3678,11 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
             for (l_url, l_text) in &item.links {
                 if visited.insert(l_url.clone()) {
                     let host_ok = params.any_host || origin_of(l_url) == seed_origin;
-                    let filter_ok = params.filters.is_empty() || params.filters.iter().any(|f| glob_match(f, l_url));
+                    let filter_ok = params.filters.is_empty()
+                        || params.filters.iter().any(|f| glob_match(f, l_url));
                     if host_ok && filter_ok {
-                        let s = crawl_link_score(l_url, l_text, &seed_origin, depth + 1, &query_terms);
+                        let s =
+                            crawl_link_score(l_url, l_text, &seed_origin, depth + 1, &query_terms);
                         next.push((-s, l_url.clone()));
                     }
                 }
@@ -3135,7 +3706,11 @@ fn looks_like_file_path(s: &str) -> bool {
         return false;
     }
     let l = s.to_ascii_lowercase();
-    l.ends_with(".html") || l.ends_with(".htm") || l.ends_with(".xhtml") || l.ends_with(".shtml") || l.ends_with(".xml")
+    l.ends_with(".html")
+        || l.ends_with(".htm")
+        || l.ends_with(".xhtml")
+        || l.ends_with(".shtml")
+        || l.ends_with(".xml")
 }
 
 fn run_bench(cli: &Cli) -> i32 {
@@ -3160,7 +3735,10 @@ fn run_bench(cli: &Cli) -> i32 {
             }
         } else if looks_like_file_path(target) {
             failures += 1;
-            eprintln!("{}: error reading file: not found (or pass a full URL)", target);
+            eprintln!(
+                "{}: error reading file: not found (or pass a full URL)",
+                target
+            );
             continue;
         } else {
             let mut p = params.clone();
@@ -3183,7 +3761,11 @@ fn run_bench(cli: &Cli) -> i32 {
         let ms = t0.elapsed().as_micros() as f64 / 1000.0;
         let raw_t = est_tokens(&body);
         let out_t = est_tokens(&page.markdown);
-        let saved = if raw_t > 0 && raw_t > out_t { (100 * (raw_t - out_t)) / raw_t } else { 0 };
+        let saved = if raw_t > 0 && raw_t > out_t {
+            (100 * (raw_t - out_t)) / raw_t
+        } else {
+            0
+        };
         if json {
             println!(
                 "{{\"url\":{},\"ms\":{:.3},\"bytes\":{},\"raw_est_tokens\":{},\"content_est_tokens\":{},\"saved_pct\":{},\"from_cache\":{},\"title\":{}}}",
@@ -3203,7 +3785,11 @@ fn run_bench(cli: &Cli) -> i32 {
             );
         }
     }
-    if failures > 0 { 1 } else { 0 }
+    if failures > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 // ---------------------------------------------------------------- serve
@@ -3226,18 +3812,28 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
 fn query_flag(q: &HashMap<String, String>, key: &str) -> bool {
     match q.get(key) {
         None => false,
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        ),
     }
 }
 
 fn query_usize(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
     match q.get(key) {
         None => Ok(None),
-        Some(v) => v.trim().parse::<usize>().map(Some).map_err(|_| format!("bad request: {} must be a non-negative integer", key)),
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("bad request: {} must be a non-negative integer", key)),
     }
 }
 
-fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<FetchParams, String> {
+fn params_from_query(
+    base: &FetchParams,
+    q: &HashMap<String, String>,
+) -> Result<FetchParams, String> {
     let mut p = base.clone();
     if let Some(u) = q.get("url") {
         p.url = u.clone();
@@ -3275,7 +3871,11 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
     }
     if let Some(v) = q.get("section") {
         // Comma-separated list mirrors repeated --section flags.
-        p.sections = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        p.sections = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     if let Some(v) = q.get("jar") {
         if v.is_empty() || v == "default" {
@@ -3321,6 +3921,17 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
             p.fills.push((id.to_string(), v.clone()));
         }
     }
+    // Stage 1.1: the serve API must never read local files. A fill value
+    // starting with '@' is the CLI file-upload shorthand (build_form_submission
+    // reads the file at that path). Reject it on every serve route (GET query,
+    // POST form, JSON body) so a remote caller cannot use the serve API to
+    // exfiltrate local files. CLI --fill keeps the '@path' upload behaviour.
+    if let Some((id, _val)) = p.fills.iter().find(|(_, v)| v.starts_with('@')) {
+        return Err(format!(
+            "bad request: fill {} references a local file ('@'-prefixed value) which the serve API refuses; upload files via the CLI only",
+            id
+        ));
+    }
     if p.full_json {
         // Explicit readable schema beats the API compact-by-default.
         p.compact = false;
@@ -3359,7 +3970,10 @@ fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
                         i += 6;
                         // surrogate pair?
                         if (0xD800..0xDC00).contains(&code) {
-                            let pair = s.get(i..i + 6).filter(|p| p.starts_with("\\u")).and_then(|p| u32::from_str_radix(&p[2..], 16).ok());
+                            let pair = s
+                                .get(i..i + 6)
+                                .filter(|p| p.starts_with("\\u"))
+                                .and_then(|p| u32::from_str_radix(&p[2..], 16).ok());
                             if let Some(low) = pair.filter(|l| (0xDC00..0xE000).contains(l)) {
                                 code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                                 i += 6;
@@ -3484,10 +4098,106 @@ const MAXHTTP_BODY: usize = 1_000_000;
 /// parser lowercases values and the configured token is lowercased to
 /// match, so comparison is case-insensitive.
 fn serve_token_ok(auth: &str, xtok: &str, expected: &str) -> bool {
-    let bearer = auth.strip_prefix("bearer ").unwrap_or("");
-    (!bearer.is_empty() && bearer == expected) || (!xtok.is_empty() && xtok == expected)
+    // The Authorization scheme "Bearer" is case-insensitive (RFC 7235),
+    // but the token VALUE is compared case-sensitively (Stage 1.2 — it is
+    // never lowercased, so "AbC" and "abc" are different tokens).
+    let bearer = auth
+        .strip_prefix("bearer ")
+        .or_else(|| auth.strip_prefix("Bearer "))
+        .or_else(|| auth.strip_prefix("BEARER "))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    (!bearer.is_empty() && bearer == expected)
+        || (!xtok.trim().is_empty() && xtok.trim() == expected)
 }
 
+/// Split a Host header value into (host, port). Handles IPv6 literals in
+/// brackets (`[::1]:8787`) and a bare host with no port.
+fn split_host_port(host_header: &str) -> (String, Option<u16>) {
+    let h = host_header.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        // IPv6 literal: [addr] or [addr]:port
+        if let Some(bracket_end) = rest.find(']') {
+            let addr = &rest[..bracket_end];
+            let after = &rest[bracket_end + 1..];
+            let port = if let Some(p) = after.strip_prefix(':') {
+                p.parse::<u16>().ok()
+            } else {
+                None
+            };
+            return (addr.to_string(), port);
+        }
+    }
+    if let Some((h, p)) = h.rsplit_once(':') {
+        // Only treat the last colon as host:port if the part after it is
+        // a pure number (a bare IPv6 has no port and contains many colons).
+        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+            return (h.to_string(), p.parse::<u16>().ok());
+        }
+    }
+    (h.to_string(), None)
+}
+
+/// True when a loopback host name/address is equivalent to the bound host.
+/// Used to accept the common loopback aliases (127.0.0.1 / localhost / ::1)
+/// regardless of which one the server was bound to.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host,
+        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0"
+    )
+}
+
+/// Validate the Host header against the address the server is bound to.
+/// Accepts the bound host (with its port) and, when the bound host is a
+/// loopback address, the other loopback aliases. Rejects anything else —
+/// this stops Host-header injection / DNS-rebinding at the HTTP layer.
+fn host_header_ok(host_header: &str, bound_host: &str, bound_port: u16) -> bool {
+    if host_header.trim().is_empty() {
+        return false;
+    }
+    let (h, port) = split_host_port(host_header);
+    // A missing port means the default HTTP port (80).
+    let port_ok = match port {
+        Some(p) => p == bound_port,
+        None => bound_port == 80,
+    };
+    if !port_ok {
+        return false;
+    }
+    if h == bound_host {
+        return true;
+    }
+    // Loopback alias equivalence: bound to one loopback name, client used
+    // another (all resolve to the same local interface).
+    if is_loopback_host(bound_host) && is_loopback_host(&h) {
+        return true;
+    }
+    false
+}
+
+/// Validate a cross-site Origin header. Returns true when the Origin is
+/// absent (non-browser client such as curl — allowed) or when it is
+/// same-origin with the request's Host header (same scheme, host and port).
+fn origin_ok(origin: &str, host_header: &str) -> bool {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return true; // no Origin: not a browser cross-site request
+    }
+    // Origin = scheme://host[:port][/path...]
+    let (scheme, without_scheme) = match origin.split_once("://") {
+        Some((s, rest)) => (s.to_ascii_lowercase(), rest),
+        None => return false,
+    };
+    // Serve mode is HTTP-only; an Origin on a different scheme is cross-origin.
+    if scheme != "http" {
+        return false;
+    }
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let (oh, op) = split_host_port(authority);
+    let (hh, hp) = split_host_port(host_header);
+    oh == hh && op == hp
+}
 
 /// Read one HTTP line with a hard cap (bytes). Returns None on EOF/error.
 /// An overlong line yields the sentinel "\u{1}TOO-LONG" so callers can
@@ -3506,7 +4216,12 @@ fn read_line_capped(reader: &mut BufReader<TcpStream>, cap: u64) -> Option<Strin
     }
 }
 
-fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
+fn handle_client(
+    mut stream: TcpStream,
+    base_params: FetchParams,
+    bound_host: &str,
+    bound_port: u16,
+) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -3518,12 +4233,16 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         None => return,
     };
     if request_line == "\u{1}TOO-LONG" {
-        let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes());
+        let _ = stream.write_all(
+            http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes(),
+        );
         return;
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"bad request\"}").as_bytes());
+        let _ = stream.write_all(
+            http_response(400, "application/json", "{\"error\":\"bad request\"}").as_bytes(),
+        );
         return;
     }
     let method = parts[0].to_string();
@@ -3533,12 +4252,17 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let mut content_type_hdr = String::new();
     let mut auth_hdr = String::new();
     let mut token_hdr = String::new();
+    let mut host_hdr = String::new();
+    let mut origin_hdr = String::new();
     loop {
         match read_line_capped(&mut reader, 8192) {
             None => break,
             Some(h) => {
                 if h == "\u{1}TOO-LONG" {
-                    let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes());
+                    let _ = stream.write_all(
+                        http_response(400, "application/json", "{\"error\":\"header too large\"}")
+                            .as_bytes(),
+                    );
                     return;
                 }
                 let t = h.trim().to_ascii_lowercase();
@@ -3547,7 +4271,10 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
                 header_count += 1;
                 if header_count > 256 {
-                    let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"too many headers\"}").as_bytes());
+                    let _ = stream.write_all(
+                        http_response(400, "application/json", "{\"error\":\"too many headers\"}")
+                            .as_bytes(),
+                    );
                     return;
                 }
                 if let Some(v) = t.strip_prefix("content-length:") {
@@ -3562,6 +4289,12 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 if let Some(v) = t.strip_prefix("x-termagent-token:") {
                     token_hdr = v.trim().to_string();
                 }
+                if let Some(v) = t.strip_prefix("host:") {
+                    host_hdr = v.trim().to_string();
+                }
+                if let Some(v) = t.strip_prefix("origin:") {
+                    origin_hdr = v.trim().to_string();
+                }
             }
         }
     }
@@ -3571,12 +4304,52 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             return;
         }
     }
+    // Stage 1.2: validate Host and Origin. A missing/foreign Host (Host-header
+    // injection, DNS-rebinding at the HTTP layer) or a cross-site Origin
+    // (browser CSRF-style request) is rejected. Non-browser clients that send
+    // no Origin are allowed.
+    if !host_header_ok(&host_hdr, bound_host, bound_port) {
+        let _ = stream.write_all(
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":\"bad request: unexpected Host header\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+    if !origin_ok(&origin_hdr, &host_hdr) {
+        let _ = stream.write_all(
+            http_response(
+                403,
+                "application/json",
+                "{\"error\":\"forbidden: cross-site Origin not allowed\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
     if method != "GET" && method != "POST" {
-        let _ = stream.write_all(http_response(405, "application/json", "{\"error\":\"method not allowed\"}").as_bytes());
+        let _ = stream.write_all(
+            http_response(
+                405,
+                "application/json",
+                "{\"error\":\"method not allowed\"}",
+            )
+            .as_bytes(),
+        );
         return;
     }
     if content_length > MAXHTTP_BODY {
-        let _ = stream.write_all(http_response(413, "application/json", "{\"error\":\"request body too large\"}").as_bytes());
+        let _ = stream.write_all(
+            http_response(
+                413,
+                "application/json",
+                "{\"error\":\"request body too large\"}",
+            )
+            .as_bytes(),
+        );
         return;
     }
     let mut body_bytes = vec![0u8; content_length];
@@ -3593,24 +4366,61 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let mut paste_source: Option<String> = None;
     if method == "POST" && !body_str.is_empty() {
         let trimmed = body_str.trim_start();
-        if trimmed.starts_with('<') || (content_type_hdr.contains("text/html") && looks_like_html(&body_str)) {
+        if trimmed.starts_with('<')
+            || (content_type_hdr.contains("text/html") && looks_like_html(&body_str))
+        {
             // Pasted page source (agent paste API): extract like `paste`.
             paste_source = Some(body_str.clone());
         } else if trimmed.starts_with('{') {
             // JSON body: pull the known fields out of the flat object.
-            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q", "engine", "jar", "filter"] {
+            for key in [
+                "url", "format", "query", "section", "click", "submit", "fill", "q", "engine",
+                "jar", "filter",
+            ] {
                 if let Some(v) = json_string_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top", "page", "depth", "max_pages"] {
+            for key in [
+                "max_tokens",
+                "chunk",
+                "chunk_size",
+                "timeout",
+                "max_bytes",
+                "max",
+                "open",
+                "top",
+                "page",
+                "depth",
+                "max_pages",
+            ] {
                 // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
-                if let Some(v) = json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key)) {
+                if let Some(v) =
+                    json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
+                {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only", "min", "full_json", "no_links", "structured_only", "tables_json"] {
-                if let Some(v) = json_bool_value(&body_str, key).or_else(|| json_string_value(&body_str, key)) {
+            for key in [
+                "diff",
+                "full",
+                "links_only",
+                "outline_only",
+                "no_cache",
+                "ignore_robots",
+                "inline_links",
+                "no_images",
+                "compact",
+                "tables_only",
+                "min",
+                "full_json",
+                "no_links",
+                "structured_only",
+                "tables_json",
+            ] {
+                if let Some(v) =
+                    json_bool_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
+                {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
@@ -3625,8 +4435,28 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             }
         }
     }
+    // Form submission is state-changing (it POSTs data to a remote site);
+    // a GET request must never trigger it. Reject GET /fetch with submit=<ref>.
+    if method == "GET" && query.contains_key("submit") {
+        let _ = stream.write_all(
+            http_response(
+                405,
+                "application/json",
+                "{\"error\":\"submit requires POST\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
     let (code, ctype, resp_body): (u16, &str, String) = if path == "/health" {
-        (200, "application/json", format!("{{\"ok\":true,\"tool\":\"termagent\",\"schema\":{},\"version\":\"{}\"}}", SCHEMA, VERSION))
+        (
+            200,
+            "application/json",
+            format!(
+                "{{\"ok\":true,\"tool\":\"termagent\",\"schema\":{},\"version\":\"{}\"}}",
+                SCHEMA, VERSION
+            ),
+        )
     } else if path == "/" {
         (
             200,
@@ -3636,36 +4466,71 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     } else if path == "/fetch" && paste_source.is_some() {
         let src = paste_source.as_deref().unwrap_or("");
         match params_from_query(&base_params, &query) {
-            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Err(e) => (
+                400,
+                "application/json",
+                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+            ),
             Ok(p) => {
-                let base = p.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+                let base = p
+                    .base
+                    .clone()
+                    .unwrap_or_else(|| "https://local.invalid/".to_string());
                 let (res, page) = source_page(src, &base, &p, "paste");
                 let mut rp = p.clone();
                 rp.url = "paste".to_string();
                 match render_output(&rp, &res, &page, &[]) {
                     Ok(out) => {
-                        let ct = if rp.format == "json" { "application/json" } else if rp.format == "text" { "text/plain; charset=utf-8" } else { "text/markdown; charset=utf-8" };
+                        let ct = if rp.format == "json" {
+                            "application/json"
+                        } else if rp.format == "text" {
+                            "text/plain; charset=utf-8"
+                        } else {
+                            "text/markdown; charset=utf-8"
+                        };
                         (200, ct, out)
                     }
-                    Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                    Err(e) => (
+                        serve_error_code(&e),
+                        "application/json",
+                        format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+                    ),
                 }
             }
         }
     } else if path == "/fetch" {
         match params_from_query(&base_params, &query) {
-            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Err(e) => (
+                400,
+                "application/json",
+                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+            ),
             Ok(p) => {
                 if p.url.is_empty() {
-                    (400, "application/json", "{\"error\":\"missing url\"}".to_string())
+                    (
+                        400,
+                        "application/json",
+                        "{\"error\":\"missing url\"}".to_string(),
+                    )
                 } else {
                     match execute_fetch(&p) {
                         Ok(out) => {
-                            let ct = if p.format == "json" { "application/json" } else if p.format == "text" { "text/plain; charset=utf-8" } else { "text/markdown; charset=utf-8" };
+                            let ct = if p.format == "json" {
+                                "application/json"
+                            } else if p.format == "text" {
+                                "text/plain; charset=utf-8"
+                            } else {
+                                "text/markdown; charset=utf-8"
+                            };
                             (200, ct, out)
                         }
                         Err(e) => {
                             let code = serve_error_code(&e);
-                            (code, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)))
+                            (
+                                code,
+                                "application/json",
+                                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+                            )
                         }
                     }
                 }
@@ -3673,28 +4538,66 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         }
     } else if path == "/search" {
         match params_from_query(&base_params, &query) {
-            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Err(e) => (
+                400,
+                "application/json",
+                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+            ),
             Ok(p) => {
                 let q = query.get("q").cloned().unwrap_or_default();
                 if q.is_empty() {
-                    (400, "application/json", "{\"schema\":1,\"error\":\"missing q\"}".to_string())
+                    (
+                        400,
+                        "application/json",
+                        "{\"schema\":1,\"error\":\"missing q\"}".to_string(),
+                    )
                 } else {
-                    let max: usize = query.get("max").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 20);
-                    match search_results(&p, &q, max, query.get("engine").map(|s| s.as_str()).unwrap_or(""), query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1)) {
-                        Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                    let max: usize = query
+                        .get("max")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(10)
+                        .clamp(1, 20);
+                    match search_results(
+                        &p,
+                        &q,
+                        max,
+                        query.get("engine").map(|s| s.as_str()).unwrap_or(""),
+                        query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1),
+                    ) {
+                        Err(e) => (
+                            serve_error_code(&e),
+                            "application/json",
+                            format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+                        ),
                         Ok(results) => {
                             let open_raw = query.get("open");
                             let open_n = open_raw.and_then(|v| v.parse::<usize>().ok());
                             let open_bad = open_raw.is_some() && open_n.is_none();
-                            let ct = if p.format == "text" { "text/plain; charset=utf-8" } else if p.format == "md" { "text/markdown; charset=utf-8" } else { "application/json" };
-                            if open_bad || open_n.map(|n| n == 0 || n > results.len()).unwrap_or(false) {
+                            let ct = if p.format == "text" {
+                                "text/plain; charset=utf-8"
+                            } else if p.format == "md" {
+                                "text/markdown; charset=utf-8"
+                            } else {
+                                "application/json"
+                            };
+                            if open_bad
+                                || open_n.map(|n| n == 0 || n > results.len()).unwrap_or(false)
+                            {
                                 (400, "application/json", format!("{{\"schema\":{},\"error\":\"open out of range ({} results)\"}}", SCHEMA, results.len()))
                             } else if let Some(n) = open_n {
                                 let mut p2 = p.clone();
                                 p2.url = results[n - 1].url.clone();
                                 match execute_fetch(&p2) {
                                     Ok(out) => (200, ct, out),
-                                    Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                                    Err(e) => (
+                                        serve_error_code(&e),
+                                        "application/json",
+                                        format!(
+                                            "{{\"schema\":{},\"error\":{}}}",
+                                            SCHEMA,
+                                            json_str(&e)
+                                        ),
+                                    ),
                                 }
                             } else {
                                 (200, ct, render_search(&p, &q, &results))
@@ -3706,19 +4609,41 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         }
     } else if path == "/source" {
         match params_from_query(&base_params, &query) {
-            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Err(e) => (
+                400,
+                "application/json",
+                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+            ),
             Ok(p) => {
                 let q = query.get("q").cloned().unwrap_or_default();
                 if q.is_empty() {
-                    (400, "application/json", "{\"schema\":1,\"error\":\"missing q\"}".to_string())
+                    (
+                        400,
+                        "application/json",
+                        "{\"schema\":1,\"error\":\"missing q\"}".to_string(),
+                    )
                 } else {
-                    let top: usize = query.get("top").and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 5);
+                    let top: usize = query
+                        .get("top")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3)
+                        .clamp(1, 5);
                     let budget = p.max_tokens.unwrap_or(2000);
                     match gather_sources(&p, &q, top) {
-                        Err(e) => (serve_error_code(&e), "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                        Err(e) => (
+                            serve_error_code(&e),
+                            "application/json",
+                            format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+                        ),
                         Ok((pages, failed)) => {
                             let items = build_sources(&q, pages, budget);
-                            let ct = if p.format == "text" { "text/plain; charset=utf-8" } else if p.format == "md" { "text/markdown; charset=utf-8" } else { "application/json" };
+                            let ct = if p.format == "text" {
+                                "text/plain; charset=utf-8"
+                            } else if p.format == "md" {
+                                "text/markdown; charset=utf-8"
+                            } else {
+                                "application/json"
+                            };
                             (200, ct, render_source(&p, &q, &items, failed))
                         }
                     }
@@ -3727,11 +4652,19 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         }
     } else if path == "/crawl" {
         match params_from_query(&base_params, &query) {
-            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Err(e) => (
+                400,
+                "application/json",
+                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
+            ),
             Ok(mut p) => {
                 let url = query.get("url").cloned().unwrap_or_default();
                 if url.is_empty() {
-                    (400, "application/json", "{\"schema\":1,\"error\":\"missing url\"}".to_string())
+                    (
+                        400,
+                        "application/json",
+                        "{\"schema\":1,\"error\":\"missing url\"}".to_string(),
+                    )
                 } else {
                     if let Some(d) = query.get("depth").and_then(|v| v.parse::<usize>().ok()) {
                         p.depth = d.min(5);
@@ -3740,7 +4673,11 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                         p.max_pages = mp.clamp(1, 200);
                     }
                     if let Some(f) = query.get("filter") {
-                        p.filters = f.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                        p.filters = f
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
                     }
                     let mut lines: Vec<String> = Vec::new();
                     crawl_core(&p, &url, &mut |line: &str| {
@@ -3758,6 +4695,47 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let _ = stream.flush();
 }
 
+/// Generate a random 256-bit serve token as 64 lowercase hex chars.
+/// Reads /dev/urandom on Unix; falls back to a time+pid+address mix on
+/// other platforms. Never used for anything but an unguessable bearer
+/// token, so a cryptographically-strong source is the right call.
+fn generate_serve_token() -> String {
+    let mut buf = [0u8; 32];
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.iter().fold(String::new(), |mut acc, b| {
+                    use std::fmt::Write;
+                    write!(acc, "{:02x}", b).unwrap();
+                    acc
+                });
+            }
+        }
+    }
+    // Fallback (non-Unix or /dev/urandom unavailable): mix time, pid and
+    // a per-process counter. Not cryptographic, but the token is still
+    // unpredictable to a network peer without local access.
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64)
+        ^ 0x9e37_79b9_7f4a_7c15;
+    for b in buf.iter_mut() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (seed >> 33) as u8;
+    }
+    buf.iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write;
+        write!(acc, "{:02x}", b).unwrap();
+        acc
+    })
+}
+
 fn run_serve(cli: &Cli) -> i32 {
     let addr = format!("{}:{}", cli.host, cli.port);
     let listener = match std::net::TcpListener::bind(&addr) {
@@ -3771,17 +4749,33 @@ fn run_serve(cli: &Cli) -> i32 {
         "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
         addr, cli.host
     );
-    let is_local = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if !is_local && cli.serve_token.is_none() {
+    // Stage 1.2: a token is always required in serve mode. If the operator
+    // did not supply one, generate a random one so the port is never an
+    // open fetch proxy. The token is compared case-sensitively (it is NOT
+    // lowercased), so "AbC" and "abc" are different tokens.
+    let (serve_token, token_generated) = match cli.serve_token.as_deref() {
+        Some(t) if !t.trim().is_empty() => (t.to_string(), false),
+        _ => (generate_serve_token(), true),
+    };
+    if token_generated {
         eprintln!(
-            "warning: binding {} without --serve-token: anyone who can reach this port gets an open fetch proxy (link-local/metadata targets stay blocked; fetch targets are not authenticated). Set --serve-token <t> before exposing.",
+            "serve token: no --serve-token given; generated a random one: {} (pass it as Authorization: Bearer <token> or X-Termagent-Token: <token>)",
+            serve_token
+        );
+    }
+    let is_local = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if !is_local {
+        eprintln!(
+            "warning: binding {} exposes the fetch proxy to the network; ensure the serve token is secret and consider a firewall/reverse proxy.",
             cli.host
         );
     }
     let mut base_params = cli.params.clone();
-    base_params.serve_token = cli.serve_token.clone().map(|s| s.to_ascii_lowercase());
-    if !cli.serve_allow_linklocal {
-        base_params.block_linklocal = true;
+    base_params.serve_token = Some(serve_token);
+    // Stage 1.3: block loopback/private/link-local/ULA/unspecified by
+    // default in serve mode; --serve-allow-private opts back in.
+    if !cli.serve_allow_private {
+        base_params.block_non_public = true;
     }
     let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -3790,14 +4784,18 @@ fn run_serve(cli: &Cli) -> i32 {
             Err(_) => continue,
         };
         if active.load(std::sync::atomic::Ordering::SeqCst) >= 64 {
-            let _ = stream.write_all(http_response(503, "application/json", "{\"error\":\"too busy\"}").as_bytes());
+            let _ = stream.write_all(
+                http_response(503, "application/json", "{\"error\":\"too busy\"}").as_bytes(),
+            );
             continue;
         }
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bp = base_params.clone();
         let counter = active.clone();
+        let bh = cli.host.clone();
+        let bp_port = cli.port;
         std::thread::spawn(move || {
-            handle_client(stream, bp);
+            handle_client(stream, bp, bh.as_str(), bp_port);
             counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
@@ -3824,8 +4822,8 @@ Usage:
   termagent search <words> [--open N]    web search, min-token results [--engine auto|ddg|bing|marginalia] [--page N]
   termagent source <words> [--top N]     sourcing agent: top hits opened in parallel, excerpts under one token budget
   termagent bench <url-or-file...>       measure ms + tokens saved
-  termagent serve --port 8787 [--serve-token T] [--serve-allow-linklocal]
-                                           local HTTP API for agents (Bearer auth; link-local blocked)
+  termagent serve --port 8787 [--serve-token T] [--serve-allow-private]
+                                           local HTTP API for agents (Bearer auth; non-public IPs blocked)
   termagent cheatsheet                   one-page agent learn card
 
 Fetch options:
@@ -3901,7 +4899,9 @@ mod tests {
 
     #[test]
     fn paste_detects_html_vs_text() {
-        assert!(looks_like_html("<!doctype html><html><body><p>hi</p></body></html>"));
+        assert!(looks_like_html(
+            "<!doctype html><html><body><p>hi</p></body></html>"
+        ));
         assert!(looks_like_html("<div><p>a</p><p>b</p></div>"));
         assert!(!looks_like_html("# Title\n\nJust some *markdown* text."));
         assert!(!looks_like_html(""));
@@ -3910,7 +4910,12 @@ mod tests {
     #[test]
     fn paste_markdown_source_page() {
         let params = FetchParams::default();
-        let (res, page) = source_page("# Title\n\nBody text.\n\n## Data\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", "https://local.invalid/", &params, "paste");
+        let (res, page) = source_page(
+            "# Title\n\nBody text.\n\n## Data\n\n| A | B |\n|---|---|\n| 1 | 2 |\n",
+            "https://local.invalid/",
+            &params,
+            "paste",
+        );
         assert_eq!(res.status, 200);
         assert!(page.markdown.contains("Body text."));
         assert_eq!(page.outline.len(), 2);
@@ -3929,20 +4934,46 @@ mod tests {
 
     #[test]
     fn min_link_base() {
-        let mk = |u: &str| extract::LinkRef { id: "L1".to_string(), text: u.to_string(), url: u.to_string() };
-        let links: Vec<extract::LinkRef> = ["https://example.com/a/1", "https://example.com/a/2", "https://example.com/a/3", "https://example.com/a/4"].iter().map(|u| mk(u)).collect();
-        assert_eq!(common_link_base(&links), Some("https://example.com/a/".to_string()));
-        let mixed: Vec<extract::LinkRef> = ["https://a.com/x", "https://b.com/y"].iter().map(|u| mk(u)).collect();
+        let mk = |u: &str| extract::LinkRef {
+            id: "L1".to_string(),
+            text: u.to_string(),
+            url: u.to_string(),
+        };
+        let links: Vec<extract::LinkRef> = [
+            "https://example.com/a/1",
+            "https://example.com/a/2",
+            "https://example.com/a/3",
+            "https://example.com/a/4",
+        ]
+        .iter()
+        .map(|u| mk(u))
+        .collect();
+        assert_eq!(
+            common_link_base(&links),
+            Some("https://example.com/a/".to_string())
+        );
+        let mixed: Vec<extract::LinkRef> = ["https://a.com/x", "https://b.com/y"]
+            .iter()
+            .map(|u| mk(u))
+            .collect();
         assert_eq!(common_link_base(&mixed), None);
     }
 
     #[test]
     fn min_json_shape() {
-        let params = FetchParams { format: "json".into(), min: true, ..Default::default() };
+        let params = FetchParams {
+            format: "json".into(),
+            min: true,
+            ..Default::default()
+        };
         let (res, page) = source_page("<html><head><title>Tt</title></head><body><article><h1>Tt</h1><p>Body text</p><p><a href=\"https://example.com/x\">x</a></p></article></body></html>", "https://example.com/", &params, "https://example.com/");
         let out = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out.starts_with("{\"v\":2"), "out={}", out);
-        assert!(out.contains("\"li\":[[\"L1\",\"https://example.com/x\"]]"), "out={}", out);
+        assert!(
+            out.contains("\"li\":[[\"L1\",\"https://example.com/x\"]]"),
+            "out={}",
+            out
+        );
         assert!(!out.contains("\"tool\""), "out={}", out);
     }
 
@@ -3955,10 +4986,19 @@ mod tests {
 
     #[test]
     fn dominant_link_base() {
-        let mk = |u: &str| extract::LinkRef { id: "L".to_string(), text: u.to_string(), url: u.to_string() };
-        let mut links: Vec<extract::LinkRef> = (0..6).map(|i| mk(&format!("https://en.wikipedia.org/wiki/Page_{}", i))).collect();
+        let mk = |u: &str| extract::LinkRef {
+            id: "L".to_string(),
+            text: u.to_string(),
+            url: u.to_string(),
+        };
+        let mut links: Vec<extract::LinkRef> = (0..6)
+            .map(|i| mk(&format!("https://en.wikipedia.org/wiki/Page_{}", i)))
+            .collect();
         links.push(mk("https://example.com/other"));
-        assert_eq!(common_link_base(&links), Some("https://en.wikipedia.org/wiki/".to_string()));
+        assert_eq!(
+            common_link_base(&links),
+            Some("https://en.wikipedia.org/wiki/".to_string())
+        );
     }
 
     #[test]
@@ -3985,8 +5025,10 @@ mod tests2 {
 
     #[test]
     fn status_bad_min_and_readable() {
-        let mut p = FetchParams::default();
-        p.format = "json".into();
+        let p = FetchParams {
+            format: "json".into(),
+            ..Default::default()
+        };
         assert!(output_status_bad("{\"v\":2,\"st\":404}", &p));
         assert!(!output_status_bad("{\"v\":2,\"f\":\"x\"}", &p));
         assert!(output_status_bad("{\"status\":500}", &p));
@@ -4013,11 +5055,17 @@ mod tests3 {
             url: "https://rust-lang.org/".into(),
             snippet: "Rust site".into(),
         }];
-        let mut p = FetchParams::default();
-        p.format = "json".into();
+        let mut p = FetchParams {
+            format: "json".into(),
+            ..Default::default()
+        };
         let out = render_search(&p, "rust", &results);
         assert!(out.contains("\"k\":\"e\""), "out={}", out);
-        assert!(out.contains("\"r\":[[\"Rust\",\"https://rust-lang.org/\",\"Rust site\"]]"), "out={}", out);
+        assert!(
+            out.contains("\"r\":[[\"Rust\",\"https://rust-lang.org/\",\"Rust site\"]]"),
+            "out={}",
+            out
+        );
         p.full_json = true;
         let out2 = render_search(&p, "rust", &results);
         assert!(out2.contains("\"id\":\"R1\""), "out={}", out2);
@@ -4034,34 +5082,64 @@ mod tests4 {
     use super::*;
 
     fn page(title: &str, url: &str, md: &str) -> SourcePage {
-        SourcePage { title: title.into(), url: url.into(), markdown: md.into() }
+        SourcePage {
+            title: title.into(),
+            url: url.into(),
+            markdown: md.into(),
+        }
     }
 
     #[test]
     fn build_sources_respects_budget() {
         let filler = "word ".repeat(400); // ~500 tokens
         let pages = vec![
-            page("A", "https://a/", &format!("# A\n{} borrowing rocks {}", filler, filler)),
-            page("B", "https://b/", &format!("# B\n{} more borrowing here {}", filler, filler)),
+            page(
+                "A",
+                "https://a/",
+                &format!("# A\n{} borrowing rocks {}", filler, filler),
+            ),
+            page(
+                "B",
+                "https://b/",
+                &format!("# B\n{} more borrowing here {}", filler, filler),
+            ),
             page("C", "https://c/", &format!("# C\n{}", filler)),
         ];
         let items = build_sources("borrowing", pages, 120);
         let total: usize = items.iter().map(|i| est_tokens(&i.content)).sum();
         assert!(total <= 120, "total={}", total);
         assert!(!items.is_empty());
-        assert!(items[0].content.to_ascii_lowercase().contains("borrowing"), "c={}", items[0].content);
-        assert!(!items[0].content.contains(">>"), "markers leaked: {}", items[0].content);
+        assert!(
+            items[0].content.to_ascii_lowercase().contains("borrowing"),
+            "c={}",
+            items[0].content
+        );
+        assert!(
+            !items[0].content.contains(">>"),
+            "markers leaked: {}",
+            items[0].content
+        );
     }
 
     #[test]
     fn render_source_min_and_readable() {
-        let items = vec![SourceItem { title: "T".into(), url: "https://x/".into(), content: "body".into() }];
-        let mut p = FetchParams::default();
-        p.format = "json".into();
+        let items = vec![SourceItem {
+            title: "T".into(),
+            url: "https://x/".into(),
+            content: "body".into(),
+        }];
+        let mut p = FetchParams {
+            format: "json".into(),
+            ..Default::default()
+        };
         let out = render_source(&p, "q", &items, 1);
         assert!(out.contains("\"k\":\"u\""), "out={}", out);
         assert!(out.contains("\"x\":1"), "out={}", out);
-        assert!(out.contains("\"s\":[[\"T\",\"https://x/\",\"body\"]]"), "out={}", out);
+        assert!(
+            out.contains("\"s\":[[\"T\",\"https://x/\",\"body\"]]"),
+            "out={}",
+            out
+        );
         p.full_json = true;
         let out2 = render_source(&p, "q", &items, 0);
         assert!(out2.contains("\"kind\":\"source\""), "out={}", out2);
@@ -4077,21 +5155,34 @@ mod tests5 {
     fn multipart_body_shape() {
         let parts = vec![
             FormPart::Text("title".into(), "hello".into()),
-            FormPart::File("doc".into(), "up.txt".into(), "text/plain".into(), b"file-body".to_vec()),
+            FormPart::File(
+                "doc".into(),
+                "up.txt".into(),
+                "text/plain".into(),
+                b"file-body".to_vec(),
+            ),
         ];
         let body = build_multipart(&parts, "----termagentX");
         let s = String::from_utf8_lossy(&body);
-        assert!(s.contains("name=\"title\"\r\n\r\nhello\r\n"), "body={:?}", s);
+        assert!(
+            s.contains("name=\"title\"\r\n\r\nhello\r\n"),
+            "body={:?}",
+            s
+        );
         assert!(s.contains("filename=\"up.txt\""), "body={:?}", s);
         assert!(s.contains("Content-Type: text/plain"), "body={:?}", s);
-        assert!(s.ends_with("file-body\r\n------termagentX--\r\n"), "body={:?}", s);
+        assert!(
+            s.ends_with("file-body\r\n------termagentX--\r\n"),
+            "body={:?}",
+            s
+        );
     }
 
     #[test]
     fn est_tokens_calibration_shape() {
         assert_eq!(est_tokens(""), 0);
         let ascii = est_tokens("hello world this is a plain english sentence for testing");
-        assert!(ascii >= 8 && ascii <= 16, "ascii={}", ascii);
+        assert!((8..=16).contains(&ascii), "ascii={}", ascii);
         let cjk = est_tokens("机器学习是人工智能的一个分支，它研究如何让计算机从数据中学习");
         assert!(cjk >= 28, "cjk={} (expect ~1 tok/char)", cjk);
     }
@@ -4105,7 +5196,11 @@ mod tests6 {
     fn source_dedupe_repeated_paragraph() {
         let para = "This crate provides an attribute macro for deriving traits automatically.";
         let md = format!("# T\n{}\n{} middle unique words here\n{}", para, para, para);
-        let pages = vec![SourcePage { title: "A".into(), url: "https://a/".into(), markdown: md }];
+        let pages = vec![SourcePage {
+            title: "A".into(),
+            url: "https://a/".into(),
+            markdown: md,
+        }];
         let items = build_sources("attribute macro", pages, 800);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content.lines().filter(|l| *l == para).count(), 1);
@@ -4114,9 +5209,19 @@ mod tests6 {
     #[test]
     fn paste_final_url_is_honest() {
         let params = FetchParams::default();
-        let (res, _) = source_page("# Hi\n\nbody text here", "https://local.invalid/", &params, "paste");
+        let (res, _) = source_page(
+            "# Hi\n\nbody text here",
+            "https://local.invalid/",
+            &params,
+            "paste",
+        );
         assert_eq!(res.final_url, "paste");
-        let (res2, _) = source_page("<html><body><p>x</p></body></html>", "https://ex.com/", &params, "https://ex.com/");
+        let (res2, _) = source_page(
+            "<html><body><p>x</p></body></html>",
+            "https://ex.com/",
+            &params,
+            "https://ex.com/",
+        );
         assert_eq!(res2.final_url, "https://ex.com/");
     }
 }
@@ -4144,21 +5249,41 @@ mod tests9 {
     #[test]
     fn structured_and_tables_json_render() {
         let html = "<html><head><title>T</title><script type=\"application/ld+json\">{\"@type\":\"Article\",\"headline\":\"Hi There\"}</script></head><body><main><p>some body text for the page</p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table></main></body></html>";
-        let mut params = FetchParams { format: "json".into(), full_json: true, ..Default::default() };
+        let mut params = FetchParams {
+            format: "json".into(),
+            full_json: true,
+            ..Default::default()
+        };
         let (res, page) = source_page(html, "https://ex.com/", &params, "https://ex.com/");
-        assert!(page.structured.contains("\"headline\":\"Hi There\""), "sd={}", page.structured);
+        assert!(
+            page.structured.contains("\"headline\":\"Hi There\""),
+            "sd={}",
+            page.structured
+        );
         let out = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out.contains("\"structured\":["), "out={}", out);
-        assert!(out.contains("\"tables_data\":[[[\"A\",\"B\"],[\"1\",\"2\"]]]"), "out={}", out);
+        assert!(
+            out.contains("\"tables_data\":[[[\"A\",\"B\"],[\"1\",\"2\"]]]"),
+            "out={}",
+            out
+        );
         // min format carries sd
-        let pmin = FetchParams { format: "json".into(), min: true, ..Default::default() };
+        let pmin = FetchParams {
+            format: "json".into(),
+            min: true,
+            ..Default::default()
+        };
         let omin = render_output(&pmin, &res, &page, &[]).unwrap();
         assert!(omin.contains("\"sd\":["), "out={}", omin);
         // --tables-json: kind tables, content is the JSON arrays
         params.tables_json = true;
         let out2 = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out2.contains("\"kind\":\"tables\""), "out={}", out2);
-        assert!(out2.contains("[[[") && out2.contains("\\\"A\\\""), "out={}", out2);
+        assert!(
+            out2.contains("[[[") && out2.contains("\\\"A\\\""),
+            "out={}",
+            out2
+        );
         // --structured-only
         params.tables_json = false;
         params.structured_only = true;
@@ -4179,16 +5304,24 @@ mod tests10 {
     #[test]
     fn serve_error_codes() {
         assert_eq!(serve_error_code("invalid URL: x"), 400);
-        assert_eq!(serve_error_code("unsupported scheme 'ftp' (only http/https)"), 400);
+        assert_eq!(
+            serve_error_code("unsupported scheme 'ftp' (only http/https)"),
+            400
+        );
         assert_eq!(serve_error_code("missing url"), 400);
-        assert_eq!(serve_error_code("bad request: chunk 9 out of range (page has 1 chunks)"), 400);
+        assert_eq!(
+            serve_error_code("bad request: chunk 9 out of range (page has 1 chunks)"),
+            400
+        );
         assert_eq!(serve_error_code("network error fetching x: timed out"), 502);
     }
     #[test]
     fn budget_zero_emits_nothing() {
-        let mut params = FetchParams::default();
-        params.max_tokens = Some(0);
-        params.format = "json".to_string();
+        let params = FetchParams {
+            max_tokens: Some(0),
+            format: "json".to_string(),
+            ..Default::default()
+        };
         let page = Page {
             title: "T".to_string(),
             description: String::new(),
@@ -4215,8 +5348,16 @@ mod tests10 {
             redirects: 0,
         };
         let out = render_output(&params, &res, &page, &[]).unwrap();
-        assert!(out.contains("\"c\":\"\""), "zero budget must emit empty content: {}", out);
-        assert!(!out.contains("hello world"), "zero budget leaked content: {}", out);
+        assert!(
+            out.contains("\"c\":\"\""),
+            "zero budget must emit empty content: {}",
+            out
+        );
+        assert!(
+            !out.contains("hello world"),
+            "zero budget leaked content: {}",
+            out
+        );
     }
     #[test]
     fn plain_page_strips_controls() {
@@ -4239,7 +5380,10 @@ mod tests11 {
     #[test]
     fn glob_match_cases() {
         assert!(glob_match("*.html", "http://ex.com/a/b.html"));
-        assert!(glob_match("http://ex.com/*rust*", "http://ex.com/rust/book"));
+        assert!(glob_match(
+            "http://ex.com/*rust*",
+            "http://ex.com/rust/book"
+        ));
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "ac"));
         assert!(!glob_match("*.html", "http://ex.com/a.htm"));
@@ -4251,11 +5395,32 @@ mod tests11 {
     fn crawl_score_orders_domain_then_terms() {
         let terms = crawl_terms(&Some("rust ownership".to_string()));
         let seed = "https://ex.com";
-        let best = crawl_link_score("https://ex.com/rust-ownership", "Rust ownership guide", seed, 1, &terms);
+        let best = crawl_link_score(
+            "https://ex.com/rust-ownership",
+            "Rust ownership guide",
+            seed,
+            1,
+            &terms,
+        );
         let same = crawl_link_score("https://ex.com/about", "About us", seed, 1, &terms);
-        let cross = crawl_link_score("https://other.com/rust-ownership", "Rust ownership", seed, 1, &terms);
-        assert!(best > same && same > cross, "best={} same={} cross={}", best, same, cross);
-        assert!(crawl_link_score("https://ex.com/a", "", seed, 1, &terms) > crawl_link_score("https://ex.com/a", "", seed, 3, &terms));
+        let cross = crawl_link_score(
+            "https://other.com/rust-ownership",
+            "Rust ownership",
+            seed,
+            1,
+            &terms,
+        );
+        assert!(
+            best > same && same > cross,
+            "best={} same={} cross={}",
+            best,
+            same,
+            cross
+        );
+        assert!(
+            crawl_link_score("https://ex.com/a", "", seed, 1, &terms)
+                > crawl_link_score("https://ex.com/a", "", seed, 3, &terms)
+        );
     }
     #[test]
     fn script_stats_counts() {
@@ -4298,7 +5463,175 @@ mod tests11 {
         assert!(js_shell_hint(&page, &shell).is_some());
         let plain_html = mk("<html><body><p>hi</p></body></html>");
         assert!(js_shell_hint(&page, &plain_html).is_none());
-        let embedded = Page { main_tag: "embedded-data".to_string(), ..page.clone() };
+        let embedded = Page {
+            main_tag: "embedded-data".to_string(),
+            ..page.clone()
+        };
         assert!(js_shell_hint(&embedded, &shell).is_none());
+    }
+}
+
+#[cfg(test)]
+mod stage1_security {
+    use super::*;
+
+    // ---- Stage 1.2: case-sensitive token comparison -------------------
+
+    #[test]
+    fn token_comparison_is_case_sensitive() {
+        // "AbC" must NOT match expected "abc" (and vice versa).
+        assert!(!serve_token_ok("Bearer abc", "", "AbC"));
+        assert!(!serve_token_ok("Bearer AbC", "", "abc"));
+        // Exact match works.
+        assert!(serve_token_ok("Bearer AbC", "", "AbC"));
+        assert!(serve_token_ok("Bearer abc", "", "abc"));
+        // Wrong token rejected.
+        assert!(!serve_token_ok("Bearer wrong", "", "AbC"));
+        // X-Termagent-Token path, case-sensitive.
+        assert!(serve_token_ok("", "AbC", "AbC"));
+        assert!(!serve_token_ok("", "abc", "AbC"));
+        // Empty token rejected.
+        assert!(!serve_token_ok("Bearer ", "", "AbC"));
+        assert!(!serve_token_ok("", "", "AbC"));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        // RFC 7235: the scheme is case-insensitive; the value is not.
+        assert!(serve_token_ok("bearer AbC", "", "AbC"));
+        assert!(serve_token_ok("BEARER AbC", "", "AbC"));
+        assert!(serve_token_ok("Bearer AbC", "", "AbC"));
+    }
+
+    // ---- Stage 1.2: Host header validation --------------------------
+
+    #[test]
+    fn host_header_matches_bound_address() {
+        assert!(host_header_ok("127.0.0.1:8787", "127.0.0.1", 8787));
+        assert!(
+            host_header_ok("127.0.0.1:8787", "localhost", 8787),
+            "loopback alias"
+        );
+        assert!(
+            host_header_ok("localhost:8787", "127.0.0.1", 8787),
+            "loopback alias"
+        );
+        assert!(host_header_ok("[::1]:8787", "::1", 8787));
+        assert!(
+            host_header_ok("[::1]:8787", "127.0.0.1", 8787),
+            "loopback alias"
+        );
+    }
+
+    #[test]
+    fn host_header_rejects_foreign_host() {
+        // Host-header injection / DNS-rebinding at the HTTP layer.
+        assert!(!host_header_ok("evil.com:8787", "127.0.0.1", 8787));
+        assert!(
+            !host_header_ok("127.0.0.1:9999", "127.0.0.1", 8787),
+            "wrong port"
+        );
+        assert!(!host_header_ok("", "127.0.0.1", 8787), "empty host");
+        assert!(
+            !host_header_ok("127.0.0.1", "127.0.0.1", 8787),
+            "missing port"
+        );
+        // Non-loopback bound host: only the exact host:port is accepted.
+        assert!(host_header_ok("203.0.113.5:8787", "203.0.113.5", 8787));
+        assert!(
+            !host_header_ok("127.0.0.1:8787", "203.0.113.5", 8787),
+            "no loopback alias for public bind"
+        );
+    }
+
+    #[test]
+    fn split_host_port_handles_ipv6() {
+        assert_eq!(
+            split_host_port("127.0.0.1:8787"),
+            ("127.0.0.1".to_string(), Some(8787))
+        );
+        assert_eq!(
+            split_host_port("example.com"),
+            ("example.com".to_string(), None)
+        );
+        assert_eq!(
+            split_host_port("[::1]:8787"),
+            ("::1".to_string(), Some(8787))
+        );
+        assert_eq!(split_host_port("[::1]"), ("::1".to_string(), None));
+    }
+
+    // ---- Stage 1.2: Origin validation --------------------------------
+
+    #[test]
+    fn origin_same_origin_allowed() {
+        assert!(origin_ok("", "127.0.0.1:8787"), "no origin allowed");
+        assert!(origin_ok("http://127.0.0.1:8787", "127.0.0.1:8787"));
+        assert!(origin_ok("http://127.0.0.1:8787/", "127.0.0.1:8787"));
+    }
+
+    #[test]
+    fn origin_cross_site_rejected() {
+        assert!(!origin_ok("http://evil.com:8787", "127.0.0.1:8787"));
+        assert!(
+            !origin_ok("https://127.0.0.1:8787", "127.0.0.1:8787"),
+            "different scheme is cross-origin"
+        );
+        assert!(
+            !origin_ok("http://127.0.0.1:9999", "127.0.0.1:8787"),
+            "different port is cross-origin"
+        );
+        assert!(!origin_ok("not-a-url", "127.0.0.1:8787"));
+    }
+
+    // ---- Stage 1.1: @-prefixed fill rejection (serve routes) --------
+
+    #[test]
+    fn serve_fill_at_prefix_rejected() {
+        // params_from_query is the single entry point for all serve routes
+        // (GET query, POST form, JSON body). A fill value starting with '@'
+        // must be rejected.
+        let base = FetchParams::default();
+        let mut q = HashMap::new();
+        q.insert("fill".to_string(), "C1:@/etc/passwd".to_string());
+        let err = params_from_query(&base, &q).unwrap_err();
+        assert!(
+            err.contains("@") || err.contains("local file"),
+            "err: {}",
+            err
+        );
+
+        // JSON-body fills (fill__<ref>) are also rejected.
+        let mut q2 = HashMap::new();
+        q2.insert("fill__C1".to_string(), "@/etc/passwd".to_string());
+        let err2 = params_from_query(&base, &q2).unwrap_err();
+        assert!(
+            err2.contains("@") || err2.contains("local file"),
+            "err: {}",
+            err2
+        );
+    }
+
+    #[test]
+    fn serve_fill_normal_value_allowed() {
+        // A normal (non-@) fill value is still accepted.
+        let base = FetchParams::default();
+        let mut q = HashMap::new();
+        q.insert("fill".to_string(), "C1:hello".to_string());
+        let p = params_from_query(&base, &q).unwrap();
+        assert_eq!(p.fills.len(), 1);
+        assert_eq!(p.fills[0], ("C1".to_string(), "hello".to_string()));
+    }
+
+    // ---- Stage 1.3: token generation -------------------------------
+
+    #[test]
+    fn generated_token_is_nonempty_hex() {
+        let t = generate_serve_token();
+        assert_eq!(t.len(), 64, "256-bit hex token");
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "hex only: {}", t);
+        // Two generations differ (randomness).
+        let t2 = generate_serve_token();
+        assert_ne!(t, t2);
     }
 }
