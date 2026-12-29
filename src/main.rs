@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.10.0";
+const VERSION: &str = "1.11.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]

@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.5 MB** (3,484,224 bytes, stripped).
+the bottleneck. The release binary is **3.6 MB** (3,643,968 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -303,6 +303,26 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 `--max-results N`, `--open N`; source flag: `--top N`.
 
+## v1.11.0 changes
+
+Four-loop debug/hardening pass (each loop: hunt → fix → test → resolve;
+95 tests, ~2,000 fuzz cases, protocol/serve/REPL/form batteries clean):
+
+- **Encrypted PDFs open** when the Standard handler (R2–R4) has an empty
+  user password — the common owner-password case. RC4 and AES-128
+  (AESV2) streams decrypt (MD5/RC4/AES written from spec in `pdf.rs`);
+  real user passwords and R5/R6 are still reported as encrypted.
+- **Deflate** Content-Encoding is inflated (zlib/raw, output-capped);
+  `--timeout` is now a total fetch deadline (drip-feed proof, robots.txt
+  included). Unknown-encoded/binary bodies are reported as such instead
+  of feeding junk to the extractor.
+- **Charset corners closed**: Big5 non-BMP extensions, JIS X 0212
+  (EUC-JP + ISO-2022-JP), cp949 extension syllables (EUC-KR labels decode
+  as windows-949, like browsers), and an ISO-2022-KR decoder.
+- **SIGPIPE**: the process dies quietly on broken pipes instead of
+  aborting inside `eprintln!` when stderr/stdout closes early
+  (`| head`, closed descriptors under supervisors).
+
 ## v1.10.0 changes
 
 Debug + robustness round (mutation fuzz, protocol-edge and hostile-input
@@ -449,9 +469,10 @@ and megabytes finding out.
 * PDFs: text-layer extraction with `ToUnicode` CMap decoding (CID fonts
   included), `/Length`-aware stream slicing, Flate/ASCII85/RunLength/LZW
   stream filters (incl. chains), fonts resolved from object streams, and
-  control-char cleanup — no layout, no scanned/image-only PDFs, and no
-  password decryption for encrypted PDFs (all reported honestly in
-  content).
+  control-char cleanup — no layout, no scanned/image-only PDFs.
+  Encrypted PDFs with an empty user password (Standard R2–R4, RC4 or
+  AES-128 streams) open transparently; real passwords and AES-256
+  (R5/R6) are reported honestly in content.
   Images are described by format/dimensions, never rendered; SVG yields
   its text/labels. JSON APIs are minified to a single line.
 * Encodings: UTF-8/16 (BOM-aware), windows-125x, KOI8-R, Shift_JIS,

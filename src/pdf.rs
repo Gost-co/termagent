@@ -1045,7 +1045,572 @@ pub fn pdf_title(bytes: &[u8]) -> String {
 }
 
 /// Extract (title, text) from a whole PDF byte slice.
+
+// ------------------------------------------------------------------
+// Standard security handler (R2-R4) with empty-user-password opening.
+// Most "encrypted" PDFs in the wild are owner-password protected only
+// (empty user password) and open without prompting; those decrypt here.
+// Anything else (real user password, R5/R6, public-key) returns None
+// and keeps the honest "encrypted PDF" reporting upstream. Crypto is
+// written from the specs: MD5 (RFC 1321), RC4, AES-128 inverse cipher
+// (FIPS-197) with runtime-generated S-boxes.
+
+const PW_PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let mut k = [0u32; 64];
+    for (i, ki) in k.iter_mut().enumerate() {
+        *ki = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
+    }
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476);
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg: Vec<u8> = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, v) in m.iter_mut().enumerate() {
+            *v = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut j = 0usize;
+    for i in 0..256 {
+        j = (j + s[i] as usize + key[i % key.len()] as usize) & 0xFF;
+        s.swap(i, j);
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    data.iter()
+        .map(|&b| {
+            i = (i + 1) & 0xFF;
+            j = (j + s[i] as usize) & 0xFF;
+            s.swap(i, j);
+            b ^ s[(s[i] as usize + s[j] as usize) & 0xFF]
+        })
+        .collect()
+}
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut r = 0u8;
+    while b > 0 {
+        if b & 1 > 0 {
+            r ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi > 0 {
+            a ^= 0x1B;
+        }
+        b >>= 1;
+    }
+    r
+}
+
+struct Aes128 {
+    rk: [[u8; 16]; 11],
+    inv_sbox: [u8; 256],
+}
+
+impl Aes128 {
+    fn new(key: &[u8]) -> Aes128 {
+        // S-box from the GF(2^8) multiplicative inverse + affine map.
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x = 1u8;
+        for i in 0..255 {
+            exp[i] = x;
+            log[x as usize] = i as u8;
+            x = gf_mul(x, 3);
+        }
+        for i in 255..512 {
+            exp[i] = exp[i - 255];
+        }
+        let mut sbox = [0u8; 256];
+        let mut inv_sbox = [0u8; 256];
+        for (i, sb) in sbox.iter_mut().enumerate() {
+            let inv = if i == 0 { 0 } else { exp[(255 - log[i] as usize) % 255] };
+            let s = inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
+            *sb = s;
+            inv_sbox[s as usize] = i as u8;
+        }
+        let mut w = [[0u8; 4]; 44];
+        for i in 0..4 {
+            w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+        }
+        const RCON: [u8; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 27, 54];
+        for i in 4..44 {
+            let mut t = w[i - 1];
+            if i % 4 == 0 {
+                t = [
+                    sbox[t[1] as usize] ^ RCON[i / 4 - 1],
+                    sbox[t[2] as usize],
+                    sbox[t[3] as usize],
+                    sbox[t[0] as usize],
+                ];
+            }
+            for j in 0..4 {
+                w[i][j] = w[i - 4][j] ^ t[j];
+            }
+        }
+        let mut rk = [[0u8; 16]; 11];
+        for r in 0..11 {
+            for c in 0..4 {
+                for j in 0..4 {
+                    rk[r][4 * c + j] = w[4 * r + c][j];
+                }
+            }
+        }
+        Aes128 { rk, inv_sbox }
+    }
+
+    fn decrypt_block(&self, state: &mut [u8; 16]) {
+        fn add(s: &mut [u8; 16], k: &[u8; 16]) {
+            for i in 0..16 {
+                s[i] ^= k[i];
+            }
+        }
+        fn inv_shift_rows(s: &mut [u8; 16]) {
+            let old = *s;
+            for r in 0..4 {
+                for c in 0..4 {
+                    s[r + 4 * c] = old[r + 4 * ((c + 4 - r) % 4)];
+                }
+            }
+        }
+        add(state, &self.rk[10]);
+        for round in (1..10).rev() {
+            inv_shift_rows(state);
+            for b in state.iter_mut() {
+                *b = self.inv_sbox[*b as usize];
+            }
+            add(state, &self.rk[round]);
+            for c in 0..4 {
+                let i = 4 * c;
+                let (a0, a1, a2, a3) = (state[i], state[i + 1], state[i + 2], state[i + 3]);
+                state[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                state[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                state[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                state[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+        inv_shift_rows(state);
+        for b in state.iter_mut() {
+            *b = self.inv_sbox[*b as usize];
+        }
+        add(state, &self.rk[0]);
+    }
+}
+
+fn aes128_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return None;
+    }
+    let aes = Aes128::new(key);
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let mut block: [u8; 16] = chunk.try_into().ok()?;
+        let ct = block;
+        aes.decrypt_block(&mut block);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        out.extend_from_slice(&block);
+        prev = ct;
+    }
+    let pad = *out.last()? as usize;
+    if pad == 0 || pad > 16 || pad > out.len() {
+        return None;
+    }
+    if out[out.len() - pad..].iter().any(|&b| b as usize != pad) {
+        return None;
+    }
+    out.truncate(out.len() - pad);
+    Some(out)
+}
+
+struct EncryptInfo {
+    o: Vec<u8>,
+    u: Vec<u8>,
+    p: i32,
+    r: u32,
+    key_len: usize,
+    encrypt_metadata: bool,
+    stm_aes: bool,
+    encrypt_obj: (u32, u32),
+}
+
+fn is_name_byte(b: u8) -> bool {
+    !b.is_ascii_whitespace()
+        && !matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn dict_string_after(body: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0usize;
+    while i + key.len() < body.len() {
+        if &body[i..i + key.len()] == key && !is_name_byte(body[i + key.len()]) {
+            let mut j = i + key.len();
+            while j < body.len() && body[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            return match body.get(j) {
+                Some(b'(') => Some(parse_literal(body, j).0),
+                Some(b'<') if body.get(j + 1) != Some(&b'<') => Some(parse_hex(body, j).0),
+                _ => None,
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_encrypt_info(bytes: &[u8], objs: &HashMap<(u32, u32), Vec<u8>>) -> Option<EncryptInfo> {
+    let toks_of = |body: &[u8]| pdf_tokens(&latin1(body));
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let k = find_subslice(bytes, b"/Encrypt", pos)?;
+        pos = k + 8;
+        if bytes.get(pos).map_or(false, |&b| is_name_byte(b)) {
+            continue; // /EncryptMetadata etc.
+        }
+        let mut j = pos;
+        let grab = |j: &mut usize| -> Option<u32> {
+            while *j < bytes.len() && bytes[*j].is_ascii_whitespace() {
+                *j += 1;
+            }
+            let s = *j;
+            while *j < bytes.len() && bytes[*j].is_ascii_digit() {
+                *j += 1;
+            }
+            if *j == s {
+                return None;
+            }
+            std::str::from_utf8(&bytes[s..*j]).ok()?.parse().ok()
+        };
+        let (Some(n), Some(g)) = (grab(&mut j), grab(&mut j)) else { continue };
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'R') {
+            continue;
+        }
+        let Some(body) = objs.get(&(n, g)) else { continue };
+        if !body.windows(9).any(|w| w == b"/Standard") {
+            continue;
+        }
+        let toks = toks_of(body);
+        if toks.iter().any(|t| t == "/SubFilter") {
+            return None; // public-key security unsupported
+        }
+        let r = toks.windows(2).find(|w| w[0] == "/R").and_then(|w| w[1].parse::<u32>().ok())?;
+        if !(2..=4).contains(&r) {
+            return None; // R5/R6 (AES-256) unsupported
+        }
+        let v = toks.windows(2).find(|w| w[0] == "/V").and_then(|w| w[1].parse::<u32>().ok()).unwrap_or(0);
+        let p = toks.windows(2).find(|w| w[0] == "/P").and_then(|w| w[1].parse::<i32>().ok())?;
+        let key_len = if v == 1 {
+            5
+        } else {
+            toks.windows(2)
+                .find(|w| w[0] == "/Length")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .map(|bits| bits / 8)
+                .unwrap_or(5)
+        };
+        if !(5..=16).contains(&key_len) {
+            return None;
+        }
+        let cfm = toks
+            .windows(2)
+            .find(|w| w[0] == "/CFM")
+            .and_then(|w| w[1].strip_prefix('/').map(str::to_string));
+        if v >= 4 && cfm.is_none() {
+            return None; // cannot tell how streams are protected
+        }
+        return Some(EncryptInfo {
+            o: dict_string_after(body, b"/O")?,
+            u: dict_string_after(body, b"/U")?,
+            p,
+            r,
+            key_len,
+            encrypt_metadata: !toks.windows(2).any(|w| w[0] == "/EncryptMetadata" && w[1] == "false"),
+            stm_aes: cfm.as_deref() == Some("AESV2"),
+            encrypt_obj: (n, g),
+        });
+    }
+    None
+}
+
+fn trailer_file_id(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let k = find_subslice(bytes, b"/ID", pos)?;
+        pos = k + 3;
+        if bytes.get(pos).map_or(false, |&b| is_name_byte(b)) {
+            continue;
+        }
+        let mut j = pos;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'[') {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let v = match bytes.get(j) {
+            Some(b'(') => parse_literal(bytes, j).0,
+            Some(b'<') if bytes.get(j + 1) != Some(&b'<') => parse_hex(bytes, j).0,
+            _ => continue,
+        };
+        if v.len() == 16 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn pad_password(pw: &[u8]) -> [u8; 32] {
+    let mut out = PW_PADDING;
+    let n = pw.len().min(32);
+    out[..n].copy_from_slice(&pw[..n]);
+    out
+}
+
+fn encryption_key(pw: &[u8], info: &EncryptInfo, id0: &[u8]) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::with_capacity(32 + info.o.len() + 4 + id0.len() + 4);
+    data.extend_from_slice(&pad_password(pw));
+    data.extend_from_slice(&info.o);
+    data.extend_from_slice(&info.p.to_le_bytes());
+    data.extend_from_slice(id0);
+    if info.r >= 4 && !info.encrypt_metadata {
+        data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    let mut d = md5(&data);
+    if info.r >= 3 {
+        for _ in 0..50 {
+            d = md5(&d[..info.key_len]);
+        }
+    }
+    d[..info.key_len].to_vec()
+}
+
+fn open_with_password(pw: &[u8], info: &EncryptInfo, id0: &[u8]) -> Option<Vec<u8>> {
+    let key = encryption_key(pw, info, id0);
+    if info.r >= 3 {
+        let mut cat: Vec<u8> = Vec::with_capacity(48);
+        cat.extend_from_slice(&PW_PADDING);
+        cat.extend_from_slice(id0);
+        let mut v: Vec<u8> = md5(&cat).to_vec();
+        for i in 0..20u8 {
+            let k: Vec<u8> = key.iter().map(|b| b ^ i).collect();
+            v = rc4(&k, &v);
+        }
+        if info.u.len() >= 16 && v.len() >= 16 && v[..16] == info.u[..16] {
+            Some(key)
+        } else {
+            None
+        }
+    } else if rc4(&key, &PW_PADDING) == info.u {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn object_key(filekey: &[u8], num: u32, gen: u32, aes: bool) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::with_capacity(filekey.len() + 9);
+    data.extend_from_slice(filekey);
+    data.extend_from_slice(&[
+        num as u8,
+        (num >> 8) as u8,
+        (num >> 16) as u8,
+        gen as u8,
+        (gen >> 8) as u8,
+    ]);
+    if aes {
+        data.extend_from_slice(b"sAlT");
+    }
+    let d = md5(&data);
+    let n = (filekey.len() + 5).min(16);
+    d[..n].to_vec()
+}
+
+/// Object spans (num, gen, body_start, body_end) — same scan as
+/// object_index, but keeping offsets for in-place stream decryption.
+fn object_spans(bytes: &[u8]) -> Vec<(u32, u32, usize, usize)> {
+    let mut out: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    while pos < bytes.len() {
+        let kw = match find_subslice(bytes, b" obj", pos) {
+            Some(k) => k,
+            None => break,
+        };
+        let parsed = {
+            let mut i = kw;
+            let grab = |i: &mut usize| -> Option<u32> {
+                while *i > 0 && matches!(bytes[*i - 1], b' ' | b'\n' | b'\r' | b'\t') {
+                    *i -= 1;
+                }
+                let end = *i;
+                while *i > 0 && bytes[*i - 1].is_ascii_digit() {
+                    *i -= 1;
+                }
+                if end == *i {
+                    return None;
+                }
+                std::str::from_utf8(&bytes[*i..end]).ok()?.parse().ok()
+            };
+            match (grab(&mut i), grab(&mut i)) {
+                (Some(g), Some(n)) => Some((n, g)),
+                _ => None,
+            }
+        };
+        let (num, gen) = match parsed {
+            Some(v) => v,
+            None => {
+                pos = kw + 4;
+                continue;
+            }
+        };
+        let start = kw + 4;
+        let end = find_subslice(bytes, b"endobj", start).unwrap_or(bytes.len());
+        if seen.insert((num, gen)) {
+            out.push((num, gen, start, end));
+        }
+        pos = end + 6;
+    }
+    out
+}
+
+/// If the file uses the Standard handler with an empty user password,
+/// return a decrypted copy (streams only; dict strings are left as-is —
+/// text extraction reads streams). Otherwise None.
+fn try_open_encrypted(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.windows(8).any(|w| w == b"/Encrypt") {
+        return None;
+    }
+    let objs = object_index(bytes);
+    let info = find_encrypt_info(bytes, &objs)?;
+    let id0 = trailer_file_id(bytes)?;
+    let filekey = open_with_password(b"", &info, &id0)?;
+    // Splice from the highest offset down so earlier spans stay valid
+    // in the output copy (spans index the original bytes).
+    let mut spans = object_spans(bytes);
+    spans.sort_by_key(|&(_, _, s, _)| std::cmp::Reverse(s));
+    let mut out: Vec<u8> = bytes.to_vec();
+    let mut changed = false;
+    for (num, gen, s, e) in spans {
+        if (num, gen) == info.encrypt_obj {
+            continue;
+        }
+        let body = &bytes[s..e];
+        let head = latin1(&body[..body.len().min(512)]);
+        if head.contains("/ObjStm") || head.contains("/XRef") {
+            continue; // never encrypted per spec
+        }
+        let kw = match find_subslice(body, b"stream", 0) {
+            Some(k) => k,
+            None => continue,
+        };
+        if kw >= 3 && &body[kw - 3..kw] == b"end" {
+            continue;
+        }
+        let after = kw + 6;
+        let ds = if body[after..].starts_with(b"\r\n") {
+            after + 2
+        } else if matches!(body.get(after), Some(b'\n') | Some(b'\r')) {
+            after + 1
+        } else {
+            continue;
+        };
+        let dict = latin1(&body[..kw]);
+        let data_end = match dict_stream_length(&dict, bytes) {
+            Some(n) if ds + n <= body.len() => ds + n,
+            _ => find_subslice(body, b"endstream", ds).unwrap_or(body.len()),
+        };
+        if ds >= data_end {
+            continue;
+        }
+        let enc = &body[ds..data_end];
+        let okey = object_key(&filekey, num, gen, info.stm_aes);
+        let dec: Vec<u8> = if info.stm_aes {
+            if enc.len() < 32 || enc.len() % 16 != 0 {
+                continue;
+            }
+            let iv: [u8; 16] = match enc[..16].try_into() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match aes128_cbc_decrypt(&okey, &iv, &enc[16..]) {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            rc4(&okey, enc)
+        };
+        out.splice(s + ds..s + data_end, dec);
+        changed = true;
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn extract_pdf(bytes: &[u8]) -> (String, String) {
+    let decrypted_storage: Vec<u8>;
+    let bytes: &[u8] = if let Some(d) = try_open_encrypted(bytes) {
+        decrypted_storage = d;
+        &decrypted_storage
+    } else {
+        bytes
+    };
     let title = pdf_title(bytes);
     let objs = object_index(bytes);
     let fonts = font_cmaps(bytes, &objs);
@@ -1347,5 +1912,48 @@ mod tests4 {
         let pdf = wrap_pdf("/Filter/LZWDecode/DecodeParms<</EarlyChange 0>>", STRIP0);
         let (_t, text) = extract_pdf(&pdf);
         assert!(text.contains("EarlyZeroWorks"), "text={:?}", text);
+    }
+}
+
+#[cfg(test)]
+mod tests5 {
+    use super::*;
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+    #[test]
+    fn md5_vectors() {
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&md5(b"The quick brown fox jumps over the lazy dog")), "9e107d9d372bb6826bd81d3542a419d6");
+    }
+    #[test]
+    fn rc4_vectors() {
+        assert_eq!(hex(&rc4(b"Key", b"Plaintext")), "bbf316e8d940af0ad3");
+        assert_eq!(hex(&rc4(b"Wiki", b"pedia")), "1021bf0420");
+        assert_eq!(hex(&rc4(b"Secret", b"Attack at dawn")), "45a01f645fc35b383552544b9bf5");
+    }
+    #[test]
+    fn aes128_fips197_decrypt() {
+        let key: [u8; 16] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+        let aes = Aes128::new(&key);
+        let mut block: [u8; 16] = [0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a];
+        aes.decrypt_block(&mut block);
+        assert_eq!(hex(&block), "00112233445566778899aabbccddeeff");
+    }
+    #[test]
+    fn encrypted_pdfs_open_with_empty_user_password() {
+        const RC4_R3: &[u8] = &[37,80,68,70,45,49,46,55,10,49,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,67,97,116,97,108,111,103,47,80,97,103,101,115,32,50,32,48,32,82,62,62,10,101,110,100,111,98,106,10,50,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,115,47,75,105,100,115,91,51,32,48,32,82,93,47,67,111,117,110,116,32,49,62,62,10,101,110,100,111,98,106,10,51,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,47,80,97,114,101,110,116,32,50,32,48,32,82,47,77,101,100,105,97,66,111,120,91,48,32,48,32,54,49,50,32,55,57,50,93,47,67,111,110,116,101,110,116,115,32,52,32,48,32,82,47,82,101,115,111,117,114,99,101,115,60,60,47,70,111,110,116,60,60,47,70,49,32,53,32,48,32,82,62,62,62,62,62,62,10,101,110,100,111,98,106,10,52,32,48,32,111,98,106,10,60,60,47,76,101,110,103,116,104,32,53,51,47,70,105,108,116,101,114,47,70,108,97,116,101,68,101,99,111,100,101,62,62,10,115,116,114,101,97,109,10,195,121,10,111,149,245,160,237,87,84,85,136,62,48,255,90,41,128,208,198,216,65,121,179,249,30,174,156,171,133,115,237,77,250,55,54,187,25,166,154,245,40,5,102,32,114,62,238,224,217,140,161,199,10,101,110,100,115,116,114,101,97,109,10,101,110,100,111,98,106,10,53,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,70,111,110,116,47,83,117,98,116,121,112,101,47,84,121,112,101,49,47,66,97,115,101,70,111,110,116,47,72,101,108,118,101,116,105,99,97,62,62,10,101,110,100,111,98,106,10,54,32,48,32,111,98,106,10,60,60,47,70,105,108,116,101,114,47,83,116,97,110,100,97,114,100,47,86,32,50,47,82,32,51,47,76,101,110,103,116,104,32,49,50,56,47,80,32,45,51,57,48,52,47,79,32,60,53,97,48,99,48,98,53,53,100,101,100,97,55,50,51,100,54,97,49,97,55,55,99,97,48,50,48,101,48,98,102,57,49,50,55,51,100,48,50,55,51,51,99,52,55,52,56,99,55,48,48,100,57,101,98,57,97,54,100,54,56,97,48,57,62,47,85,32,60,49,99,101,56,56,101,54,51,98,102,55,98,102,48,97,55,51,52,97,57,53,51,57,101,57,100,49,48,98,53,50,100,50,56,98,102,52,101,53,101,52,101,55,53,56,97,52,49,54,52,48,48,52,101,53,54,102,102,102,97,48,49,48,56,62,62,10,101,110,100,111,98,106,10,116,114,97,105,108,101,114,10,60,60,47,83,105,122,101,32,55,47,82,111,111,116,32,49,32,48,32,82,47,69,110,99,114,121,112,116,32,54,32,48,32,82,47,73,68,91,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,93,62,62,10,37,37,69,79,70];
+        const AES_R4: &[u8] = &[37,80,68,70,45,49,46,55,10,49,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,67,97,116,97,108,111,103,47,80,97,103,101,115,32,50,32,48,32,82,62,62,10,101,110,100,111,98,106,10,50,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,115,47,75,105,100,115,91,51,32,48,32,82,93,47,67,111,117,110,116,32,49,62,62,10,101,110,100,111,98,106,10,51,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,47,80,97,114,101,110,116,32,50,32,48,32,82,47,77,101,100,105,97,66,111,120,91,48,32,48,32,54,49,50,32,55,57,50,93,47,67,111,110,116,101,110,116,115,32,52,32,48,32,82,47,82,101,115,111,117,114,99,101,115,60,60,47,70,111,110,116,60,60,47,70,49,32,53,32,48,32,82,62,62,62,62,62,62,10,101,110,100,111,98,106,10,52,32,48,32,111,98,106,10,60,60,47,76,101,110,103,116,104,32,56,48,47,70,105,108,116,101,114,47,70,108,97,116,101,68,101,99,111,100,101,62,62,10,115,116,114,101,97,109,10,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,251,237,70,158,81,3,102,101,82,138,209,148,142,211,203,83,226,16,145,110,130,226,179,232,58,87,57,153,103,184,61,238,112,170,89,75,178,71,37,125,99,159,135,108,36,127,215,106,247,40,16,173,107,17,231,170,251,74,48,102,234,27,13,195,10,101,110,100,115,116,114,101,97,109,10,101,110,100,111,98,106,10,53,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,70,111,110,116,47,83,117,98,116,121,112,101,47,84,121,112,101,49,47,66,97,115,101,70,111,110,116,47,72,101,108,118,101,116,105,99,97,62,62,10,101,110,100,111,98,106,10,54,32,48,32,111,98,106,10,60,60,47,70,105,108,116,101,114,47,83,116,97,110,100,97,114,100,47,86,32,52,47,82,32,52,47,76,101,110,103,116,104,32,49,50,56,47,80,32,45,51,57,48,52,47,79,32,60,53,97,48,99,48,98,53,53,100,101,100,97,55,50,51,100,54,97,49,97,55,55,99,97,48,50,48,101,48,98,102,57,49,50,55,51,100,48,50,55,51,51,99,52,55,52,56,99,55,48,48,100,57,101,98,57,97,54,100,54,56,97,48,57,62,47,85,32,60,49,99,101,56,56,101,54,51,98,102,55,98,102,48,97,55,51,52,97,57,53,51,57,101,57,100,49,48,98,53,50,100,50,56,98,102,52,101,53,101,52,101,55,53,56,97,52,49,54,52,48,48,52,101,53,54,102,102,102,97,48,49,48,56,62,47,67,70,60,60,47,83,116,100,67,70,60,60,47,67,70,77,47,65,69,83,86,50,47,65,117,116,104,69,118,101,110,116,47,68,111,99,79,112,101,110,47,76,101,110,103,116,104,32,49,54,62,62,62,62,47,83,116,109,70,47,83,116,100,67,70,47,83,116,114,70,47,83,116,100,67,70,62,62,10,101,110,100,111,98,106,10,116,114,97,105,108,101,114,10,60,60,47,83,105,122,101,32,55,47,82,111,111,116,32,49,32,48,32,82,47,69,110,99,114,121,112,116,32,54,32,48,32,82,47,73,68,91,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,93,62,62,10,37,37,69,79,70];
+        const RC4_R2: &[u8] = &[37,80,68,70,45,49,46,55,10,49,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,67,97,116,97,108,111,103,47,80,97,103,101,115,32,50,32,48,32,82,62,62,10,101,110,100,111,98,106,10,50,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,115,47,75,105,100,115,91,51,32,48,32,82,93,47,67,111,117,110,116,32,49,62,62,10,101,110,100,111,98,106,10,51,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,47,80,97,114,101,110,116,32,50,32,48,32,82,47,77,101,100,105,97,66,111,120,91,48,32,48,32,54,49,50,32,55,57,50,93,47,67,111,110,116,101,110,116,115,32,52,32,48,32,82,47,82,101,115,111,117,114,99,101,115,60,60,47,70,111,110,116,60,60,47,70,49,32,53,32,48,32,82,62,62,62,62,62,62,10,101,110,100,111,98,106,10,52,32,48,32,111,98,106,10,60,60,47,76,101,110,103,116,104,32,53,50,47,70,105,108,116,101,114,47,70,108,97,116,101,68,101,99,111,100,101,62,62,10,115,116,114,101,97,109,10,143,241,101,97,86,49,90,206,219,212,3,72,37,183,137,108,10,138,97,156,49,122,248,142,128,141,51,135,17,188,29,235,155,209,107,133,243,134,151,13,91,147,105,154,12,28,144,182,244,234,236,117,10,101,110,100,115,116,114,101,97,109,10,101,110,100,111,98,106,10,53,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,70,111,110,116,47,83,117,98,116,121,112,101,47,84,121,112,101,49,47,66,97,115,101,70,111,110,116,47,72,101,108,118,101,116,105,99,97,62,62,10,101,110,100,111,98,106,10,54,32,48,32,111,98,106,10,60,60,47,70,105,108,116,101,114,47,83,116,97,110,100,97,114,100,47,86,32,49,47,82,32,50,47,76,101,110,103,116,104,32,52,48,47,80,32,45,51,57,48,52,47,79,32,60,97,48,98,49,51,48,101,100,54,57,102,101,53,53,57,48,50,100,99,51,51,100,56,99,54,48,50,51,55,57,99,56,53,54,102,101,55,101,100,49,53,101,57,100,56,101,48,98,97,99,100,55,51,54,55,97,53,102,54,55,98,54,100,99,62,47,85,32,60,102,98,49,97,52,98,102,50,101,51,99,56,55,51,48,49,97,57,99,53,98,49,101,99,55,97,52,56,50,55,55,52,56,49,101,98,50,101,100,52,98,100,54,50,53,98,57,53,98,99,52,49,102,56,57,51,99,102,97,99,48,48,49,50,62,62,10,101,110,100,111,98,106,10,116,114,97,105,108,101,114,10,60,60,47,83,105,122,101,32,55,47,82,111,111,116,32,49,32,48,32,82,47,69,110,99,114,121,112,116,32,54,32,48,32,82,47,73,68,91,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,93,62,62,10,37,37,69,79,70];
+        const LOCKED: &[u8] = &[37,80,68,70,45,49,46,55,10,49,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,67,97,116,97,108,111,103,47,80,97,103,101,115,32,50,32,48,32,82,62,62,10,101,110,100,111,98,106,10,50,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,115,47,75,105,100,115,91,51,32,48,32,82,93,47,67,111,117,110,116,32,49,62,62,10,101,110,100,111,98,106,10,51,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,80,97,103,101,47,80,97,114,101,110,116,32,50,32,48,32,82,47,77,101,100,105,97,66,111,120,91,48,32,48,32,54,49,50,32,55,57,50,93,47,67,111,110,116,101,110,116,115,32,52,32,48,32,82,47,82,101,115,111,117,114,99,101,115,60,60,47,70,111,110,116,60,60,47,70,49,32,53,32,48,32,82,62,62,62,62,62,62,10,101,110,100,111,98,106,10,52,32,48,32,111,98,106,10,60,60,47,76,101,110,103,116,104,32,52,55,47,70,105,108,116,101,114,47,70,108,97,116,101,68,101,99,111,100,101,62,62,10,115,116,114,101,97,109,10,81,51,230,96,42,201,31,63,175,252,164,27,225,116,196,104,28,235,195,44,231,178,250,214,187,155,181,29,185,156,124,100,241,152,227,179,132,228,108,60,239,157,29,120,31,6,231,10,101,110,100,115,116,114,101,97,109,10,101,110,100,111,98,106,10,53,32,48,32,111,98,106,10,60,60,47,84,121,112,101,47,70,111,110,116,47,83,117,98,116,121,112,101,47,84,121,112,101,49,47,66,97,115,101,70,111,110,116,47,72,101,108,118,101,116,105,99,97,62,62,10,101,110,100,111,98,106,10,54,32,48,32,111,98,106,10,60,60,47,70,105,108,116,101,114,47,83,116,97,110,100,97,114,100,47,86,32,50,47,82,32,51,47,76,101,110,103,116,104,32,49,50,56,47,80,32,45,51,57,48,52,47,79,32,60,48,49,100,54,50,54,55,57,102,53,100,98,100,48,99,51,52,48,52,52,55,55,101,57,55,55,98,53,54,101,102,49,55,50,48,98,50,102,54,98,101,50,97,52,54,52,50,50,53,102,98,55,101,55,50,102,102,99,48,53,99,99,55,102,62,47,85,32,60,101,50,51,99,98,98,99,57,56,57,54,51,99,50,51,100,101,54,100,100,99,49,55,101,49,102,57,51,98,100,53,54,50,56,98,102,52,101,53,101,52,101,55,53,56,97,52,49,54,52,48,48,52,101,53,54,102,102,102,97,48,49,48,56,62,62,10,101,110,100,111,98,106,10,116,114,97,105,108,101,114,10,60,60,47,83,105,122,101,32,55,47,82,111,111,116,32,49,32,48,32,82,47,69,110,99,114,121,112,116,32,54,32,48,32,82,47,73,68,91,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,60,48,48,48,49,48,50,48,51,48,52,48,53,48,54,48,55,48,56,48,57,48,97,48,98,48,99,48,100,48,101,48,102,62,93,62,62,10,37,37,69,79,70];
+        let (_t, text) = extract_pdf(RC4_R3);
+        assert!(text.contains("EncryptedTextRcFourWorks"), "rc4_r3: {:?}", text);
+        let (_t, text) = extract_pdf(AES_R4);
+        assert!(text.contains("EncryptedTextAesWorksNow"), "aes_r4: {:?}", text);
+        let (_t, text) = extract_pdf(RC4_R2);
+        assert!(text.contains("EncryptedTextRcTwoWorks"), "rc4_r2: {:?}", text);
+        let (_t, text) = extract_pdf(LOCKED);
+        assert!(text.trim().is_empty(), "locked must not extract: {:?}", text);
     }
 }
