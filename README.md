@@ -22,7 +22,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.2.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.3.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -57,35 +57,31 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 |---|---|---|---|
 | `examples/testpage.html` | 533 | 179 | 66% |
 | https://www.rust-lang.org | 4,614 | 756 | 83% |
-| Wikipedia “Rust (programming language)” | 270,927 | 21,310 (full) / **1,691 bytes total** for `--outline-only` | 92% |
+| Wikipedia “Rust (programming language)” | 270,927 | 21,310 (full) / **377 tokens total** for `--outline-only` | 92% |
 
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **2.7 MB** (2,742,848 bytes, stripped).
+the bottleneck. The release binary is **2.7 MB** (2,763,328 bytes, stripped).
 
-### Token cost vs. raw HTML and plain-text dumps (measured, this sandbox)
+### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
-Tokens ≈ chars/4 (TermAgent's own estimator). "Dump" = a naive visible-text
-extraction (stdlib HTML parser, script/style removed) — the token profile of
-a `lynx -dump`/`w3m -dump`-style tool, which keeps nav/ads/footer text and
-destroys heading/table/link structure.
+| Target | Raw HTML | Trafilatura (plain text) | TermAgent readable JSON | TermAgent MIN (default piped) | MIN + `--no-links` | MIN recon (`--outline-only`) |
+|---|---|---|---|---|---|---|
+| Wikipedia “Rust” (1.09 MB) | 354,176 | 20,288 | 51,677 | 43,473 | **23,349** | **377** |
+| https://www.rust-lang.org | 5,112 | 540 | 1,622* | **1,198** | — | **184** |
+| https://example.com | 151 | 28 | 183* | **64** | — | — |
+| `examples/testpage.html` | 633 | 164 | 640* | — | — | — |
 
-| Target | Raw HTML | Full-text dump | TermAgent main content | TermAgent recon response (`--outline-only`, whole JSON) |
-|---|---|---|---|---|
-| `examples/testpage.html` | 533 | 199 | **179** | — |
-| https://example.com | 145 | 43 | **39** | 326 bytes (~82 tok) |
-| https://www.rust-lang.org | 4,614 | 883 | **756** | 957 bytes (~240 tok) |
-| Wikipedia “Rust” (1.09 MB) | 270,927 | 20,411 | 21,310* | **1,691 bytes (~423 tok)** |
-
-\* On this one table-heavy page the structure-preserving markdown is ~5%
-larger than a flat text dump — the dump loses table structure, heading
-levels, and resolvable link refs. The agent win compounds in budgeted modes:
-recon/section/query/chunk responses spend only the tokens the task needs
-(e.g. the whole 1 MB page maps in ~423 tokens; a 500-token budget response
-including its link table is 7,656 bytes). Full rendering engines (Servo,
-Ladybird, Blink…) additionally cost 100 MB–GB binaries and GBs of RAM to
-produce *pixels* an agent cannot read at all.
+\* Previous version's compact-readable response. Trafilatura is the strongest
+free extractor but emits plain text with **no links and no structure** (that
+link-stripping is its main saving), takes ~420 ms on the Wikipedia page, and
+needs a ~120 MB Python install. TermAgent MIN+`--no-links` lands within 15%
+of Trafilatura's token count while keeping headings/tables, and does the
+extraction in tens of ms inside a 2.7 MB binary. With links enabled (MIN
+default), link URLs are prefix-compressed (`lb`) and refs stay clickable.
+Full rendering engines (Servo, Ladybird, Blink…) additionally cost 100 MB–GB
+binaries and GBs of RAM to produce *pixels* an agent cannot read at all.
 
 ---
 
@@ -185,6 +181,10 @@ versioned schema, stable IDs, explicit budgets:
   sections, compact JSON — with zero network. Via the API: `POST /fetch`
   with `Content-Type: text/html` and the source as the body. In the REPL,
   `paste` reads lines until a lone `.`.
+* **Minimum-token wire format (default when piped):** `{"v":2,"f":…,"c":…}`
+  — single-letter keys, documented defaults omitted, link URLs compressed
+  against a shared `lb` prefix, tables as TSV; `--no-links` drops refs and
+  the link table entirely; `--full-json` forces the readable schema.
 * **Caching:** responses are cached with `ETag`/`Last-Modified` revalidation,
   robots.txt is respected (per-origin, cached), cookies persist per host.
   `--no-cache` disables; cache lives in `$XDG_CACHE_HOME/termagent` or
@@ -244,10 +244,36 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--chunk-size T` (default 1000), `--query STR`, `--section HEADING`,
 `--tables-only`, `--compact`, `--diff`, `--outline-only`,
 `--links-only`, `--click L#`, `--fill C#=v` (repeatable), `--submit C#`,
-`--full`, `--stdin|--clipboard`, `--inline-links|--no-inline-links` (default: `[L#]` refs),
+`--full`, `--stdin|--clipboard`, `--min`, `--full-json`, `--no-links`, `--inline-links|--no-inline-links` (default: `[L#]` refs),
 `--no-images`, `--no-cache`, `--ignore-robots`, `--timeout S` (20),
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
+
+## Minimum-token format (default for agents)
+
+Whenever stdout is piped (or via the API, or with `--min`), JSON uses the
+minimum-token wire format instead of the readable schema:
+
+```json
+{"v":2,"f":"<final_url>","ti":"<title>","k":"f","et":21268,"ft":21310,"rt":270927,"sp":92,
+ "lb":"https://en.wikipedia.org/wiki/","li":[["L1","Rust (programming language)"]],
+ "c":"<content with TSV tables>"}
+```
+
+Keys: `v` format version (2), `f` final URL, `st` status (only if ≠200),
+`ti` title, `de` description (both only if nonempty), `k` kind code
+(`f` full · `b` budget · `c` chunk · `q` find · `d` diff · `s` section ·
+`t` tables · `o` outline · `l` links), `et` returned-content tokens,
+`ft` full-content tokens (only if ≠et), `rt` raw tokens, `sp` saved %
+(only if ≠0), `cf:1` cached (only if true), `rd` redirects (only if >0),
+`ch` chunk count (only if ≠1), `cn` chunk №, `m` matches, `dc:1` changed,
+`s:[name,found0/1]`, `tb` tables, `dd` dropped-dup-lines, `lb` shared link
+prefix (prepend to `li` URLs that don't start with `http`), `li` links as
+`[id,url]` or `[id,text,url]`, `lp` total links when trimmed, `co` controls
+as `[id,kind,name,label,value,0/1,options,method,action,form]`, `cp` total
+controls when trimmed, `h` hints, `i` interactions, `c` content.
+`--full-json` (or a TTY) produces the readable schema-1 JSON instead;
+errors always use readable `{"schema":1,"error":…}`.
 
 ## How it compares (why not just embed an engine?)
 
@@ -278,10 +304,12 @@ and megabytes finding out.
 * `robots.txt` uses per-agent group rules (exact `termagent` group beats `*`
   regardless of order; longest prefix wins; Allow wins ties) and is enforced
   for GET and POST alike.
-* Compact/minimal JSON omits redundant fields (`final_url` when equal to
-  `url`, empty `description`, `format`, `bytes`/`ms`, `main`, and `outline[]`
-  when the headings are already in `content`); `controls[]` ships only in
-  full fetches (`controls_in_page` always reports the count).
+* When piped/API (or with `--min`), JSON uses the minimum-token wire format
+  (`"v":2`, single-letter keys, link-prefix compression, TSV tables);
+  `--full-json` (or a TTY) gives the readable schema. `controls[]` ships
+  only in full fetches (`cp`/`controls_in_page` always report the count).
+* `est_tokens` is a chars/4 heuristic: real BPE tokenizers run ~1.1–1.3×
+  higher on URL/table-heavy content — budget with headroom.
 * `--full` renders the whole body including nav/footer/aside and landmark
   roles, but still drops scripts and invisible (`hidden`/`display:none`)
   subtrees.
@@ -307,11 +335,12 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 19 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 24 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls
-                  # (hidden masking, per-form grouping), colspan tables, paste detection
+                  # (hidden masking, per-form grouping), colspan tables, paste detection,
+                  # min wire format, TSV conversion, dominant link prefix
 ```
 
 ## License

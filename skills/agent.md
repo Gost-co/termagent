@@ -15,6 +15,7 @@ termagent fetch URL --json --query "price"     #    or jump to excerpts around a
 termagent fetch URL --json --section "Bench"   #    or one heading's section (section_found tells you)
 termagent fetch URL --json --tables-only       #    or just the data tables
 termagent fetch URL --json --compact           #    single-line JSON: fewest tokens possible
+# DEFAULT piped/API JSON is MIN format {"v":2,...} (schema below). Cheapest full read: add --no-links.
 <page-html> | termagent paste --json --max-tokens 1500   # paste source instead of fetching (also: paste --clipboard; REPL paste; POST /fetch text/html)
 termagent fetch URL --json --diff              # 3. later: only changed lines vs previous fetch
 ```
@@ -28,7 +29,8 @@ Fields: `url`, `final_url`, `status`, `redirects`, `title`, `description`, `est_
 `bytes`, `ms`, `from_cache`, `chunks`, `chunk`, `truncated`, `main`,
 `outline[]`, `links[]`, `links_in_page`, `controls[]`, `controls_in_page`,
 `content`, optional `hints[]`, `interactions[]`, `matches`, `changed`, `section_found`.
-Errors: `{"schema":1,"error":"..."}` and exit code 1. In recon/chunk/find modes
+Errors: `{"schema":1,"error":"..."}` and exit code 1 (always readable).
+MIN format (default when piped): `{"v":2,"f":final_url,"c":content,...}` single-letter keys; defaults omitted (st only if !=200, cf=1 only if cached, rd only if >0, ch only if !=1, ft only if !=et, sp only if !=0, ti/de only if nonempty). k codes: f,b,c,q,d,s,t,o,l = full,budget,chunk,find,diff,section,tables,outline,links. li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless url starts with http). co=[[id,kind,name,label,value,0/1,options,method,action,form]]. c tables = TSV (header first, no separator). lp/cp = totals when lists are trimmed. --full-json forces the readable schema above. In recon/chunk/find modes
 `links[]`/`outline[]` are trimmed to what the returned content actually uses.
 
 ## References and interaction
@@ -57,7 +59,7 @@ termagent bench URL file.html                  # ms + raw→extracted tokens + s
 ## Rules & expectations
 
 - Deterministic per (URL, options): refs are stable; re-running cheap modes is fine (ETag cache, `from_cache`).
-- robots.txt respected by default; `--ignore-robots` overrides. `--no-cache`, `--timeout`, `--max-bytes`, `--full` (include nav/footer/aside), `--inline-links` (full URLs instead of `[L#]`), `--compact` (single-line JSON), `--fail` (exit 1 on HTTP ≥400) modify behaviour.
+- robots.txt respected by default; `--ignore-robots` overrides. `--no-cache`, `--timeout`, `--max-bytes`, `--full` (include nav/footer/aside), `--inline-links` (full URLs instead of `[L#]`), `--compact`, `--min` (default piped wire format), `--full-json` (readable schema), `--no-links` (drop refs+link table), `--fail` (exit 1 on HTTP ≥400) modify behaviour.
 - Static HTML only: JS-rendered substance will be missing. If extraction looks empty, try `--full`, then `--query`, before concluding.
 - Never expose `serve` beyond localhost without your own auth (SSRF). Cookies live in `~/.cache/termagent`.
 - Plain-text / JSON / XML endpoints pass through raw as `content`.

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.2.0";
+const VERSION: &str = "1.3.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -26,6 +26,9 @@ struct FetchParams {
     section: Option<String>,
     tables_only: bool,
     compact: bool,
+    min: bool,
+    full_json: bool,
+    no_links: bool,
     diff: bool,
     full: bool,
     links_only: bool,
@@ -60,6 +63,9 @@ impl Default for FetchParams {
             section: None,
             tables_only: false,
             compact: false,
+            min: false,
+            full_json: false,
+            no_links: false,
             diff: false,
             full: false,
             links_only: false,
@@ -88,7 +94,7 @@ impl FetchParams {
     fn fetch_opts(&self) -> FetchOpts {
         FetchOpts {
             timeout_secs: self.timeout,
-            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.2.0 (AI-agent terminal browser; no-js)".to_string()),
+            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.3.0 (AI-agent terminal browser; no-js)".to_string()),
             cache_dir: Some(self.cache_dir.clone().unwrap_or_else(default_cache_dir)),
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
@@ -200,6 +206,9 @@ fn parse_cli() -> Result<Cli, String> {
             "--section" => cli.params.section = Some(take_val(&mut i, &inline_val, &flag)?),
             "--tables-only" => cli.params.tables_only = true,
             "--compact" => cli.params.compact = true,
+            "--min" => cli.params.min = true,
+            "--full-json" => cli.params.full_json = true,
+            "--no-links" => cli.params.no_links = true,
             "--timeout" => cli.params.timeout = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --timeout".to_string())?,
             "--max-bytes" => cli.params.max_bytes = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-bytes".to_string())?,
             "--click" => cli.params.click = Some(take_val(&mut i, &inline_val, &flag)?),
@@ -734,6 +743,33 @@ fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     render_output(params, &res, &page, &notes)
 }
 
+/// Remove "[L#]" link markers (and one preceding space) from text.
+/// Used by --no-links for pure-text reading output.
+fn strip_link_refs(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'[' && i + 2 < b.len() && b[i + 1] == b'L' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < b.len() && b[j] == b']' {
+                if out.ends_with(' ') && !out.ends_with("  ") {
+                    out.pop();
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let end = (i + util::utf8_len(b[i])).min(b.len());
+        out.push_str(&s[i..end]);
+        i = end;
+    }
+    out
+}
+
 pub(crate) fn refs_in_text(text: &str, page: &Page) -> Vec<extract::LinkRef> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<extract::LinkRef> = Vec::new();
@@ -769,6 +805,82 @@ fn diff_snapshot_path(params: &FetchParams, final_url: &str) -> Option<PathBuf> 
     let flavor = if params.resolved_format() == "text" { "text" } else { "md" };
     let key = format!("{}\n{}\n{}", final_url, flavor, params.section.as_deref().unwrap_or(""));
     Some(dir.join(format!("{}.md", fnv_hex(&key))))
+}
+
+fn min_kind_code(kind: &str) -> &'static str {
+    match kind {
+        "budget" => "b",
+        "chunk" => "c",
+        "find" => "q",
+        "diff" => "d",
+        "section" => "s",
+        "tables" => "t",
+        "outline" => "o",
+        "links" => "l",
+        _ => "f",
+    }
+}
+
+/// Longest common prefix of all link URLs, cut at a '/' boundary.
+/// Returns None when it would not pay for itself.
+/// Dominant link directory ("https://host/path/") shared by the most links,
+/// for prefix compression in min format. None when no group pays off.
+fn common_link_base(links: &[extract::LinkRef]) -> Option<String> {
+    if links.len() < 4 {
+        return None;
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in links {
+        if let Some(i) = l.url.rfind('/') {
+            *counts.entry(l.url[..=i].to_string()).or_insert(0) += 1;
+        }
+    }
+    // Deterministic: most links wins; ties break to the lexicographically
+    // smallest base (HashMap iteration order must never affect output).
+    let (base, n) = counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+    if n < 4 || base.len() < 12 {
+        return None;
+    }
+    if n * base.len() < base.len() + 16 {
+        return None;
+    }
+    Some(base)
+}
+
+/// Markdown pipe tables -> TSV rows (separator row dropped).
+/// Fenced code blocks are left untouched.
+fn tables_to_tsv(md: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in md.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if !in_fence && t.starts_with('|') && t.ends_with('|') && t.matches('|').count() >= 3 {
+            let parts: Vec<&str> = t.split('|').collect();
+            let cells = &parts[1..parts.len().saturating_sub(1)];
+            let is_sep = !cells.is_empty()
+                && cells.iter().all(|c| {
+                    let c = c.trim();
+                    !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
+                });
+            if is_sep {
+                continue;
+            }
+            let joined: Vec<&str> = cells.iter().map(|c| c.trim()).collect();
+            out_lines.push(joined.join("\t"));
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    let mut out = out_lines.join("\n");
+    if md.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[String]) -> Result<String, String> {
@@ -916,6 +1028,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         content = Some(working.to_string());
     }
 
+    let content = if params.no_links && kind != "links" {
+        content.map(|c| strip_link_refs(&c))
+    } else {
+        content
+    };
+
     let full_est = est_tokens(source);
     let raw_est = est_tokens(&res.body);
     let saved_pct = if raw_est > 0 && raw_est > full_est {
@@ -951,7 +1069,9 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         // Token discipline: in recon/chunk/find/section/tables modes only ship
         // the refs actually used by the returned content (full-table sizes are
         // in links_in_page / controls_in_page).
-        let effective_links: Vec<extract::LinkRef> = match kind.as_str() {
+        let effective_links: Vec<extract::LinkRef> = if params.no_links && kind.as_str() != "links" {
+            Vec::new()
+        } else { match kind.as_str() {
             "outline" => Vec::new(),
             "links" if params.section.is_some() => refs_in_text(working, page),
             "find" | "chunk" | "budget" | "section" | "tables" => match &content {
@@ -959,7 +1079,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
                 None => Vec::new(),
             },
             _ => page.links.clone(),
-        };
+        } };
         let links_json: Vec<String> = effective_links
             .iter()
             .map(|l| format!("{{\"id\":{},\"text\":{},\"url\":{}}}", json_str(&l.id), json_str(if params.compact && l.text == l.url { "" } else { &l.text }), json_str(&l.url)))
@@ -1009,7 +1129,150 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         if controls_empty && !page.controls.is_empty() {
             hints.push(format!("page has {} form controls; fetch without --chunk/--max-tokens/--query/--diff to list C# refs", page.controls.len()));
         }
-        let minimal = params.compact || matches!(kind.as_str(), "outline" | "links");
+        let min_mode = !params.full_json && (params.min || params.compact || !std::io::stdout().is_terminal());
+        if min_mode {
+            // ---- minimum-token wire format ("v":2) ----
+            // Single-letter keys, documented defaults omitted, links/controls
+            // as arrays, link URLs compressed against a shared prefix,
+            // tables as TSV, duplicated leading title line stripped.
+            let eff_content: Option<String> = content.as_ref().map(|c| {
+                let mut s: &str = c.as_str();
+                if !page.title.is_empty() {
+                    let first = format!("# {}", page.title.trim());
+                    if let Some(rest) = s.strip_prefix(&first) {
+                        if let Some(rest2) = rest.strip_prefix('\n') {
+                            s = rest2;
+                        }
+                    }
+                }
+                tables_to_tsv(s)
+            });
+            let est_min = eff_content.as_ref().map(|c| est_tokens(c)).unwrap_or(0);
+            let mut f: Vec<String> = Vec::with_capacity(20);
+            f.push("\"v\":2".to_string());
+            f.push(format!("\"f\":{}", json_str(&res.final_url)));
+            if res.status != 200 {
+                f.push(format!("\"st\":{}", res.status));
+            }
+            if !page.title.is_empty() {
+                f.push(format!("\"ti\":{}", json_str(&page.title)));
+            }
+            if !page.description.is_empty() {
+                f.push(format!("\"de\":{}", json_str(&page.description)));
+            }
+            f.push(format!("\"k\":\"{}\"", min_kind_code(&kind)));
+            if eff_content.is_some() {
+                f.push(format!("\"et\":{}", est_min));
+            }
+            if full_est != est_min {
+                f.push(format!("\"ft\":{}", full_est));
+            }
+            f.push(format!("\"rt\":{}", raw_est));
+            if saved_pct != 0 {
+                f.push(format!("\"sp\":{}", saved_pct));
+            }
+            if res.from_cache {
+                f.push("\"cf\":1".to_string());
+            }
+            if res.redirects > 0 {
+                f.push(format!("\"rd\":{}", res.redirects));
+            }
+            if total_chunks != 1 {
+                f.push(format!("\"ch\":{}", total_chunks));
+            }
+            if let Some(n) = chunk_used {
+                f.push(format!("\"cn\":{}", n));
+            }
+            if let Some(m) = matches {
+                f.push(format!("\"m\":{}", m));
+            }
+            if changed == Some(true) {
+                f.push("\"dc\":1".to_string());
+            }
+            if let Some(sec) = &params.section {
+                f.push(format!("\"s\":[{},{}]", json_str(sec), if section_found { 1 } else { 0 }));
+            }
+            if page.tables > 0 {
+                f.push(format!("\"tb\":{}", page.tables));
+            }
+            if page.dropped_dup_lines > 0 {
+                f.push(format!("\"dd\":{}", page.dropped_dup_lines));
+            }
+            let lb = common_link_base(&effective_links);
+            if let Some(b) = &lb {
+                f.push(format!("\"lb\":{}", json_str(b)));
+            }
+            let mut li_count = 0usize;
+            if !effective_links.is_empty() {
+                let items: Vec<String> = effective_links
+                    .iter()
+                    .map(|l| {
+                        let u: &str = match &lb {
+                            Some(b) => l.url.strip_prefix(b.as_str()).unwrap_or(&l.url),
+                            None => &l.url,
+                        };
+                        if l.text.is_empty() || l.text == l.url {
+                            format!("[{},{}]", json_str(&l.id), json_str(u))
+                        } else {
+                            format!("[{},{},{}]", json_str(&l.id), json_str(&l.text), json_str(u))
+                        }
+                    })
+                    .collect();
+                li_count = items.len();
+                f.push(format!("\"li\":[{}]", items.join(",")));
+            }
+            if !params.no_links && page.links.len() != li_count {
+                f.push(format!("\"lp\":{}", page.links.len()));
+            }
+            let mut co_count = 0usize;
+            if !controls_empty && !page.controls.is_empty() {
+                let items: Vec<String> = page
+                    .controls
+                    .iter()
+                    .map(|c| {
+                        let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
+                        let shown = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
+                        format!(
+                            "[{},{},{},{},{},{},[{}],{},{},{}]",
+                            json_str(&c.id),
+                            json_str(&c.kind),
+                            json_str(&c.name),
+                            json_str(&c.label),
+                            json_str(shown),
+                            if c.checked { 1 } else { 0 },
+                            opts.join(","),
+                            json_str(&c.method),
+                            match &c.action {
+                                Some(a) => json_str(a),
+                                None => "null".to_string(),
+                            },
+                            match c.form_index {
+                                Some(i) => i.to_string(),
+                                None => "null".to_string(),
+                            }
+                        )
+                    })
+                    .collect();
+                co_count = items.len();
+                f.push(format!("\"co\":[{}]", items.join(",")));
+            }
+            if page.controls.len() != co_count {
+                f.push(format!("\"cp\":{}", page.controls.len()));
+            }
+            if !notes.is_empty() {
+                let nj: Vec<String> = notes.iter().map(|n| json_str(n)).collect();
+                f.push(format!("\"i\":[{}]", nj.join(",")));
+            }
+            if !hints.is_empty() {
+                let hj: Vec<String> = hints.iter().map(|h| json_str(h)).collect();
+                f.push(format!("\"h\":[{}]", hj.join(",")));
+            }
+            if let Some(c) = &eff_content {
+                f.push(format!("\"c\":{}", json_str(c)));
+            }
+            return Ok(format!("{{{}}}\n", f.join(",")));
+        }
+        let minimal = (params.compact && !params.full_json) || matches!(kind.as_str(), "outline" | "links");
         let mut fields: Vec<String> = Vec::new();
         fields.push(format!("\"schema\":{}", SCHEMA));
         fields.push("\"tool\":\"termagent\"".to_string());
@@ -1728,6 +1991,15 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
     if let Some(v) = q.get("query") {
         p.query = Some(v.clone());
     }
+    if q.contains_key("min") {
+        p.min = query_flag(q, "min");
+    }
+    if q.contains_key("full_json") {
+        p.full_json = query_flag(q, "full_json");
+    }
+    if q.contains_key("no_links") {
+        p.no_links = query_flag(q, "no_links");
+    }
     if let Some(v) = q.get("base") {
         p.base = Some(v.clone());
     }
@@ -1770,6 +2042,10 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
         if let Some(id) = k.strip_prefix("fill__") {
             p.fills.push((id.to_string(), v.clone()));
         }
+    }
+    if p.full_json {
+        // Explicit readable schema beats the API compact-by-default.
+        p.compact = false;
     }
     Ok(p)
 }
@@ -1980,7 +2256,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only"] {
+            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only", "min", "full_json", "no_links"] {
                 if let Some(v) = json_bool_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
@@ -2002,7 +2278,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         (
             200,
             "text/plain; charset=utf-8",
-            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\n".to_string(),
+            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\n".to_string(),
         )
     } else if path == "/fetch" && paste_source.is_some() {
         let src = paste_source.as_deref().unwrap_or("");
@@ -2105,6 +2381,8 @@ Fetch options:
   --diff                                  only lines changed since last fetch
   --outline-only | --links-only           headings, or link table, only
   --compact                               single-line JSON (fewest tokens)
+  --min | --full-json                     min wire format (default when piped) | readable JSON schema
+  --no-links                              drop [L#] refs + link table (pure-text reading)
   --click L3                              follow link ref from this page
   --fill C1=value --submit C2             fill + submit a form
   --full                                  render nav/footer too (default: main only)
@@ -2138,7 +2416,7 @@ You are using termagent, a text-only browser made for you. There is NO JavaScrip
                           termagent fetch URL --json --section "Bench" (one section only)
                           termagent fetch URL --json --tables-only     (data tables only)
 4) Re-check a page:      termagent fetch URL --json --diff             (only changed lines)
-Add --compact for minimum-token single-line JSON (redundant fields omitted; piped/API JSON is compact by default). Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
+MIN FORMAT is the default whenever output is piped (and via the API): {"v":2,"f":final_url,"c":content,...} — single-letter keys, defaults omitted (st only if !=200; cf only if cached; rd only if >0; ch only if !=1; ft only if !=et; sp only if !=0; ti/de only if nonempty). k=kind code (f full,b budget,c chunk,q find,d diff,s section,t tables,o outline,l links). li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless the url starts with http). co=[[id,kind,name,label,value,checked0/1,options,method,action,form]]. c has tables as TSV (header row first, no separator row). Force the readable schema with --full-json. --no-links removes [L#] markers and the li table for the cheapest pure-text reading. Errors always stay readable {"schema":1,"error":...}. Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
 links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdown; links are
 [L#] refs, resolve ids in links[]), est_tokens, saved_pct, redirects.
 Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET or POST).
@@ -2173,6 +2451,49 @@ mod tests {
         assert_eq!(page.outline.len(), 2);
         assert_eq!(page.outline[0].text, "Title");
         assert_eq!(page.tables, 3);
+    }
+
+    #[test]
+    fn min_tables_to_tsv() {
+        let md = "# T\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\ntext";
+        let out = tables_to_tsv(md);
+        assert!(out.contains("A\tB"), "out={:?}", out);
+        assert!(out.contains("1\t2"), "out={:?}", out);
+        assert!(!out.contains("---"), "out={:?}", out);
+    }
+
+    #[test]
+    fn min_link_base() {
+        let mk = |u: &str| extract::LinkRef { id: "L1".to_string(), text: u.to_string(), url: u.to_string() };
+        let links: Vec<extract::LinkRef> = ["https://example.com/a/1", "https://example.com/a/2", "https://example.com/a/3", "https://example.com/a/4"].iter().map(|u| mk(u)).collect();
+        assert_eq!(common_link_base(&links), Some("https://example.com/a/".to_string()));
+        let mixed: Vec<extract::LinkRef> = ["https://a.com/x", "https://b.com/y"].iter().map(|u| mk(u)).collect();
+        assert_eq!(common_link_base(&mixed), None);
+    }
+
+    #[test]
+    fn min_json_shape() {
+        let params = FetchParams { format: "json".into(), min: true, ..Default::default() };
+        let (res, page) = source_page("<html><head><title>Tt</title></head><body><article><h1>Tt</h1><p>Body text</p><p><a href=\"https://example.com/x\">x</a></p></article></body></html>", "https://example.com/", &params);
+        let out = render_output(&params, &res, &page, &[]).unwrap();
+        assert!(out.starts_with("{\"v\":2"), "out={}", out);
+        assert!(out.contains("\"li\":[[\"L1\",\"x\""), "out={}", out);
+        assert!(!out.contains("\"tool\""), "out={}", out);
+    }
+
+    #[test]
+    fn strip_link_refs_works() {
+        assert_eq!(strip_link_refs("see [L12] and x[L3]end"), "see and xend");
+        assert_eq!(strip_link_refs("no refs here"), "no refs here");
+        assert_eq!(strip_link_refs("[L1] start"), " start");
+    }
+
+    #[test]
+    fn dominant_link_base() {
+        let mk = |u: &str| extract::LinkRef { id: "L".to_string(), text: u.to_string(), url: u.to_string() };
+        let mut links: Vec<extract::LinkRef> = (0..6).map(|i| mk(&format!("https://en.wikipedia.org/wiki/Page_{}", i))).collect();
+        links.push(mk("https://example.com/other"));
+        assert_eq!(common_link_base(&links), Some("https://en.wikipedia.org/wiki/".to_string()));
     }
 
     #[test]
