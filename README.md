@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.0 MB** (2,955,840 bytes, stripped).
+the bottleneck. The release binary is **3.0 MB** (2,964,032 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -110,7 +110,9 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 Prebuilt binaries (Linux x86-64, macOS arm64) are attached to
 [GitHub Releases](../../releases) cut from version tags — no Rust toolchain
 needed. A prebuilt Linux x86-64 binary is also committed at the repo root
-(`./termagent`). From a clone you can also `cargo install --path .`.
+(`./termagent`). From a clone you can also `cargo install --path .`. Or run `./install.sh`
+(or `curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh`)
+to fetch the latest release binary into `~/.local/bin`.
 
 No other runtime dependencies. JavaScript is never executed, so there is no
 browser engine to install.
@@ -174,7 +176,7 @@ versioned schema, stable IDs, explicit budgets:
   `--query STR` for the actual reading. Each mode ships only the link refs
   actually used by the returned text (`links_in_page` / `controls_in_page`
   give the full counts).
-* **Every JSON response reports:** `est_tokens` (returned content, ≈chars/4),
+* **Every JSON response reports:** `est_tokens` (returned content, calibrated ≈BPE count),
   `full_est_tokens`, `raw_est_tokens`, `saved_pct`, `ms`, `from_cache`,
   `chunks`, `truncated`, `redirects`, `section_found`, `main` (why this subtree was chosen), `outline[]`,
   `links[]`, `controls[]`, `hints[]`, `content`.
@@ -252,7 +254,7 @@ curl http://127.0.0.1:8787/health
 
 Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. `GET /search?q=...&max=N&open=R#` runs the search pipeline (opens hit R# when
 given); `GET /source?q=...&top=N&max_tokens=N` runs the full sourcing
-pipeline under one token budget. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** Exposing `serve` publicly turns it into an open SSRF proxy; if you must expose it, put it behind your own auth/reverse proxy. Cookies are stored as plain text in the cache dir — treat that directory as sensitive on shared machines.
+pipeline under one token budget. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** If you must expose it: `--serve-token <t>` requires `Authorization: Bearer <t>` (or `X-Termagent-Token: <t>`) on every request, and link-local addresses (cloud metadata, 169.254.0.0/16) are refused unless `--serve-allow-linklocal` is given. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
 
 ## Command reference
 
@@ -384,7 +386,7 @@ and megabytes finding out.
 * **No JavaScript execution.** Pure client-side rendering (data fetched by
   XHR after load) still extracts thin — there is deliberately no JS engine.
   SSR/hydrated shells are covered instead: when visible text is thin,
-  embedded app state (`__NEXT_DATA__`, ld+json, `<noscript>`, hydration
+  embedded app state (`__NEXT_DATA__`, Next.js flight payloads, ld+json, `<noscript>`, hydration
   payloads) is mined and returned as `embedded-data` content. Check
   `--full` and `--query` before concluding a page is empty.
 * Search engines: DuckDuckGo (HTML/lite) and Bing via `--engine` (`auto`
@@ -397,8 +399,8 @@ and megabytes finding out.
   Images are described by format/dimensions, never rendered; SVG yields
   its text/labels. JSON APIs are minified to a single line.
 * Forms: GET (query), POST urlencoded / `multipart/form-data` (file uploads
-  via `--fill C#=@path`) / JSON-enctype. One `Set-Cookie` per response is
-  stored; complicated multi-step flows belong in the REPL. Transport is
+  via `--fill C#=@path`) / JSON-enctype. Every `Set-Cookie` header per response is
+  stored (cookie file `0600`); complicated multi-step flows belong in the REPL. Transport is
   HTTP/1.1 only — servers fall back to it happily, and an HTTP/2 stack
   would break the size budget by design.
 * `robots.txt` uses per-agent group rules (exact `termagent` group beats `*`
@@ -414,7 +416,6 @@ and megabytes finding out.
 * `--full` renders the whole body including nav/footer/aside and landmark
   roles, but still drops scripts and invisible (`hidden`/`display:none`)
   subtrees.
-* Only the first `Set-Cookie` header per response is kept, HTTP/1.1 only.
 
 ## Project layout (all original code except the noted transport)
 

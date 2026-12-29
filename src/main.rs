@@ -51,6 +51,8 @@ struct FetchParams {
     max_pages: usize,
     any_host: bool,
     fail_on_http_error: bool,
+    block_linklocal: bool,
+    serve_token: Option<String>,
 }
 
 impl Default for FetchParams {
@@ -88,6 +90,8 @@ impl Default for FetchParams {
             max_pages: 20,
             any_host: false,
             fail_on_http_error: false,
+            block_linklocal: false,
+            serve_token: None,
         }
     }
 }
@@ -101,6 +105,7 @@ impl FetchParams {
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
             max_bytes: self.max_bytes,
+            block_linklocal: self.block_linklocal,
         }
     }
     fn extract_opts(&self) -> ExtractOpts {
@@ -145,6 +150,8 @@ struct Cli {
     source_top: usize,
     search_engine: String,
     search_page: usize,
+    serve_token: Option<String>,
+    serve_allow_linklocal: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -164,6 +171,8 @@ fn parse_cli() -> Result<Cli, String> {
         source_top: 3,
         search_engine: String::new(),
         search_page: 1,
+        serve_token: None,
+        serve_allow_linklocal: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -239,6 +248,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--engine" => cli.search_engine = take_val(&mut i, &inline_val, &flag)?,
             "--page" => cli.search_page = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --page".to_string())?,
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
+            "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--serve-allow-linklocal" => cli.serve_allow_linklocal = true,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
             "--base" => {
@@ -3024,6 +3035,15 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
 
 const MAXHTTP_BODY: usize = 1_000_000;
 
+/// `serve` auth: when a token is configured, require it as
+/// `Authorization: Bearer <t>` or `X-Termagent-Token: <t>`. The header
+/// parser lowercases values and the configured token is lowercased to
+/// match, so comparison is case-insensitive.
+fn serve_token_ok(auth: &str, xtok: &str, expected: &str) -> bool {
+    let bearer = auth.strip_prefix("bearer ").unwrap_or("");
+    (!bearer.is_empty() && bearer == expected) || (!xtok.is_empty() && xtok == expected)
+}
+
 fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
@@ -3044,6 +3064,8 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let target = parts[1].to_string();
     let mut content_length: usize = 0;
     let mut content_type_hdr = String::new();
+    let mut auth_hdr = String::new();
+    let mut token_hdr = String::new();
     loop {
         let mut h = String::new();
         match reader.read_line(&mut h) {
@@ -3059,8 +3081,20 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 if let Some(v) = t.strip_prefix("content-type:") {
                     content_type_hdr = v.trim().to_string();
                 }
+                if let Some(v) = t.strip_prefix("authorization:") {
+                    auth_hdr = v.trim().to_string();
+                }
+                if let Some(v) = t.strip_prefix("x-termagent-token:") {
+                    token_hdr = v.trim().to_string();
+                }
             }
             Err(_) => break,
+        }
+    }
+    if let Some(tok) = base_params.serve_token.as_deref() {
+        if !serve_token_ok(&auth_hdr, &token_hdr, tok) {
+            let _ = stream.write_all(http_response(401, "application/json", "{\"error\":\"unauthorized: pass Authorization: Bearer <token> or X-Termagent-Token: <token>\"}").as_bytes());
+            return;
         }
     }
     if content_length > MAXHTTP_BODY {
@@ -3232,7 +3266,11 @@ fn run_serve(cli: &Cli) -> i32 {
         "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
         addr, cli.host
     );
-    let base_params = cli.params.clone();
+    let mut base_params = cli.params.clone();
+    base_params.serve_token = cli.serve_token.clone().map(|s| s.to_ascii_lowercase());
+    if !cli.serve_allow_linklocal {
+        base_params.block_linklocal = true;
+    }
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -3264,7 +3302,8 @@ Usage:
   termagent search <words> [--open N]    web search, min-token results [--engine auto|ddg|bing] [--page N]
   termagent source <words> [--top N]     sourcing agent: top hits opened in parallel, excerpts under one token budget
   termagent bench <url-or-file...>       measure ms + tokens saved
-  termagent serve --port 8787            local HTTP API for agents
+  termagent serve --port 8787 [--serve-token T] [--serve-allow-linklocal]
+                                           local HTTP API for agents (Bearer auth; link-local blocked)
   termagent cheatsheet                   one-page agent learn card
 
 Fetch options:
@@ -3552,5 +3591,21 @@ mod tests6 {
         assert_eq!(res.final_url, "paste");
         let (res2, _) = source_page("<html><body><p>x</p></body></html>", "https://ex.com/", &params, "https://ex.com/");
         assert_eq!(res2.final_url, "https://ex.com/");
+    }
+}
+
+#[cfg(test)]
+mod tests7 {
+    use super::*;
+
+    #[test]
+    fn serve_token_check() {
+        assert!(serve_token_ok("bearer s3cret", "", "s3cret"));
+        assert!(serve_token_ok("", "s3cret", "s3cret"));
+        assert!(serve_token_ok("bearer s3cret", "anything", "s3cret"));
+        assert!(!serve_token_ok("bearer wrong", "", "s3cret"));
+        assert!(!serve_token_ok("", "", "s3cret"));
+        assert!(!serve_token_ok("bearer ", "", "s3cret"));
+        assert!(!serve_token_ok("basic c3czcmV0", "", "s3cret"));
     }
 }

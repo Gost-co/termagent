@@ -1087,13 +1087,106 @@ fn json_string_values(s: &str) -> Vec<String> {
     out
 }
 
-fn looks_like_prose(s: &str) -> bool {
+fn prose_enough(s: &str, min_chars: usize) -> bool {
     let chars = s.chars().count();
-    if chars < 70 || !s.contains(' ') {
+    if chars < min_chars || !s.contains(' ') {
         return false;
     }
     let letters = s.chars().filter(|c| c.is_alphabetic()).count();
     letters * 5 >= chars * 2
+}
+
+fn looks_like_prose(s: &str) -> bool {
+    prose_enough(s, 70)
+}
+
+/// Decode one JS double-quoted string literal starting at `start`
+/// (s[start] must be '"'). Returns (value, index just past the closing
+/// quote).
+fn js_string_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut cur = String::new();
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => {
+                let n = *b.get(j + 1)?;
+                match n {
+                    b'n' => {
+                        cur.push('\n');
+                        j += 2;
+                    }
+                    b't' => {
+                        cur.push('\t');
+                        j += 2;
+                    }
+                    b'r' => {
+                        cur.push('\r');
+                        j += 2;
+                    }
+                    b'"' => {
+                        cur.push('"');
+                        j += 2;
+                    }
+                    b'\\' => {
+                        cur.push('\\');
+                        j += 2;
+                    }
+                    b'/' => {
+                        cur.push('/');
+                        j += 2;
+                    }
+                    b'u' if j + 5 < b.len() => {
+                        if let Ok(cp) = u32::from_str_radix(&s[j + 2..j + 6], 16) {
+                            if let Some(c) = char::from_u32(cp) {
+                                cur.push(c);
+                            }
+                        }
+                        j += 6;
+                    }
+                    other => {
+                        cur.push(other as char);
+                        j += 2;
+                    }
+                }
+            }
+            b'"' => return Some((cur, j + 1)),
+            _ => {
+                let ch = s[j..].chars().next()?;
+                cur.push(ch);
+                j += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Next.js App Router streams its RSC payload as
+/// `self.__next_f.push([1,"...escaped JSON..."])` script chunks. Unescape
+/// each payload string one level so the normal string miner can see the
+/// JSON (and its text values) inside.
+fn flight_strings(s: &str) -> Vec<String> {
+    let needle = "__next_f.push(";
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while let Some(pos) = s[i..].find(needle) {
+        let from = i + pos + needle.len();
+        match s[from..].find('"') {
+            Some(q) => {
+                if let Some((val, end)) = js_string_at(s, from + q) {
+                    out.extend(json_string_values(&val));
+                    i = end;
+                } else {
+                    i = from + q + 1;
+                }
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 fn add_embedded_para(raw: &str, paras: &mut Vec<String>, seen: &mut HashSet<String>, total: &mut usize) {
@@ -1112,7 +1205,8 @@ fn add_embedded_para(raw: &str, paras: &mut Vec<String>, seen: &mut HashSet<Stri
 }
 
 /// Mine text from embedded app state: <noscript> fallbacks and JSON blobs
-/// in <script> (ld+json articleBody, __NEXT_DATA__, window.__INITIAL_STATE__,
+/// in <script> (ld+json articleBody, __NEXT_DATA__, Next.js flight payloads,
+/// window.__INITIAL_STATE__,
 /// framework hydration payloads). This rescues SSR/hydrated "JS shells"
 /// whose visible DOM is nearly empty — the majority of JS-rendered pages an
 /// agent meets — without executing any JavaScript.
@@ -1132,13 +1226,22 @@ fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &
             if t.is_empty() {
                 continue;
             }
-            for v in json_string_values(&t) {
+            let is_flight = t.contains("__next_f.push");
+            let raw_values: Vec<String> = if is_flight { Vec::new() } else { json_string_values(&t) };
+            for v in raw_values {
                 if looks_like_prose(&v) {
                     add_embedded_para(&v, &mut paras, &mut seen, &mut total);
                 } else if (v.starts_with("http://") || v.starts_with("https://")) && v.chars().count() < 300 && seen_urls.insert(v.clone()) {
                     urls.push(v);
                     if urls.len() >= 40 {
                         break;
+                    }
+                }
+            }
+            if is_flight {
+                for v in flight_strings(&t) {
+                    if prose_enough(&v, 40) {
+                        add_embedded_para(&v, &mut paras, &mut seen, &mut total);
                     }
                 }
             }
@@ -1978,5 +2081,23 @@ mod tests4 {
         assert_eq!(n, 2);
         assert_eq!(out.matches("needle one is here").count(), 1, "out={}", out);
         assert_eq!(out.matches("middle needle two").count(), 1, "out={}", out);
+    }
+}
+
+#[cfg(test)]
+mod tests5 {
+    use super::*;
+    use crate::html;
+
+    #[test]
+    fn next_flight_payload_rescued() {
+        let prose = "Teams of every size use this planning tool to turn scattered ideas into shipped software with clear ownership and momentum every single week.";
+        let mut html = String::from("<html><head><title>App</title></head><body><div id=\"root\"></div><script>self.__next_f.push([1,\"1:{\\\"children\\\":\\\"");
+        html.push_str(prose);
+        html.push_str("\\\"}\"])</script></body></html>");
+        let doc = html::parse(&html);
+        let page = extract(&doc, "https://app.example/", &ExtractOpts::default());
+        assert_eq!(page.main_tag, "embedded-data", "markdown: {}", page.markdown);
+        assert!(page.markdown.contains(prose), "markdown: {}", page.markdown);
     }
 }

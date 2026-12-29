@@ -25,7 +25,7 @@ Stdout piped ⇒ JSON automatically. TTY ⇒ markdown. Force with `--json`/`--md
 ## JSON contract (schema 1)
 
 Fields: `url`, `final_url`, `status`, `redirects`, `title`, `description`, `est_tokens`
-(returned content ≈ chars/4), `full_est_tokens`, `raw_est_tokens`, `saved_pct`,
+(returned content, calibrated ≈BPE), `full_est_tokens`, `raw_est_tokens`, `saved_pct`,
 `bytes`, `ms`, `from_cache`, `chunks`, `chunk`, `truncated`, `main`,
 `outline[]`, `links[]`, `links_in_page`, `controls[]`, `controls_in_page`,
 `content`, optional `hints[]`, `interactions[]`, `matches`, `changed`, `section_found`.
@@ -70,5 +70,5 @@ termagent bench URL file.html                  # ms + raw→extracted tokens + s
 - Deterministic per (URL, options): refs are stable; re-running cheap modes is fine (ETag cache, `from_cache`).
 - robots.txt respected by default; `--ignore-robots` overrides. `--no-cache`, `--timeout`, `--max-bytes`, `--full` (include nav/footer/aside), `--inline-links` (full URLs instead of `[L#]`), `--compact`, `--min` (default piped wire format), `--full-json` (readable schema), `--no-links` (drop refs+link table), `--fail` (exit 1 on HTTP ≥400) modify behaviour.
 - Static HTML only: JS-rendered substance will be missing. If extraction looks empty, try `--full`, then `--query`, before concluding.
-- Never expose `serve` beyond localhost without your own auth (SSRF). Cookies live in `~/.cache/termagent`.
+- `serve` binds localhost by default. If exposed: `--serve-token <t>` (Bearer auth built in); link-local/metadata addresses are refused unless `--serve-allow-linklocal`. Cookies live in `~/.cache/termagent` (cookie file is `0600`).
 - Plain-text / JSON / XML endpoints pass through raw as `content`.

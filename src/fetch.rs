@@ -17,6 +17,7 @@ pub struct FetchOpts {
     pub no_cache: bool,
     pub ignore_robots: bool,
     pub max_bytes: usize,
+    pub block_linklocal: bool,
 }
 
 impl Default for FetchOpts {
@@ -28,6 +29,7 @@ impl Default for FetchOpts {
             no_cache: false,
             ignore_robots: false,
             max_bytes: 8 * 1024 * 1024,
+            block_linklocal: false,
         }
     }
 }
@@ -196,7 +198,19 @@ fn store_cookie(dir: &Path, host: &str, header: &str) {
     lines.push(format!("{}\t{}", host, first));
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(&path, lines.join("\n"));
+    restrict_perms(&path);
 }
+
+/// Cookie files hold session credentials: owner-only (0600) on Unix, so
+/// other users on a shared machine cannot read them.
+#[cfg(unix)]
+fn restrict_perms(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_perms(_path: &Path) {}
 
 // ------------------------------------------------------------ robots.txt
 
@@ -336,6 +350,31 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
     allowed
 }
 
+fn ip_is_link_local(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unicast_link_local() || v6.to_ipv4_mapped().map(|m| m.is_link_local()).unwrap_or(false)
+        }
+    }
+}
+
+/// True when a host is (or resolves to) a link-local address. Cloud
+/// metadata endpoints (169.254.169.254 & friends) live there, so `serve`
+/// uses this as an SSRF guard. DNS failure does not block (the fetch
+/// itself will fail honestly).
+fn host_is_link_local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip_is_link_local(&ip);
+    }
+    use std::net::ToSocketAddrs;
+    match (host, 0u16).to_socket_addrs() {
+        Ok(mut addrs) => addrs.any(|a| ip_is_link_local(&a.ip())),
+        Err(_) => false,
+    }
+}
+
 // ------------------------------------------------------------ main fetch
 
 pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) -> Result<FetchResult, String> {
@@ -351,6 +390,10 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         Some(opts.cache_dir.clone().unwrap_or_else(default_cache_dir))
     };
     let is_get = req.method.eq_ignore_ascii_case("GET");
+
+    if opts.block_linklocal && host_is_link_local(&parts.host) {
+        return Err(format!("blocked: {} is a link-local/metadata address (serve SSRF guard; use --serve-allow-linklocal to allow)", clean_url));
+    }
 
     if !robots_allows(agent, &clean_url, opts, cache_dir.as_deref()) {
         return Err(format!("blocked by {}robots.txt (use --ignore-robots to override)", parts.origin()));
@@ -370,6 +413,9 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
 
     for hop in 0..=10 {
         let host = parse_url(&current_url).map(|p| p.host).unwrap_or_default();
+        if opts.block_linklocal && host_is_link_local(&host) {
+            return Err(format!("blocked: {} is a link-local/metadata address (serve SSRF guard; use --serve-allow-linklocal to allow)", current_url));
+        }
         let mut r = match method.as_str() {
             "POST" => agent.post(&current_url),
             _ => agent.get(&current_url),
@@ -412,10 +458,10 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
             }
         };
 
-        // cookies (first Set-Cookie header; ureq exposes one)
+        // cookies (every Set-Cookie header of the response, not just one)
         if let Some(dir) = cache_dir.as_deref() {
-            if let Some(sc) = resp.header("Set-Cookie").map(|s| s.to_string()) {
-                store_cookie(dir, &host, &sc);
+            for sc in resp.all("Set-Cookie") {
+                store_cookie(dir, &host, sc);
             }
         }
 
@@ -574,5 +620,46 @@ mod tests {
         let txt = "User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nDisallow: /tmp/\n";
         assert!(parse_robots(txt, "/index"));
         assert!(!parse_robots(txt, "/tmp/x"));
+    }
+}
+
+#[cfg(test)]
+mod patchd_tests {
+    use super::*;
+
+    #[test]
+    fn link_local_hosts_detected() {
+        assert!(host_is_link_local("169.254.169.254"), "cloud metadata");
+        assert!(host_is_link_local("169.254.1.1"));
+        assert!(host_is_link_local("[fe80::1]"));
+        assert!(host_is_link_local("::ffff:169.254.169.254"), "v4-mapped");
+        assert!(!host_is_link_local("8.8.8.8"));
+        assert!(!host_is_link_local("127.0.0.1"));
+        assert!(!host_is_link_local("192.168.1.1"));
+        assert!(!host_is_link_local("10.0.0.5"));
+    }
+
+    #[test]
+    fn multiple_cookies_stored_per_host() {
+        let dir = std::env::temp_dir().join(format!("ta-cookie-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        store_cookie(&dir, "ex.com", "a=1; Path=/; HttpOnly");
+        store_cookie(&dir, "ex.com", "b=2; Path=/");
+        store_cookie(&dir, "other.com", "c=3");
+        let got = load_cookies(&dir, "ex.com");
+        assert!(got.contains("a=1") && got.contains("b=2"), "got: {}", got);
+        assert!(!got.contains("c=3"), "host isolation: {}", got);
+        // same name replaces instead of duplicating
+        store_cookie(&dir, "ex.com", "a=9; Path=/");
+        let got2 = load_cookies(&dir, "ex.com");
+        assert_eq!(got2.matches("a=").count(), 1, "got: {}", got2);
+        assert!(got2.contains("a=9"), "got: {}", got2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(cookie_file(&dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "cookie file must be owner-only");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
