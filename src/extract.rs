@@ -1021,6 +1021,12 @@ fn json_string_values(s: &str) -> Vec<String> {
         let mut cur = String::new();
         let mut ok = false;
         while j < b.len() {
+            while j < b.len() && !s.is_char_boundary(j) {
+                j += 1;
+            }
+            if j >= b.len() {
+                break;
+            }
             match b[j] {
                 b'\\' => {
                     if j + 1 >= b.len() {
@@ -1052,9 +1058,11 @@ fn json_string_values(s: &str) -> Vec<String> {
                             j += 2;
                         }
                         b'u' if j + 5 < b.len() => {
-                            if let Ok(cp) = u32::from_str_radix(&s[j + 2..j + 6], 16) {
-                                if let Some(c) = char::from_u32(cp) {
-                                    cur.push(c);
+                            if let Some(hex) = s.get(j + 2..j + 6) {
+                                if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                                    if let Some(c) = char::from_u32(cp) {
+                                        cur.push(c);
+                                    }
                                 }
                             }
                             j += 6;
@@ -1111,6 +1119,12 @@ fn js_string_at(s: &str, start: usize) -> Option<(String, usize)> {
     let mut cur = String::new();
     let mut j = start + 1;
     while j < b.len() {
+        while j < b.len() && !s.is_char_boundary(j) {
+            j += 1;
+        }
+        if j >= b.len() {
+            break;
+        }
         match b[j] {
             b'\\' => {
                 let n = *b.get(j + 1)?;
@@ -1140,9 +1154,11 @@ fn js_string_at(s: &str, start: usize) -> Option<(String, usize)> {
                         j += 2;
                     }
                     b'u' if j + 5 < b.len() => {
-                        if let Ok(cp) = u32::from_str_radix(&s[j + 2..j + 6], 16) {
-                            if let Some(c) = char::from_u32(cp) {
-                                cur.push(c);
+                        if let Some(hex) = s.get(j + 2..j + 6) {
+                            if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                                if let Some(c) = char::from_u32(cp) {
+                                    cur.push(c);
+                                }
                             }
                         }
                         j += 6;
@@ -2099,5 +2115,25 @@ mod tests5 {
         let page = extract(&doc, "https://app.example/", &ExtractOpts::default());
         assert_eq!(page.main_tag, "embedded-data", "markdown: {}", page.markdown);
         assert!(page.markdown.contains(prose), "markdown: {}", page.markdown);
+    }
+}
+
+#[cfg(test)]
+mod tests6 {
+    use super::*;
+
+    #[test]
+    fn unicode_escape_slicing_never_panics() {
+        // \u followed by 3-byte chars: byte j+6 lands mid-char.
+        // (Regression: this used to panic on &s[j+2..j+6].)
+        let v = json_string_values("\"prefix \\u你好世界你好好 tail\"");
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("prefix"), "v={:?}", v);
+        // invalid escape directly before a multibyte char
+        let v2 = json_string_values("\"bad \\é😀 escape\"");
+        assert_eq!(v2.len(), 1);
+        // flight scanner shares the pattern
+        let f = flight_strings("self.__next_f.push([1,\"1:{\\\"t\\\":\\\"\\u你好世界你好 tail text here\\\"}\"])");
+        assert!(f.iter().any(|x| x.contains("tail text here")), "f={:?}", f);
     }
 }
