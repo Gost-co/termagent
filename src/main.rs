@@ -5,6 +5,7 @@ mod html;
 mod util;
 mod search;
 mod pdf;
+mod codecs;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.9.0";
+const VERSION: &str = "1.10.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -705,7 +706,11 @@ fn feed_page(body: &str, final_url: &str) -> Page {
 fn pdf_result_page(bytes: Vec<u8>, final_url: &str, content_type: &str) -> (FetchResult, Page) {
     let (title, text) = pdf::extract_pdf(&bytes);
     let markdown = if text.trim().is_empty() {
-        "(no extractable text in this PDF — scanned/image-only or encrypted)".to_string()
+        if crate::util::bytes_contain(&bytes, b"/Encrypt") {
+            "(encrypted PDF — password-protected; text extraction unavailable)".to_string()
+        } else {
+            "(no extractable text in this PDF — scanned/image-only)".to_string()
+        }
     } else {
         text
     };
@@ -1455,6 +1460,12 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         let mut picked: Vec<String> = Vec::new();
         let mut used = 0usize;
         for (idx, c) in chunks.iter().enumerate() {
+            if budget == 0 {
+                // Zero budget means zero tokens: emit nothing (the
+                // first-chunk exemption below would otherwise return one).
+                truncated = !working.trim().is_empty();
+                break;
+            }
             let t = est_tokens(c);
             if idx > 0 && used + t > budget {
                 truncated = true;
@@ -3445,6 +3456,7 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
         404 => "Not Found",
         413 => "Payload Too Large",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     format!(
@@ -3468,6 +3480,24 @@ fn serve_token_ok(auth: &str, xtok: &str, expected: &str) -> bool {
     (!bearer.is_empty() && bearer == expected) || (!xtok.is_empty() && xtok == expected)
 }
 
+
+/// Read one HTTP line with a hard cap (bytes). Returns None on EOF/error.
+/// An overlong line yields the sentinel "\u{1}TOO-LONG" so callers can
+/// answer 400 instead of buffering unbounded attacker input.
+fn read_line_capped(reader: &mut BufReader<TcpStream>, cap: u64) -> Option<String> {
+    let mut s = String::new();
+    match reader.by_ref().take(cap).read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            if (s.len() as u64) >= cap && !s.ends_with('\n') {
+                Some("\u{1}TOO-LONG".to_string())
+            } else {
+                Some(s)
+            }
+        }
+    }
+}
+
 fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
@@ -3475,8 +3505,12 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
+    let request_line = match read_line_capped(&mut reader, 8192) {
+        Some(s) => s,
+        None => return,
+    };
+    if request_line == "\u{1}TOO-LONG" {
+        let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes());
         return;
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -3487,17 +3521,26 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let method = parts[0].to_string();
     let target = parts[1].to_string();
     let mut content_length: usize = 0;
+    let mut header_count: usize = 0;
     let mut content_type_hdr = String::new();
     let mut auth_hdr = String::new();
     let mut token_hdr = String::new();
     loop {
-        let mut h = String::new();
-        match reader.read_line(&mut h) {
-            Ok(0) => break,
-            Ok(_) => {
+        match read_line_capped(&mut reader, 8192) {
+            None => break,
+            Some(h) => {
+                if h == "\u{1}TOO-LONG" {
+                    let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes());
+                    return;
+                }
                 let t = h.trim().to_ascii_lowercase();
                 if t.is_empty() {
                     break;
+                }
+                header_count += 1;
+                if header_count > 256 {
+                    let _ = stream.write_all(http_response(400, "application/json", "{\"error\":\"too many headers\"}").as_bytes());
+                    return;
                 }
                 if let Some(v) = t.strip_prefix("content-length:") {
                     content_length = v.trim().parse().unwrap_or(0);
@@ -3512,7 +3555,6 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     token_hdr = v.trim().to_string();
                 }
             }
-            Err(_) => break,
         }
     }
     if let Some(tok) = base_params.serve_token.as_deref() {
@@ -3721,18 +3763,35 @@ fn run_serve(cli: &Cli) -> i32 {
         "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
         addr, cli.host
     );
+    let is_local = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if !is_local && cli.serve_token.is_none() {
+        eprintln!(
+            "warning: binding {} without --serve-token: anyone who can reach this port gets an open fetch proxy (link-local/metadata targets stay blocked; fetch targets are not authenticated). Set --serve-token <t> before exposing.",
+            cli.host
+        );
+    }
     let mut base_params = cli.params.clone();
     base_params.serve_token = cli.serve_token.clone().map(|s| s.to_ascii_lowercase());
     if !cli.serve_allow_linklocal {
         base_params.block_linklocal = true;
     }
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let stream = match stream {
+        let mut stream = match stream {
             Ok(s) => s,
             Err(_) => continue,
         };
+        if active.load(std::sync::atomic::Ordering::SeqCst) >= 64 {
+            let _ = stream.write_all(http_response(503, "application/json", "{\"error\":\"too busy\"}").as_bytes());
+            continue;
+        }
+        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bp = base_params.clone();
-        std::thread::spawn(move || handle_client(stream, bp));
+        let counter = active.clone();
+        std::thread::spawn(move || {
+            handle_client(stream, bp);
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
     }
     0
 }
@@ -4116,6 +4175,40 @@ mod tests10 {
         assert_eq!(serve_error_code("missing url"), 400);
         assert_eq!(serve_error_code("bad request: chunk 9 out of range (page has 1 chunks)"), 400);
         assert_eq!(serve_error_code("network error fetching x: timed out"), 502);
+    }
+    #[test]
+    fn budget_zero_emits_nothing() {
+        let mut params = FetchParams::default();
+        params.max_tokens = Some(0);
+        params.format = "json".to_string();
+        let page = Page {
+            title: "T".to_string(),
+            description: String::new(),
+            markdown: "hello world this is plenty of content to chunk".to_string(),
+            plain: String::new(),
+            outline: Vec::new(),
+            links: Vec::new(),
+            controls: Vec::new(),
+            main_tag: "body(fallback)".to_string(),
+            dropped_dup_lines: 0,
+            tables: 0,
+            structured: String::new(),
+            tables_data: Vec::new(),
+        };
+        let res = FetchResult {
+            requested_url: "https://ex.com/".to_string(),
+            final_url: "https://ex.com/".to_string(),
+            status: 200,
+            content_type: "text/html".to_string(),
+            body: "<p>hello</p>".to_string(),
+            body_bytes: b"<p>hello</p>".to_vec(),
+            from_cache: false,
+            elapsed_ms: 0,
+            redirects: 0,
+        };
+        let out = render_output(&params, &res, &page, &[]).unwrap();
+        assert!(out.contains("\"c\":\"\""), "zero budget must emit empty content: {}", out);
+        assert!(!out.contains("hello world"), "zero budget leaked content: {}", out);
     }
     #[test]
     fn plain_page_strips_controls() {

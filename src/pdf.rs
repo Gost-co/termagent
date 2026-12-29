@@ -278,8 +278,29 @@ fn inflate_trimmed(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Index of indirect objects: (num, gen) -> byte range of the object
 /// body (just after "obj", just before "endobj").
-fn object_index(bytes: &[u8]) -> HashMap<(u32, u32), (usize, usize)> {
-    let mut map: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+fn objstm_header(dict: &str) -> Option<(usize, usize)> {
+    let toks = pdf_tokens(dict);
+    let (mut n, mut first) = (None, None);
+    for w in toks.windows(2) {
+        if w[0] == "/N" {
+            n = w[1].parse().ok();
+        }
+        if w[0] == "/First" {
+            first = w[1].parse().ok();
+        }
+    }
+    match (n, first) {
+        (Some(n), Some(f)) => Some((n, f)),
+        _ => None,
+    }
+}
+
+/// Object index: (num, gen) -> object body bytes (everything between
+/// `obj` and `endobj`). Raw scan first, then /ObjStm expansion: modern
+/// producers compress non-stream objects (font dicts, page dicts) into
+/// object streams, where the raw `N G obj` scan cannot see them.
+fn object_index(bytes: &[u8]) -> HashMap<(u32, u32), Vec<u8>> {
+    let mut map: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
         let kw = match find_subslice(bytes, b" obj", pos) {
@@ -315,20 +336,263 @@ fn object_index(bytes: &[u8]) -> HashMap<(u32, u32), (usize, usize)> {
         };
         let start = kw + 4;
         let end = find_subslice(bytes, b"endobj", start).unwrap_or(bytes.len());
-        map.entry((num, gen)).or_insert((start, end));
+        map.entry((num, gen)).or_insert_with(|| bytes[start..end].to_vec());
         pos = end + 6;
+    }
+    let raw_bodies: Vec<Vec<u8>> = map.values().cloned().collect();
+    for body in &raw_bodies {
+        let head = latin1(&body[..body.len().min(1024)]);
+        if !head.contains("/ObjStm") {
+            continue;
+        }
+        let Some(decoded) = obj_stream_body(body, bytes) else { continue };
+        let Some((n, first)) = objstm_header(&latin1(&body[..body.len().min(2048)])) else { continue };
+        if first > decoded.len() {
+            continue;
+        }
+        let header = latin1(&decoded[..first]);
+        let nums: Vec<u32> = header.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        for i in 0..n {
+            let (Some(&num), Some(&off)) = (nums.get(2 * i), nums.get(2 * i + 1)) else { break };
+            let begin = first + off as usize;
+            if begin > decoded.len() {
+                continue;
+            }
+            let end = match nums.get(2 * (i + 1) + 1) {
+                Some(&no) => (first + no as usize).min(decoded.len()),
+                None => decoded.len(),
+            };
+            if begin < end {
+                map.entry((num, 0)).or_insert_with(|| decoded[begin..end].to_vec());
+            }
+        }
     }
     map
 }
 
 /// Decoded stream bytes of one indirect object (Length-aware slicing,
 /// FlateDecode inflated with a trimmed retry).
-fn obj_stream(bytes: &[u8], range: (usize, usize)) -> Option<Vec<u8>> {
-    let (s, e) = range;
-    if s > e || e > bytes.len() {
-        return None;
+
+/// Filter names declared in a stream dict, in application order
+/// (`/Filter/Name` or `/Filter[/A/B]`, abbreviations included).
+fn stream_filters(dict: &str) -> Vec<String> {
+    let toks = pdf_tokens(dict);
+    let mut out = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if tok == "/Filter" || tok == "/F" {
+            let mut j = i + 1;
+            let in_array = toks.get(j).map(|s| s == "[").unwrap_or(false);
+            if in_array {
+                j += 1;
+            }
+            while let Some(name) = toks.get(j) {
+                if in_array && name == "]" {
+                    break;
+                }
+                if let Some(short) = name.strip_prefix('/') {
+                    out.push(short.to_string());
+                }
+                j += 1;
+                if !in_array {
+                    break;
+                }
+            }
+            break;
+        }
     }
-    let seg = &bytes[s..e];
+    out
+}
+
+fn a85_decode(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() * 4 / 5 + 8);
+    let mut group: Vec<u8> = Vec::with_capacity(5);
+    let mut i = 0usize;
+    while i < data.len() {
+        let c = data[i];
+        i += 1;
+        if c == b'z' && group.is_empty() {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if c == b'~' {
+            // EOD marker ~> (tolerate a lone trailing ~ too)
+            break;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&c) {
+            return None;
+        }
+        group.push(c);
+        if group.len() == 5 {
+            let mut v: u64 = 0;
+            for &g in &group {
+                v = v * 85 + (g - b'!') as u64;
+            }
+            if v > u32::MAX as u64 {
+                return None;
+            }
+            out.extend_from_slice(&(v as u32).to_be_bytes());
+            group.clear();
+        }
+    }
+    if group.len() == 1 {
+        return None; // lone char cannot form a group
+    }
+    if !group.is_empty() {
+        let k = group.len();
+        while group.len() < 5 {
+            group.push(b'u');
+        }
+        let mut v: u64 = 0;
+        for &g in &group {
+            v = v * 85 + (g - b'!') as u64;
+        }
+        if v > u32::MAX as u64 {
+            return None;
+        }
+        out.extend_from_slice(&(v as u32).to_be_bytes()[..k - 1]);
+    }
+    Some(out)
+}
+
+fn rl_decode(data: &[u8]) -> Option<Vec<u8>> {
+    const MAX_OUT: usize = 32 * 1024 * 1024;
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let len = data[i];
+        i += 1;
+        if len == 128 {
+            break;
+        } else if len <= 127 {
+            let n = len as usize + 1;
+            if i + n > data.len() {
+                out.extend_from_slice(&data[i..]);
+                break;
+            }
+            out.extend_from_slice(&data[i..i + n]);
+            i += n;
+        } else {
+            if i >= data.len() {
+                break;
+            }
+            let b = data[i];
+            i += 1;
+            let n = 257 - len as usize;
+            if out.len() + n > MAX_OUT {
+                return None;
+            }
+            out.resize(out.len() + n, b);
+        }
+        if out.len() > MAX_OUT {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+
+/// `/EarlyChange` DecodeParms value (default 1).
+fn early_change(dict: &str) -> bool {
+    let toks = pdf_tokens(dict);
+    for w in toks.windows(2) {
+        if w[0] == "/EarlyChange" {
+            if let Ok(v) = w[1].parse::<i32>() {
+                return v != 0;
+            }
+        }
+    }
+    true
+}
+
+/// PDF/TIFF LZWDecode: MSB-first codes, ClearCode 256, EOD 257, first
+/// free entry 258, code width 9..16. The decoder trails the encoder by
+/// one dictionary entry, which is why EarlyChange=1 (the default)
+/// bumps the width when the next assignable code reaches
+/// (1<<width)-1 rather than (1<<width).
+fn lzw_decode(data: &[u8], early: bool) -> Option<Vec<u8>> {
+    const MAX_OUT: usize = 64 * 1024 * 1024;
+    let mut table: Vec<Vec<u8>> = (0..256).map(|b| vec![b as u8]).collect();
+    table.push(Vec::new()); // 256 = ClearCode
+    table.push(Vec::new()); // 257 = EOD
+    let mut width: u32 = 9;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u64 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut idx = 0usize;
+    'outer: loop {
+        while acc_bits < width {
+            if idx >= data.len() {
+                break 'outer;
+            }
+            acc = (acc << 8) | u64::from(data[idx]);
+            idx += 1;
+            acc_bits += 8;
+        }
+        let shift = acc_bits - width;
+        let code = ((acc >> shift) & ((1u64 << width) - 1)) as usize;
+        acc_bits -= width;
+        acc &= if acc_bits == 0 { 0 } else { (1u64 << acc_bits) - 1 };
+        if code == 256 {
+            table.truncate(258);
+            width = 9;
+            prev = None;
+            continue;
+        }
+        if code == 257 {
+            break;
+        }
+        let entry: Vec<u8> = if code < table.len() {
+            table[code].clone()
+        } else if code == table.len() {
+            // KwKwK: code not yet in the table
+            let p = prev.as_ref()?;
+            let mut e = p.clone();
+            e.push(p[0]);
+            e
+        } else {
+            return None;
+        };
+        if entry.is_empty() || out.len() + entry.len() > MAX_OUT {
+            return None;
+        }
+        out.extend_from_slice(&entry);
+        if let Some(pr) = &prev {
+            if table.len() < 65536 {
+                let mut ne = pr.clone();
+                ne.push(entry[0]);
+                table.push(ne);
+                let bump_at = (1usize << width) - usize::from(early);
+                if table.len() >= bump_at && width < 16 {
+                    width += 1;
+                }
+            }
+        }
+        prev = Some(entry);
+    }
+    Some(out)
+}
+
+/// Decode a stream's data through its declared filter chain.
+/// Unknown filters (DCT, JBIG2, …) fail honestly with None.
+fn decode_stream_data(raw: &[u8], dict: &str) -> Option<Vec<u8>> {
+    let mut cur: Vec<u8> = raw.to_vec();
+    for f in stream_filters(dict) {
+        cur = match f.as_str() {
+            "FlateDecode" | "Fl" => inflate(&cur).or_else(|| inflate_trimmed(&cur))?,
+            "ASCII85Decode" | "A85" => a85_decode(&cur)?,
+            "RunLengthDecode" | "RL" => rl_decode(&cur)?,
+            "LZWDecode" | "LZW" => lzw_decode(&cur, early_change(dict))?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn obj_stream_body(seg: &[u8], full: &[u8]) -> Option<Vec<u8>> {
     let kw = find_subslice(seg, b"stream", 0)?;
     if kw >= 3 && &seg[kw - 3..kw] == b"end" {
         return None;
@@ -343,16 +607,12 @@ fn obj_stream(bytes: &[u8], range: (usize, usize)) -> Option<Vec<u8>> {
     };
     let end = find_subslice(seg, b"endstream", ds)?;
     let dict = latin1(&seg[..kw]);
-    let data_end = match dict_stream_length(&dict, bytes) {
+    let data_end = match dict_stream_length(&dict, full) {
         Some(n) if ds + n <= end => ds + n,
         _ => end,
     };
     let raw = &seg[ds..data_end];
-    if dict.contains("/FlateDecode") {
-        inflate(raw).or_else(|| inflate_trimmed(raw))
-    } else {
-        Some(raw.to_vec())
-    }
+    decode_stream_data(raw, &dict)
 }
 
 #[derive(Debug, Clone)]
@@ -525,22 +785,16 @@ fn ref_after(seg: &str, key: &str) -> Option<(u32, u32)> {
 /// Resource name -> ToUnicode CMap, for every font that declares one.
 /// Covers both referenced font objects (/F1 9 0 R) and inline font
 /// dicts (/F1 << ... /ToUnicode 8 0 R >>).
-fn font_cmaps(bytes: &[u8], objs: &HashMap<(u32, u32), (usize, usize)>) -> HashMap<String, CMap> {
+fn font_cmaps(bytes: &[u8], objs: &HashMap<(u32, u32), Vec<u8>>) -> HashMap<String, CMap> {
     let mut cmap_by_obj: HashMap<(u32, u32), CMap> = HashMap::new();
     let mut font_to_cmap: HashMap<(u32, u32), CMap> = HashMap::new();
-    for (&key, &range) in objs.iter() {
-        let (s, e) = range;
-        if s > e || e > bytes.len() {
-            continue;
-        }
-        let seg = latin1(&bytes[s..e]);
+    for (&key, body) in objs.iter() {
+        let seg = latin1(body);
         if let Some(tk) = ref_after(&seg, "/ToUnicode") {
-            if let Some(crange) = objs.get(&tk).copied() {
-                if let Some(cbytes) = obj_stream(bytes, crange) {
-                    if let Some(cm) = parse_cmap(&latin1(&cbytes)) {
-                        cmap_by_obj.insert(tk, cm.clone());
-                        font_to_cmap.insert(key, cm);
-                    }
+            if let Some(cbytes) = objs.get(&tk).and_then(|b| obj_stream_body(b, bytes)) {
+                if let Some(cm) = parse_cmap(&latin1(&cbytes)) {
+                    cmap_by_obj.insert(tk, cm.clone());
+                    font_to_cmap.insert(key, cm);
                 }
             }
         }
@@ -549,11 +803,8 @@ fn font_cmaps(bytes: &[u8], objs: &HashMap<(u32, u32), (usize, usize)>) -> HashM
     if cmap_by_obj.is_empty() {
         return out;
     }
-    for &(s, e) in objs.values() {
-        if s > e || e > bytes.len() {
-            continue;
-        }
-        let seg = latin1(&bytes[s..e]);
+    for body in objs.values() {
+        let seg = latin1(body);
         let b = seg.as_bytes();
         let mut i = 0usize;
         while i < b.len() {
@@ -811,11 +1062,7 @@ pub fn extract_pdf(bytes: &[u8]) -> (String, String) {
         if !mydict.contains("<<") || !mydict.contains("Length") {
             continue;
         }
-        let content: Vec<u8> = if mydict.contains("/FlateDecode") {
-            inflate(&data).or_else(|| inflate_trimmed(&data)).unwrap_or_default()
-        } else {
-            data
-        };
+        let content: Vec<u8> = decode_stream_data(&data, mydict).unwrap_or_default();
         if content.is_empty() || !latin1(&content).contains("BT") {
             continue;
         }
@@ -963,5 +1210,142 @@ mod tests3 {
         text.push_str("endbfrange\nendcmap\n");
         let cm = parse_cmap(&text).expect("cmap");
         assert_eq!(cm.map.len(), MAX_CMAP_ENTRIES);
+    }
+}
+
+#[cfg(test)]
+mod tests4 {
+    use super::*;
+    fn wrap_pdf(filter_decl: &str, stream_data: &[u8]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend_from_slice(b"1 0 obj\n<</Type/Page/Resources<</Font<</F1 2 0 R>>>>>>\nendobj\n");
+        pdf.extend_from_slice(b"2 0 obj\n<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>\nendobj\n");
+        pdf.extend_from_slice(format!("3 0 obj\n<<{} /Length {}>>\nstream\n", filter_decl, stream_data.len()).as_bytes());
+        pdf.extend_from_slice(stream_data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        pdf
+    }
+    #[test]
+    fn ascii85_content_extracted() {
+        let content = b"BT /F1 24 Tf (AsciiWorks) Tj ET";
+        // ascii85-encode with python-equivalent manual encoding via base85 of the day:
+        let mut enc: Vec<u8> = Vec::new();
+        for chunk in content.chunks(4) {
+            if chunk.len() == 4 {
+                if chunk == [0, 0, 0, 0] {
+                    enc.push(b'z');
+                    continue;
+                }
+                let mut v = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+                let mut digits = [0u8; 5];
+                for i in (0..5).rev() {
+                    digits[i] = b'!' + (v % 85) as u8;
+                    v /= 85;
+                }
+                enc.extend_from_slice(&digits);
+            } else {
+                let mut padded = [0u8; 4];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                let mut v = u32::from_be_bytes(padded) as u64;
+                let mut digits = [0u8; 5];
+                for i in (0..5).rev() {
+                    digits[i] = b'!' + (v % 85) as u8;
+                    v /= 85;
+                }
+                enc.extend_from_slice(&digits[..chunk.len() + 1]);
+            }
+        }
+        enc.extend_from_slice(b"~>");
+        let pdf = wrap_pdf("/Filter/ASCII85Decode", &enc);
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("AsciiWorks"), "text={:?}", text);
+    }
+    #[test]
+    fn runlength_content_extracted() {
+        let content = b"BT /F1 24 Tf (RunLenWorks) Tj ET";
+        let mut enc: Vec<u8> = Vec::new();
+        enc.push((content.len() - 1) as u8);
+        enc.extend_from_slice(content);
+        enc.push(128);
+        let pdf = wrap_pdf("/Filter/RunLengthDecode", &enc);
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("RunLenWorks"), "text={:?}", text);
+    }
+    #[test]
+    fn font_dict_inside_objstm() {
+        use std::io::Write as _;
+        // Font object (obj 5) lives ONLY inside an ObjStm (obj 4);
+        // the raw scan cannot see it — ObjStm expansion must find it.
+        let font_body = b"<</Type/Font/Subtype/TrueType/BaseFont/X/FirstChar 0/LastChar 3/ToUnicode 2 0 R>>";
+        let mut plain: Vec<u8> = format!("5 {} ", 0).into_bytes();
+        let first = plain.len();
+        plain.extend_from_slice(font_body);
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&plain).unwrap();
+        let comp = e.finish().unwrap();
+        // CMap stream (obj 2, raw)
+        let mut ce = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        ce.write_all(b"begincmap 2 beginbfchar <01> <0048> <02> <0069> endbfchar endcmap").unwrap();
+        let cmap_z = ce.finish().unwrap();
+        // Content stream (obj 3, raw)
+        let mut ke = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        ke.write_all(b"BT /F1 24 Tf <01> Tj <02> Tj ET").unwrap();
+        let content_z = ke.finish().unwrap();
+        let mut pdf: Vec<u8> = b"%PDF-1.5\n".to_vec();
+        pdf.extend_from_slice(format!("4 0 obj\n<</Type/ObjStm/N 1/First {}/Length {}/Filter/FlateDecode>>\nstream\n", first, comp.len()).as_bytes());
+        pdf.extend_from_slice(&comp);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(format!("2 0 obj\n<</Length {}/Filter/FlateDecode>>\nstream\n", cmap_z.len()).as_bytes());
+        pdf.extend_from_slice(&cmap_z);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(format!("3 0 obj\n<</Length {}/Filter/FlateDecode/Resources<</Font<</F1 5 0 R>>>>>>\nstream\n", content_z.len()).as_bytes());
+        pdf.extend_from_slice(&content_z);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("Hi"), "ObjStm font text missing: {:?}", text);
+    }
+    #[test]
+    fn flate_then_ascii85_chain() {
+        use std::io::Write as _;
+        let content = b"BT /F1 24 Tf (ChainWorks) Tj ET";
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(content).unwrap();
+        let zipped = e.finish().unwrap();
+        let mut enc: Vec<u8> = Vec::new();
+        for chunk in zipped.chunks(4) {
+            let mut padded = [0u8; 4];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            let mut v = u32::from_be_bytes(padded) as u64;
+            let mut digits = [0u8; 5];
+            for i in (0..5).rev() {
+                digits[i] = b'!' + (v % 85) as u8;
+                v /= 85;
+            }
+            if chunk.len() == 4 { enc.extend_from_slice(&digits); } else { enc.extend_from_slice(&digits[..chunk.len() + 1]); }
+        }
+        enc.extend_from_slice(b"~>");
+        let pdf = wrap_pdf("/Filter[/ASCII85Decode/FlateDecode]", &enc);
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("ChainWorks"), "text={:?}", text);
+    }
+
+    #[test]
+    fn lzw_content_extracted() {
+        // Ground truth: strip bytes produced by libtiff (via PIL) LZW
+        // encoder over a content-stream payload — independent of this
+        // decoder. 854 encoded bytes -> 3635 payload bytes, exercising
+        // the 9->10->11 bit-width bumps.
+        const STRIP: &[u8] = &[128,16,138,130,1,121,24,98,32,25,13,4,5,67,48,128,80,76,61,29,202,230,243,145,172,230,77,48,197,76,167,33,76,44,212,32,34,192,200,38,195,129,160,194,32,33,25,78,146,114,57,132,218,109,147,145,12,166,201,88,128,217,17,16,68,226,167,49,1,196,234,105,49,154,196,6,35,145,188,238,110,16,25,141,231,129,0,192,98,50,25,141,6,163,97,184,224,114,32,61,25,104,146,115,193,228,216,101,54,136,36,114,89,60,166,107,45,151,204,102,115,89,185,222,115,20,139,79,103,244,26,29,22,143,73,165,211,105,245,26,157,86,175,89,173,136,43,181,251,13,142,77,40,149,75,37,211,1,4,202,105,39,182,219,231,119,42,5,10,137,70,164,82,169,148,234,133,74,169,86,172,86,142,85,202,245,130,197,36,195,217,177,86,156,109,175,33,56,157,92,103,217,91,174,98,241,155,189,231,175,218,28,14,15,77,134,178,226,68,22,140,102,58,217,176,184,79,54,119,76,189,223,53,122,206,223,116,24,13,30,11,75,133,212,112,108,248,187,86,62,109,200,201,242,242,215,108,205,231,57,124,207,223,244,90,76,38,158,201,136,237,235,56,218,251,118,199,149,115,241,237,185,254,125,215,79,214,235,61,174,3,224,213,184,173,115,190,250,185,44,163,152,242,54,238,131,208,221,186,143,99,126,236,192,110,27,184,214,187,204,139,237,5,63,46,115,204,220,186,79,83,122,235,189,205,75,132,226,59,174,60,16,240,191,13,172,60,220,58,47,75,120,234,183,206,195,222,213,66,207,148,13,13,65,47,20,92,242,198,16,123,253,17,192,48,164,113,20,67,17,83,36,217,69,174,108,129,7,63,177,20,105,18,64,82,60,46,249,192,242,91,238,218,73,208,107,249,16,198,112,148,109,19,62,48,44,50,240,73,146,228,24,253,196,17,148,35,0,66,113,188,79,43,199,115,68,183,5,191,80,252,99,8,63,241,172,74,237,64,145,75,233,45,67,145,252,189,54,207,146,36,227,50,80,50,77,7,13,199,210,236,217,61,200,114,156,139,57,76,180,20,179,72,73,179,92,245,33,74,83,20,255,10,201,18,196,121,22,77,83,204,131,40,204,51,132,199,64,71,51,52,149,78,85,49,124,161,48,77,243,244,171,57,199,83,60,87,52,207,21,180,191,55,79,178,164,141,94,86,84,124,123,78,213,85,189,137,69,85,245,36,233,95,80,148,141,61,85,215,22,45,47,70,86,52,213,79,96,67,178,125,135,68,210,212,93,97,82,206,181,252,239,112,208,244,165,67,87,84,114,181,123,89,217,117,173,197,68,82,181,21,119,76,209,212,221,235,96,222,247,117,91,93,88,247,229,77,59,80,180,149,63,86,87,54,53,49,70,224,247,86,19,107,217,215,37,245,130,226,23,77,171,102,88,87,197,223,130,97,246,237,251,111,221,116,53,39,80,96,120,117,185,116,90,149,166,1,118,229,24,109,183,115,218,119,165,81,151,228,248,101,181,115,90,87,157,149,155,221,153,205,179,104,94,54,69,189,132,90,214,109,199,124,222,23,222,51,150,223,250,14,23,161,220,182,141,229,100,223,218,6,77,169,217,250,174,139,131,99,89,118,165,108,107,184,190,67,150,102,215,6,183,178,98,218,110,49,145,98,56,221,237,152,103,90,38,157,184,108,58,142,215,138,233,153,6,87,154,231,251,86,21,182,111,185,86,105,159,107,60,22,41,165,227,252,54,123,172,100,152,158,149,143,101,57,159,31,163,226,90,78,59,129,102,89,230,175,204,110,89,198,185,182,239,220,63,33,164,99,152,14,99,157,234,218,54,71,212,110,122,22,203,183,108,252,7,19,146,240,123,231,27,203,115,253,127,51,212,238,154,164,196,128,128];
+        let pdf = wrap_pdf("/Filter/LZWDecode", STRIP);
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("LzwWorksMarker"), "text={:?}", text);
+    }
+
+    #[test]
+    fn lzw_earlychange0_content() {
+        const STRIP0: &[u8] = &[128,16,138,130,1,121,24,98,32,25,13,4,5,67,48,128,80,69,48,156,141,135,146,209,148,228,111,43,155,206,70,179,152,166,22,106,16,17,96,101,67,65,148,64,113,58,154,76,102,177,1,138,46,119,55,8,12,198,243,192,128,212,117,54,156,14,98,3,121,218,44,32,58,73,68,6,195,9,232,242,32,50,27,204,226,232,93,10,81,42,150,75,141,243,9,148,210,109,56,157,79,39,199,42,5,10,137,70,164,82,169,146,73,53,62,87,45,151,204,102,115,89,188,230,119,61,159,208,100,213,250,61,38,151,77,178,202,108,245,42,165,174,175,110,173,92,107,212,91,173,138,241,39,189,84,109,53,91,101,98,223,91,174,220,240,150,27,189,147,17,80,180,84,237,85,107,109,102,225,92,185,80,242,119,107,29,59,19,153,190,231,49,216,29,6,14,193,164,195,217,177,89,172,101,255,61,144,208,221,50,154,91,206,98,249,155,198,224,51,249,29,22,191,13,150,217,106,56,27,108,126,11,37,198,202,233,183,216,187,246,119,155,173,231,225,122,59,219,223,83,85,194,220,107,187,91,204,191,119,105,213,213,240,247,58,62,63,75,205,169,224,237,249,220,95,30,199,79,191,218,245,181,156,77,214,195,145,247,119,159,23,93,252,123,29,183,149,179,124,28,199,237,235,116,30,71,37,248,122,30,7,205,253,123,93,200,33,203,126,158,167,137,187,125,157,55,157,223,124,157,135,210,28,127,225,232,38,25,120,93,152,145,238,133,223,151,166,41,136,223,232,177,202,139,161,40,138,20,129,160,248,6,10,134,162,168,202,22,141,33,24,134,4,131,97,215,190,24,139,225,56,22,14,128,33,248,10,11,134,227,248,30,65,136,32,56,49,245,137,100,120,214,67,149,226,185,2,16,149,101,8,249,134,64,64];
+        let pdf = wrap_pdf("/Filter/LZWDecode/DecodeParms<</EarlyChange 0>>", STRIP0);
+        let (_t, text) = extract_pdf(&pdf);
+        assert!(text.contains("EarlyZeroWorks"), "text={:?}", text);
     }
 }

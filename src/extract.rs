@@ -560,30 +560,54 @@ impl<'a> Renderer<'a> {
             }
         }
         let mut first_header = false;
-        for (ri, &row) in rows.iter().enumerate() {
+        // Rowspan carry: column -> (rows remaining after this row, text).
+        // Carried cells are re-emitted in each spanned row so TSV/JSON
+        // rows stay rectangular.
+        let mut carry: std::collections::HashMap<usize, (usize, String)> = std::collections::HashMap::new();
+        for &row in rows.iter() {
             let mut cells: Vec<String> = Vec::new();
             let mut all_th = true;
-            let mut any_cell = false;
+            let mut col = 0usize;
+            let active: Vec<usize> = carry.keys().cloned().collect();
             for &cell in &self.doc.nodes[row].children {
                 let ct = self.doc.nodes[cell].tag.clone();
                 if &*ct == "td" || &*ct == "th" {
-                    any_cell = true;
                     if &*ct == "td" {
                         all_th = false;
                     }
+                    while let Some((_, carried)) = carry.get(&col) {
+                        cells.push(carried.clone());
+                        col += 1;
+                    }
                     let t = self.inline_children(cell).replace('|', "/");
                     let span: usize = doc_colspan(self.doc, cell);
+                    let rspan: usize = doc_rowspan(self.doc, cell, rows.len());
                     for _ in 0..span {
                         cells.push(t.clone());
+                        if rspan > 1 {
+                            carry.insert(col, (rspan - 1, t.clone()));
+                        }
+                        col += 1;
                     }
                 }
             }
-            if !any_cell || cells.iter().all(|c| c.is_empty()) {
+            while let Some((_, carried)) = carry.get(&col) {
+                cells.push(carried.clone());
+                col += 1;
+            }
+            for c in &active {
+                if let Some(e) = carry.get_mut(c) {
+                    e.0 = e.0.saturating_sub(1);
+                }
+            }
+            carry.retain(|_, (n, _)| *n > 0);
+            if cells.iter().all(|c| c.is_empty()) {
                 continue;
             }
+            let is_first = rows_cells.is_empty();
             rows_cells.push(cells.clone());
             out.push(format!("| {} |", cells.join(" | ")));
-            if ri == 0 && all_th {
+            if is_first && all_th {
                 first_header = true;
                 let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
                 out.push(format!("| {} |", sep.join(" | ")));
@@ -594,6 +618,13 @@ impl<'a> Renderer<'a> {
             self.tables_data.push(rows_cells);
         }
     }
+}
+
+fn doc_rowspan(doc: &Document, cell: usize, total_rows: usize) -> usize {
+    doc.attr(cell, "rowspan")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| if n == 0 { total_rows } else { n.clamp(1, 100) })
+        .unwrap_or(1)
 }
 
 fn doc_colspan(doc: &Document, cell: usize) -> usize {
@@ -2847,6 +2878,18 @@ mod tests8 {
 #[cfg(test)]
 mod tests_deep {
     use super::*;
+    #[test]
+    fn rowspan_cells_carried() {
+        let html = "<html><body><main><table><tr><th>A</th><th>B</th></tr><tr><td rowspan=\"2\">x</td><td>1</td></tr><tr><td>2</td></tr></table></main></body></html>";
+        let doc = crate::html::parse(html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        let expected: Vec<Vec<String>> = vec![
+            vec!["A".to_string(), "B".to_string()],
+            vec!["x".to_string(), "1".to_string()],
+            vec!["x".to_string(), "2".to_string()],
+        ];
+        assert_eq!(page.tables_data, vec![expected]);
+    }
     #[test]
     fn deep_json_rejected_not_crash() {
         let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));

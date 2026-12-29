@@ -583,6 +583,316 @@ fn decode_western(bytes: &[u8]) -> String {
     out
 }
 
+
+const REPLACEMENT: char = '\u{FFFD}';
+
+fn decode_sb(bytes: &[u8], hi: &[char; 128]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(if b >= 0x80 { hi[(b - 0x80) as usize] } else { b as char });
+    }
+    out
+}
+
+/// Shift_JIS byte pair -> JIS X 0208 (ku, ten) packed key. Verified
+/// against cp932 for all assigned pairs (leads 0x81-0x9F carry rows
+/// 1-62, 0xE0-0xEA rows 63-84; the trail byte interleaves the two
+/// rows a lead covers: 0x40-0x7E -> ten 1-63 of the odd row,
+/// 0x80-0x9E -> ten 64-94 odd, 0x9F-0xFC -> ten 1-94 even).
+fn sjis_kuten(l: u8, t: u8) -> Option<u16> {
+    let ku = if (0x81..=0x9F).contains(&l) {
+        (l - 0x81) as u16 * 2 + 1
+    } else if (0xE0..=0xEA).contains(&l) {
+        (l - 0xE0) as u16 * 2 + 63
+    } else {
+        return None;
+    };
+    let (ku, ten) = if (0x40..=0x7E).contains(&t) {
+        (ku, (t - 0x3F) as u16)
+    } else if (0x80..=0x9E).contains(&t) {
+        (ku, (t - 0x40) as u16)
+    } else if (0x9F..=0xFC).contains(&t) {
+        (ku + 1, (t - 0x9E) as u16)
+    } else {
+        return None;
+    };
+    Some((ku << 8) | ten)
+}
+
+fn decode_sjis(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, JIS0208_KEYS, JIS0208_VALS};
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x5C => { out.push('\u{00A5}'); i += 1; }
+            0x7E => { out.push('\u{203E}'); i += 1; }
+            0x00..=0x7F => { out.push(b as char); i += 1; }
+            0xA1..=0xDF => {
+                out.push(char::from_u32(0xFF61 + (b - 0xA1) as u32).unwrap_or(REPLACEMENT));
+                i += 1;
+            }
+            _ => {
+                if i + 1 < bytes.len() {
+                    let t = bytes[i + 1];
+                    let c = sjis_kuten(b, t).and_then(|k| lookup(JIS0208_KEYS, JIS0208_VALS, k));
+                    match c {
+                        Some(c) => { out.push(c); i += 2; }
+                        None => {
+                            out.push(REPLACEMENT);
+                            i += if (0x40..=0x7E).contains(&t) || (0x80..=0xFC).contains(&t) { 2 } else { 1 };
+                        }
+                    }
+                } else {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_euc_jp(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, JIS0208_KEYS, JIS0208_VALS};
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x5C => { out.push('\u{00A5}'); i += 1; }
+            0x7E => { out.push('\u{203E}'); i += 1; }
+            0x00..=0x7F => { out.push(b as char); i += 1; }
+            0x8E if i + 1 < bytes.len() && (0xA1..=0xDF).contains(&bytes[i + 1]) => {
+                out.push(char::from_u32(0xFF61 + (bytes[i + 1] - 0xA1) as u32).unwrap_or(REPLACEMENT));
+                i += 2;
+            }
+            0x8F => {
+                // JIS X 0212 three-byte character: no table, one replacement.
+                out.push(REPLACEMENT);
+                i += if i + 2 < bytes.len() && bytes[i + 1] >= 0xA1 && bytes[i + 2] >= 0xA1 { 3 } else { 1 };
+            }
+            0xA1..=0xFE if i + 1 < bytes.len() && bytes[i + 1] >= 0xA1 => {
+                let ku = (b - 0xA0) as u16;
+                let ten = (bytes[i + 1] - 0xA0) as u16;
+                out.push(lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
+                i += 2;
+            }
+            _ => { out.push(REPLACEMENT); i += 1; }
+        }
+    }
+    out
+}
+
+fn decode_iso2022_jp(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, JIS0208_KEYS, JIS0208_VALS};
+    #[derive(Clone, Copy, PartialEq)]
+    enum M { Ascii, Romaji, Kana, Kanji, Kanji212 }
+    let mut mode = M::Ascii;
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B {
+            let n1 = bytes.get(i + 1).copied();
+            let n2 = bytes.get(i + 2).copied();
+            let n3 = bytes.get(i + 3).copied();
+            match (n1, n2, n3) {
+                (Some(b'$'), Some(b'('), Some(b'D')) => { mode = M::Kanji212; i += 4; }
+                (Some(b'$'), Some(b'@'), _) | (Some(b'$'), Some(b'B'), _) => { mode = M::Kanji; i += 3; }
+                (Some(b'('), Some(b'B'), _) => { mode = M::Ascii; i += 3; }
+                (Some(b'('), Some(b'J'), _) => { mode = M::Romaji; i += 3; }
+                (Some(b'('), Some(b'I'), _) => { mode = M::Kana; i += 3; }
+                _ => { i += 2; }
+            }
+            continue;
+        }
+        match mode {
+            M::Ascii => { out.push(if b < 0x80 { b as char } else { REPLACEMENT }); i += 1; }
+            M::Romaji => {
+                out.push(match b {
+                    0x5C => '\u{00A5}',
+                    0x7E => '\u{203E}',
+                    0x00..=0x7F => b as char,
+                    _ => REPLACEMENT,
+                });
+                i += 1;
+            }
+            M::Kana => {
+                if (0x21..=0x5F).contains(&b) {
+                    out.push(char::from_u32(0xFF61 + (b - 0x21) as u32).unwrap_or(REPLACEMENT));
+                } else if b < 0x80 {
+                    out.push(b as char);
+                } else {
+                    out.push(REPLACEMENT);
+                }
+                i += 1;
+            }
+            M::Kanji => {
+                if (0x21..=0x7E).contains(&b) && i + 1 < bytes.len() && (0x21..=0x7E).contains(&bytes[i + 1]) {
+                    let ku = (b - 0x20) as u16;
+                    let ten = (bytes[i + 1] - 0x20) as u16;
+                    out.push(lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
+                    i += 2;
+                } else {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            }
+            M::Kanji212 => {
+                out.push(REPLACEMENT);
+                i += if (0x21..=0x7E).contains(&b) && i + 1 < bytes.len() && (0x21..=0x7E).contains(&bytes[i + 1]) { 2 } else { 1 };
+            }
+        }
+    }
+    out
+}
+
+fn decode_euc_kr(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, KS1001_KEYS, KS1001_VALS};
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if b >= 0xA1 && i + 1 < bytes.len() && bytes[i + 1] >= 0xA1 {
+            let ku = (b - 0xA0) as u16;
+            let ten = (bytes[i + 1] - 0xA0) as u16;
+            out.push(lookup(KS1001_KEYS, KS1001_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
+            i += 2;
+        } else {
+            out.push(REPLACEMENT);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// GBK byte pairs (also serves GB2312/EUC-CN labels: GBK keeps the
+/// GB2312 EUC-CN byte positions, and GB18030's two-byte range is GBK;
+/// GB18030 four-byte sequences degrade to replacement chars).
+fn decode_gbk(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, GBK_KEYS, GBK_VALS};
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if b == 0x80 {
+            out.push('\u{20AC}');
+            i += 1;
+        } else if i + 1 < bytes.len()
+            && ((0x40..=0x7E).contains(&bytes[i + 1]) || (0x80..=0xFE).contains(&bytes[i + 1]))
+        {
+            let key = ((b as u16) << 8) | bytes[i + 1] as u16;
+            out.push(lookup(GBK_KEYS, GBK_VALS, key).unwrap_or(REPLACEMENT));
+            i += 2;
+        } else {
+            out.push(REPLACEMENT);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_big5(bytes: &[u8]) -> String {
+    use crate::codecs::{lookup, BIG5_KEYS, BIG5_VALS};
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if i + 1 < bytes.len()
+            && ((0x40..=0x7E).contains(&bytes[i + 1]) || (0xA1..=0xFE).contains(&bytes[i + 1]))
+        {
+            let key = ((b as u16) << 8) | bytes[i + 1] as u16;
+            out.push(lookup(BIG5_KEYS, BIG5_VALS, key).unwrap_or(REPLACEMENT));
+            i += 2;
+        } else {
+            out.push(REPLACEMENT);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decode by *named* legacy charset (single-byte family + CJK
+/// multibyte). Returns None for utf-8/unknown so the caller keeps its
+/// existing fallback chain. A body that is valid UTF-8 with multibyte
+/// sequences wins over a legacy declaration (mislabel rescue) —
+/// except ISO-2022, whose bytes are 7-bit by construction.
+fn decode_named_legacy(bytes: &[u8], cs: &str) -> Option<String> {
+    let n: String = cs.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    enum D {
+        Sb(&'static [char; 128]),
+        Sjis,
+        EucJp,
+        Iso2022Jp,
+        EucKr,
+        Gbk,
+        Big5,
+    }
+    let d = if n.contains("shiftjis") || n.contains("sjis") || n.contains("ms932") || n.contains("cp932") || n.contains("windows31j") {
+        D::Sjis
+    } else if n.contains("iso2022jp") {
+        D::Iso2022Jp
+    } else if n.contains("eucjp") {
+        D::EucJp
+    } else if n.contains("euckr") || n.contains("cp949") || n.contains("windows949") || n.contains("ksx1001") || n.contains("ksc5601") || n.contains("korean") {
+        D::EucKr
+    } else if n.contains("gbk") || n.contains("gb2312") || n.contains("gb18030") || n.contains("cp936") || n.contains("windows936") || n.contains("euccn") || n == "chinese" || n.contains("csgb") {
+        D::Gbk
+    } else if n.contains("big5") || n.contains("cp950") || n.contains("windows950") {
+        D::Big5
+    } else if n.contains("1250") || n == "iso88592" || n == "latin2" {
+        D::Sb(&crate::codecs::CP1250_HI)
+    } else if n.contains("1251") || n == "iso88595" {
+        D::Sb(&crate::codecs::CP1251_HI)
+    } else if n.contains("1253") || n == "iso88597" {
+        D::Sb(&crate::codecs::CP1253_HI)
+    } else if n.contains("1254") || n == "iso88599" || n == "latin5" {
+        D::Sb(&crate::codecs::CP1254_HI)
+    } else if n.contains("1255") || n == "iso88598" {
+        D::Sb(&crate::codecs::CP1255_HI)
+    } else if n.contains("1256") || n == "iso88596" {
+        D::Sb(&crate::codecs::CP1256_HI)
+    } else if n.contains("1257") || n == "iso885913" {
+        D::Sb(&crate::codecs::CP1257_HI)
+    } else if n.contains("1258") {
+        D::Sb(&crate::codecs::CP1258_HI)
+    } else if n.contains("874") || n == "iso885911" || n == "tis620" {
+        D::Sb(&crate::codecs::CP874_HI)
+    } else if n.contains("koi8") {
+        D::Sb(&crate::codecs::KOI8R_HI)
+    } else if n.contains("1252") || n == "iso88591" || n == "iso8859" || n == "latin1" || n == "ascii" || n == "usascii" {
+        D::Sb(&crate::codecs::CP1252_HI)
+    } else {
+        return None;
+    };
+    if !matches!(d, D::Iso2022Jp)
+        && std::str::from_utf8(bytes).is_ok()
+        && bytes.iter().any(|&b| b >= 0xC0)
+    {
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    }
+    Some(match d {
+        D::Sb(tab) => decode_sb(bytes, tab),
+        D::Sjis => decode_sjis(bytes),
+        D::EucJp => decode_euc_jp(bytes),
+        D::Iso2022Jp => decode_iso2022_jp(bytes),
+        D::EucKr => decode_euc_kr(bytes),
+        D::Gbk => decode_gbk(bytes),
+        D::Big5 => decode_big5(bytes),
+    })
+}
+
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
@@ -610,6 +920,10 @@ pub fn charset_param(ct: &str) -> Option<String> {
     })
 }
 
+pub fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
 pub fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
@@ -624,8 +938,8 @@ pub fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     if cs.contains("utf-16") {
         return decode_utf16(bytes, cs.contains("le") || !cs.contains("be"));
     }
-    if cs.contains("windows-125") || cs.contains("iso-8859") || cs.contains("latin") || cs.contains("cp125") {
-        return decode_western(bytes);
+    if let Some(s) = decode_named_legacy(bytes, &cs) {
+        return s;
     }
     // utf-8 (default) and anything unknown: try UTF-8, fall back to western if invalid.
     // Exception: invalidity only in the last few bytes means a truncated UTF-8
@@ -701,5 +1015,29 @@ mod tests {
     #[test]
     fn entities() {
         assert_eq!(decode_entities("a &amp; b &#65; &#x42; &copy;"), "a & b A B ©");
+    }
+
+    #[test]
+    fn legacy_codec_samples() {
+        assert_eq!(decode_charset(&[130, 177, 130, 241, 130, 201, 130, 191, 130, 205, 144, 162, 138, 69], Some("shift_jis")), "こんにちは世界");
+        assert_eq!(decode_charset(&[182, 216, 182], Some("shift_jis")), "ｶﾘｶ");
+        assert_eq!(decode_charset(&[198, 252, 203, 220, 184, 236, 165, 198, 165, 185, 165, 200], Some("euc-jp")), "日本語テスト");
+        assert_eq!(decode_charset(&[27, 36, 66, 36, 51, 36, 115, 36, 75, 36, 65, 36, 79, 27, 40, 66, 65, 66, 67], Some("iso-2022-jp")), "こんにちはABC");
+        assert_eq!(decode_charset(&[199, 209, 177, 185, 190, 238, 32, 197, 215, 189, 186, 198, 174], Some("euc-kr")), "한국어 테스트");
+        assert_eq!(decode_charset(&[214, 208, 206, 196, 178, 226, 202, 212, 214, 208, 206, 196], Some("gbk")), "中文测试中文");
+        assert_eq!(decode_charset(&[214, 208, 206, 196, 178, 226, 202, 212], Some("gb2312")), "中文测试");
+        assert_eq!(decode_charset(&[193, 99, 197, 233, 164, 164, 164, 229], Some("big5")), "繁體中文");
+        assert_eq!(decode_charset(&[207, 240, 232, 226, 229, 242, 32, 236, 232, 240], Some("windows-1251")), "Привет мир");
+        assert_eq!(decode_charset(&[185, 230, 234, 156, 230, 191, 159, 241], Some("windows-1250")), "ąćęśćżźń");
+        assert_eq!(decode_charset(&[227, 209, 205, 200, 199], Some("windows-1256")), "مرحبا");
+    }
+
+    #[test]
+    fn utf8_mislabel_rescue() {
+        // Body is really UTF-8 despite a legacy declaration.
+        assert_eq!(decode_charset("日本語テスト".as_bytes(), Some("shift_jis")), "日本語テスト");
+        assert_eq!(decode_charset("Привет мир".as_bytes(), Some("windows-1251")), "Привет мир");
+        // Genuine legacy bytes (invalid UTF-8) are NOT rescued.
+        assert_eq!(decode_charset(&[0x82, 0xB1], Some("shift_jis")), "こ");
     }
 }

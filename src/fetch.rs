@@ -27,7 +27,7 @@ impl Default for FetchOpts {
     fn default() -> Self {
         FetchOpts {
             timeout_secs: 20,
-            user_agent: "termagent/1.9.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
+            user_agent: "termagent/1.10.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
             cache_dir: None,
             no_cache: false,
             ignore_robots: false,
@@ -83,7 +83,7 @@ pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .redirects(0) // we follow redirects ourselves so final_url is exact
         .max_idle_connections(8)
         .max_idle_connections_per_host(4)
-        .user_agent("termagent/1.9.0 (AI-agent terminal browser; no-js)")
+        .user_agent("termagent/1.10.0 (AI-agent terminal browser; no-js)")
         .build()
 }
 
@@ -494,7 +494,12 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         // cached final_url, so a 304 there is unambiguous)
         if status == 304 {
             if let (Some(dir), Some(meta)) = (cache_dir.as_deref(), cached.as_ref()) {
-                if let Ok(body_bytes) = std::fs::read(body_path(dir, &clean_url)) {
+                if let Ok(mut body_bytes) = std::fs::read(body_path(dir, &clean_url)) {
+                    // A smaller --max-bytes than the storing fetch must
+                    // still cap what we use (network path caps at read).
+                    if body_bytes.len() > opts.max_bytes {
+                        body_bytes.truncate(opts.max_bytes);
+                    }
                     let cs304 = charset_param(&meta.content_type);
                     let mut body304 = decode_charset(&body_bytes, cs304.as_deref());
                     if cs304.is_none() {

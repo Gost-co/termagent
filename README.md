@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.1 MB** (3,127,872 bytes, stripped).
+the bottleneck. The release binary is **3.5 MB** (3,484,224 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -303,6 +303,32 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 `--max-results N`, `--open N`; source flag: `--top N`.
 
+## v1.10.0 changes
+
+Debug + robustness round (mutation fuzz, protocol-edge and hostile-input
+batteries; 89 tests green, fuzz-clean):
+
+- **Bug fixes**: table `rowspan` cells are carried into every spanned row
+  (markdown and `--tables-json` stay rectangular); the HTTP cache path
+  honors `--max-bytes` (a 304/cache hit previously returned the full
+  body); `--max-tokens 0` emits an empty budgeted result instead of the
+  first chunk.
+- **PDF depth**: ASCII85Decode, RunLengthDecode and LZWDecode (incl.
+  `/EarlyChange 0`, abbreviations, and chains like ASCII85→Flate) join
+  FlateDecode; font dictionaries inside object streams (`/ObjStm`) are
+  resolved, so modern compressed PDFs keep their ToUnicode mappings.
+  Encrypted PDFs are detected and reported as encrypted.
+- **Legacy encodings decoded natively** (`src/codecs.rs`): Shift_JIS,
+  EUC-JP, ISO-2022-JP, EUC-KR (KS X 1001), GBK/GB2312, Big5,
+  windows-1250…1258, KOI8-R. Precedence: BOM > HTTP header > `<meta>`;
+  a valid-UTF-8 body wins over a legacy declaration (mislabel rescue).
+  Rare corners (GB18030 four-byte, JIS X 0212, cp949-only syllables,
+  Big5 non-BMP extensions, ISO-2022-KR) degrade to replacement chars.
+- **Serve hardening**: request/header lines capped at 8 KiB (HTTP 400),
+  at most 256 headers per request, at most 64 concurrent connections
+  (503 beyond), and a startup warning when binding a non-localhost
+  address without `--serve-token`.
+
 ## v1.7.0 changes
 
 - **JS shells rescued**: pages whose visible text is thin but which embed
@@ -421,11 +447,19 @@ and megabytes finding out.
   use can be rate-limited (clean JSON error, exit 1). `site:` operators
   work inside the query (Marginalia's index is small/niche by design).
 * PDFs: text-layer extraction with `ToUnicode` CMap decoding (CID fonts
-  included), `/Length`-aware stream slicing, and control-char cleanup —
-  no layout, no scanned/image-only or encrypted PDFs (reported honestly
-  in content).
+  included), `/Length`-aware stream slicing, Flate/ASCII85/RunLength/LZW
+  stream filters (incl. chains), fonts resolved from object streams, and
+  control-char cleanup — no layout, no scanned/image-only PDFs, and no
+  password decryption for encrypted PDFs (all reported honestly in
+  content).
   Images are described by format/dimensions, never rendered; SVG yields
   its text/labels. JSON APIs are minified to a single line.
+* Encodings: UTF-8/16 (BOM-aware), windows-125x, KOI8-R, Shift_JIS,
+  EUC-JP, ISO-2022-JP, EUC-KR, GBK/GB2312 and Big5 are decoded natively.
+  The HTTP header charset beats `<meta charset>`; a body that is valid
+  UTF-8 wins over a legacy declaration. Corners that degrade to
+  replacement chars: GB18030 four-byte sequences, JIS X 0212, cp949-only
+  syllables, Big5 extensions beyond the BMP, ISO-2022-KR.
 * Forms: GET (query), POST urlencoded / `multipart/form-data` (file uploads
   via `--fill C#=@path`) / JSON-enctype. Every `Set-Cookie` header per response is
   stored (cookie file `0600`); complicated multi-step flows belong in the REPL. Transport is
@@ -455,7 +489,8 @@ src/extract.rs  main-content scoring, markdown reduction, control extraction,
 src/fetch.rs    manual redirects, conditional-request cache, robots.txt,
                 cookie jar, charset decoding (via ureq/rustls transport only)
 src/search.rs   web search: DuckDuckGo html/lite parsing, redirect unwrapping (from scratch)
-src/pdf.rs      PDF text extraction (streams, FlateDecode, text operators)
+src/pdf.rs      PDF text extraction (streams, Flate/ASCII85/RunLength/LZW filters, ObjStm, text operators)
+src/codecs.rs   generated legacy-encoding tables (JIS X 0208, KS X 1001, GBK, Big5, windows-125x)
 src/tui.rs      full-screen `view` TUI (raw ANSI + termios raw mode, from scratch)
 src/util.rs     URL resolution, entity decoding, JSON writer, percent-encoding
 examples/testpage.html   hand-made fixture page (nav/article/table/form)
