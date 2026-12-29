@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **2.9 MB** (2,931,264 bytes, stripped).
+the bottleneck. The release binary is **3.0 MB** (2,955,840 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -95,7 +95,8 @@ Prerequisites: a Rust toolchain (developed on rustc 1.85; dependency versions
 in `Cargo.lock` are pinned to build on older-from-2024 toolchains).
 
 ```bash
-cd agent-term-browser
+git clone https://github.com/Gost-co/termagent.git
+cd termagent
 cargo build --release            # ~1–2 min first time (TLS stack), seconds after
 cp target/release/termagent ~/bin/   # or use the prebuilt ./termagent (Linux x86-64)
 ```
@@ -106,9 +107,10 @@ Maximum speed on the machine that will run it:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-Prebuilt binaries (Linux x86-64, macOS arm64) are attached to every
-[GitHub Release](../../releases) — no Rust toolchain needed. From a clone you
-can also `cargo install --path .`.
+Prebuilt binaries (Linux x86-64, macOS arm64) are attached to
+[GitHub Releases](../../releases) cut from version tags — no Rust toolchain
+needed. A prebuilt Linux x86-64 binary is also committed at the repo root
+(`./termagent`). From a clone you can also `cargo install --path .`.
 
 No other runtime dependencies. JavaScript is never executed, so there is no
 browser engine to install.

@@ -428,7 +428,7 @@ fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
 /// Build a (result, page) pair from pasted/loaded source text: HTML is
 /// parsed + extracted like a fetched page; anything else (markdown/plain
 /// text) passes through as-is with a heading outline.
-fn source_page(source: &str, base_url: &str, params: &FetchParams) -> (FetchResult, Page) {
+fn source_page(source: &str, base_url: &str, params: &FetchParams, display_url: &str) -> (FetchResult, Page) {
     let t0 = std::time::Instant::now();
     let (page, content_type) = if extract::looks_like_feed(source) {
         (feed_page(source, base_url), "application/xml")
@@ -455,8 +455,8 @@ fn source_page(source: &str, base_url: &str, params: &FetchParams) -> (FetchResu
         )
     };
     let res = FetchResult {
-        requested_url: base_url.to_string(),
-        final_url: base_url.to_string(),
+        requested_url: display_url.to_string(),
+        final_url: display_url.to_string(),
         status: 200,
         content_type: content_type.into(),
         body: source.to_string(),
@@ -554,7 +554,7 @@ fn run_parse(cli: &Cli) -> i32 {
         return 1;
     }
     let base = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
-    let (res, page) = source_page(&html, &base, &params);
+    let (res, page) = source_page(&html, &base, &params, &path);
     params.url = if path == "-" { "stdin".to_string() } else { path };
     emit_rendered(cli, &params, &res, &page)
 }
@@ -604,7 +604,7 @@ fn run_paste(cli: &Cli) -> i32 {
         return 1;
     }
     let base = params.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
-    let (res, page) = source_page(&source, &base, &params);
+    let (res, page) = source_page(&source, &base, &params, &label);
     params.url = label;
     emit_rendered(cli, &params, &res, &page)
 }
@@ -1959,7 +1959,7 @@ fn run_repl(cli: &Cli) -> i32 {
                     println!("error: paste: input over --max-bytes {}", params.max_bytes);
                 } else {
                     let base = params.base.clone().unwrap_or_else(|| current.as_ref().map(|(r, _, _)| r.final_url.clone()).unwrap_or_else(|| "https://local.invalid/".to_string()));
-                    let (res, page) = source_page(&src, &base, &params);
+                    let (res, page) = source_page(&src, &base, &params, "paste");
                     match render_output(&params, &res, &page, &[]) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
@@ -2462,6 +2462,25 @@ fn trunc_to_est(s: &str, max_tokens: usize) -> String {
 /// Allocate the total token budget across sources in rank order. Each page
 /// contributes query excerpts when they match (full query, then its longest
 /// term), else its head content — always trimmed to the remaining budget.
+/// Remove duplicated excerpt lines (same long line twice = pure token
+/// noise, however it arose: overlapping excerpt blocks or pages that
+/// repeat a paragraph). Short/structural lines are always kept.
+fn dedupe_excerpt(s: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in s.lines() {
+        if line.trim() == "---" {
+            continue;
+        }
+        let key = line.trim();
+        if key.chars().count() >= 24 && !seen.insert(key.to_string()) {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
 fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<SourceItem> {
     let longest = query.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or("");
     let mut used = 0usize;
@@ -2480,7 +2499,7 @@ fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<Sour
         } else {
             (pg.markdown.clone(), query.to_string())
         };
-        content = content.trim().to_string();
+        content = dedupe_excerpt(content.trim());
         if content.is_empty() {
             continue;
         }
@@ -3107,7 +3126,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
             Ok(p) => {
                 let base = p.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
-                let (res, page) = source_page(src, &base, &p);
+                let (res, page) = source_page(src, &base, &p, "paste");
                 let mut rp = p.clone();
                 rp.url = "paste".to_string();
                 match render_output(&rp, &res, &page, &[]) {
@@ -3325,7 +3344,7 @@ mod tests {
     #[test]
     fn paste_markdown_source_page() {
         let params = FetchParams::default();
-        let (res, page) = source_page("# Title\n\nBody text.\n\n## Data\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", "https://local.invalid/", &params);
+        let (res, page) = source_page("# Title\n\nBody text.\n\n## Data\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", "https://local.invalid/", &params, "paste");
         assert_eq!(res.status, 200);
         assert!(page.markdown.contains("Body text."));
         assert_eq!(page.outline.len(), 2);
@@ -3354,7 +3373,7 @@ mod tests {
     #[test]
     fn min_json_shape() {
         let params = FetchParams { format: "json".into(), min: true, ..Default::default() };
-        let (res, page) = source_page("<html><head><title>Tt</title></head><body><article><h1>Tt</h1><p>Body text</p><p><a href=\"https://example.com/x\">x</a></p></article></body></html>", "https://example.com/", &params);
+        let (res, page) = source_page("<html><head><title>Tt</title></head><body><article><h1>Tt</h1><p>Body text</p><p><a href=\"https://example.com/x\">x</a></p></article></body></html>", "https://example.com/", &params, "https://example.com/");
         let out = render_output(&params, &res, &page, &[]).unwrap();
         assert!(out.starts_with("{\"v\":2"), "out={}", out);
         assert!(out.contains("\"li\":[[\"L1\",\"https://example.com/x\"]]"), "out={}", out);
@@ -3379,7 +3398,7 @@ mod tests {
     #[test]
     fn paste_html_source_page_extracts() {
         let params = FetchParams::default();
-        let (res, page) = source_page("<html><head><title>T</title></head><body><nav><a href=\"/x\">nav</a></nav><article><h1>Head</h1><p>Real content here.</p></article></body></html>", "https://example.com/", &params);
+        let (res, page) = source_page("<html><head><title>T</title></head><body><nav><a href=\"/x\">nav</a></nav><article><h1>Head</h1><p>Real content here.</p></article></body></html>", "https://example.com/", &params, "https://example.com/");
         assert_eq!(res.status, 200);
         assert!(page.markdown.contains("Real content here."));
     }
@@ -3509,5 +3528,29 @@ mod tests5 {
         assert!(ascii >= 8 && ascii <= 16, "ascii={}", ascii);
         let cjk = est_tokens("机器学习是人工智能的一个分支，它研究如何让计算机从数据中学习");
         assert!(cjk >= 28, "cjk={} (expect ~1 tok/char)", cjk);
+    }
+}
+
+#[cfg(test)]
+mod tests6 {
+    use super::*;
+
+    #[test]
+    fn source_dedupe_repeated_paragraph() {
+        let para = "This crate provides an attribute macro for deriving traits automatically.";
+        let md = format!("# T\n{}\n{} middle unique words here\n{}", para, para, para);
+        let pages = vec![SourcePage { title: "A".into(), url: "https://a/".into(), markdown: md }];
+        let items = build_sources("attribute macro", pages, 800);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content.lines().filter(|l| *l == para).count(), 1);
+    }
+
+    #[test]
+    fn paste_final_url_is_honest() {
+        let params = FetchParams::default();
+        let (res, _) = source_page("# Hi\n\nbody text here", "https://local.invalid/", &params, "paste");
+        assert_eq!(res.final_url, "paste");
+        let (res2, _) = source_page("<html><body><p>x</p></body></html>", "https://ex.com/", &params, "https://ex.com/");
+        assert_eq!(res2.final_url, "https://ex.com/");
     }
 }

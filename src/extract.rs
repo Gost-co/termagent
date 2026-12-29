@@ -205,6 +205,29 @@ impl<'a> Renderer<'a> {
         false
     }
 
+    fn is_image_file_url(url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp"].iter().any(|e| path.ends_with(e))
+    }
+
+    fn subtree_has_img(doc: &Document, root: usize) -> bool {
+        let mut stack = vec![root];
+        let mut guard = 0usize;
+        while let Some(id) = stack.pop() {
+            if &*doc.nodes[id].tag == "img" {
+                return true;
+            }
+            for &c in &doc.nodes[id].children {
+                stack.push(c);
+            }
+            guard += 1;
+            if guard > 5000 {
+                break;
+            }
+        }
+        false
+    }
+
     fn link_ref(&mut self, url: &str, text: &str) -> String {
         if let Some(id) = self.link_ids.get(url) {
             return id.clone();
@@ -284,6 +307,14 @@ impl<'a> Renderer<'a> {
                     return;
                 }
                 let url = resolve_url(&self.base, href);
+                if Self::is_image_file_url(&url) && Self::subtree_has_img(self.doc, id) && (text.is_empty() || text.chars().count() > 80) {
+                    // Logo/file image anchor with long alt text: keep the
+                    // words as prose, keep the file out of the link table.
+                    if !text.is_empty() {
+                        cur.push_str(&text);
+                    }
+                    return;
+                }
                 if text.is_empty() {
                     if self.opts.inline_links {
                         cur.push_str(&format!("<{}>", url));
@@ -1147,6 +1178,76 @@ fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &
     })
 }
 
+/// The chosen main subtree plus adjacent *prose* siblings (paragraphs,
+/// headings, lists, quotes) under the same parent. Fixes a real blind
+/// spot: a strong <article> main used to silently drop a trailing or
+/// leading "<p><a>More information...</a></p>" (the classic example.com
+/// shape) because it sits outside the chosen subtree. Container/chrome
+/// siblings (div/nav/footer/...) stop the expansion.
+fn expand_main_roots(doc: &Document, main_id: usize, body: usize) -> Vec<usize> {
+    if main_id == body {
+        return vec![main_id];
+    }
+    let mut parent: Vec<usize> = vec![usize::MAX; doc.nodes.len()];
+    for (id, node) in doc.nodes.iter().enumerate() {
+        for &c in &node.children {
+            parent[c] = id;
+        }
+    }
+    let par = parent[main_id];
+    if par == usize::MAX {
+        return vec![main_id];
+    }
+    let sibs = &doc.nodes[par].children;
+    let pos = match sibs.iter().position(|&c| c == main_id) {
+        Some(i) => i,
+        None => return vec![main_id],
+    };
+    // 0 = formatting whitespace (step over), 1 = prose sibling (include),
+    // 2 = anything else (stop the expansion on this side).
+    let prose_kind = |id: usize| -> u8 {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if tag == "#text" {
+            if node.text.trim().is_empty() {
+                0
+            } else {
+                1
+            }
+        } else if matches!(tag, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote" | "pre" | "dl" | "figure") {
+            1
+        } else {
+            2
+        }
+    };
+    let mut roots: Vec<usize> = Vec::new();
+    let mut before: Vec<usize> = Vec::new();
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        match prose_kind(sibs[i]) {
+            0 => continue,
+            1 => before.push(sibs[i]),
+            _ => break,
+        }
+    }
+    before.reverse();
+    roots.extend(before);
+    roots.push(main_id);
+    let mut j = pos + 1;
+    while j < sibs.len() {
+        match prose_kind(sibs[j]) {
+            0 => j += 1,
+            1 => {
+                roots.push(sibs[j]);
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    roots
+}
+
 pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     let base = match &doc.base_href {
         Some(b) => resolve_url(final_url, b),
@@ -1168,7 +1269,9 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     };
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
-    r.render(main_id, &mut lines, &mut cur, 0);
+    for root in expand_main_roots(doc, main_id, body) {
+        r.render(root, &mut lines, &mut cur, 0);
+    }
     Renderer::flush(&mut cur, &mut lines);
 
     // drop boilerplate repeated lines (keep first two occurrences)
@@ -1570,33 +1673,77 @@ pub fn table_lines(md: &str) -> String {
 }
 
 /// Find excerpts around query matches. Returns (text, total_match_count).
+fn emit_excerpt_blocks(lines: &[&str], matches: &[(usize, bool)], cap: usize) -> String {
+    let mut out = String::new();
+    let mut emitted: HashSet<usize> = HashSet::new();
+    let mut shown = 0usize;
+    for &(i, is_match) in matches {
+        if shown >= cap {
+            break;
+        }
+        let start = i.saturating_sub(1);
+        let end = (i + 2).min(lines.len());
+        let fresh: Vec<usize> = (start..end).filter(|k| !emitted.contains(k)).collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n---\n");
+        }
+        for k in fresh {
+            emitted.insert(k);
+            let mark = if k == i && is_match { ">>" } else { "  " };
+            out.push_str(&format!("{} {}: {}\n", mark, k + 1, lines[k]));
+        }
+        shown += 1;
+    }
+    out
+}
+
+/// In-page find. Exact-phrase matching first (the documented behavior);
+/// when the phrase never occurs, multi-word queries fall back to
+/// term-AND matching (lines containing every term, then all-but-one),
+/// ranked by coverage. Context lines are emitted once across blocks.
 pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
-    let q = query.to_ascii_lowercase();
-    if q.trim().is_empty() {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
         return ("(empty query — nothing to find)".to_string(), 0);
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut out = String::new();
-    let mut count = 0usize;
-    let mut shown = 0usize;
-    for (i, line) in lines.iter().enumerate() {
-        if contains_ci_ascii(line, &q) {
-            count += 1;
-            if shown < 30 {
-                shown += 1;
-                if !out.is_empty() {
-                    out.push_str("\n---\n");
-                }
-                let start = i.saturating_sub(1);
-                let end = (i + 2).min(lines.len());
-                for k in start..end {
-                    let mark = if k == i { ">>" } else { "  " };
-                    out.push_str(&format!("{} {}: {}\n", mark, k + 1, lines[k]));
-                }
-            }
-        }
+    let phrase: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| contains_ci_ascii(l, &q))
+        .map(|(i, _)| i)
+        .collect();
+    if !phrase.is_empty() {
+        let m: Vec<(usize, bool)> = phrase.iter().map(|&i| (i, true)).collect();
+        return (emit_excerpt_blocks(&lines, &m, 30), phrase.len());
     }
-    (out, count)
+    let terms: Vec<String> = q.split_whitespace().map(|w| w.to_string()).collect();
+    if terms.len() < 2 {
+        return (String::new(), 0);
+    }
+    let score: Vec<usize> = lines
+        .iter()
+        .map(|l| terms.iter().filter(|tm| contains_ci_ascii(l, tm)).count())
+        .collect();
+    let full = terms.len();
+    let mut threshold = full;
+    let mut cands: Vec<usize> = score.iter().enumerate().filter(|(_, &s)| s >= threshold).map(|(i, _)| i).collect();
+    if cands.is_empty() {
+        threshold = full - 1;
+        cands = score.iter().enumerate().filter(|(_, &s)| s >= threshold).map(|(i, _)| i).collect();
+    }
+    if cands.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut ranked = cands.clone();
+    ranked.sort_by_key(|&i| std::cmp::Reverse(score[i]));
+    ranked.truncate(30);
+    ranked.sort_unstable();
+    let m: Vec<(usize, bool)> = ranked.iter().map(|&i| (i, score[i] >= full)).collect();
+    (emit_excerpt_blocks(&lines, &m, 30), cands.len())
 }
 
 #[cfg(test)]
@@ -1768,5 +1915,68 @@ mod tests3 {
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(!page.controls.is_empty(), "controls empty");
         assert_eq!(page.controls[0].enctype, "multipart/form-data");
+    }
+}
+
+#[cfg(test)]
+mod tests4 {
+    use super::*;
+
+    #[test]
+    fn example_classic_keeps_trailing_link_para() {
+        // Regression: the classic example.com shape must keep its final
+        // link-only paragraph and the link itself.
+        let html = "<!doctype html><html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents. You may use it as:</p><ul><li>A domain name or URL</li><li>An email address</li><li>As a nameserver name</li></ul><p>No permission is required to use this domain in example code. Permitted uses:</p><ul><li>Domain names in documentation and code</li></ul><p><a href=\"https://www.iana.org/domains/example\">More information...</a></p></div></body></html>";
+        let doc = crate::html::parse(html);
+        let page = extract(&doc, "https://example.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("More information... [L1]"), "md={}", page.markdown);
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].url, "https://www.iana.org/domains/example");
+    }
+
+    #[test]
+    fn sibling_prose_around_article_kept_chrome_dropped() {
+        let para = "Real article body text with enough words to win the main-content scoring round decisively here. ";
+        let html = format!("<html>\n<head><title>T</title></head>\n<body>\n<p>Intro paragraph before the article that matters.</p>\n<article><h1>Head</h1>\n<p>{0}{0}{0}</p>\n<p>{0}{0}</p>\n</article>\n<p><a href=\"https://www.iana.org/domains/example\">More information...</a></p>\n<div class=\"sidebar\">SIDEBARNOISELINK <a href=\"https://sidebar.example/x\">side</a></div>\n</body></html>", para);
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("Intro paragraph before"), "md={}", page.markdown);
+        assert!(page.markdown.contains("More information..."), "md={}", page.markdown);
+        assert!(!page.markdown.contains("SIDEBARNOISELINK"), "md={}", page.markdown);
+    }
+
+    #[test]
+    fn logo_image_link_filtered_from_link_table() {
+        let long_alt = "A very long descriptive alt text for the site logo image that describes the branding in great detail here";
+        let html = format!("<html><head><title>T</title></head><body><article><h1>Head</h1><p>Body text with a <a href=\"/wiki/File:Logo.svg\"><img alt=\"{}\">inline logo</a> and a <a href=\"/img/chart.png\"><img alt=\"Chart\">Chart image</a> plus <a href=\"https://ex.com/real\">real link</a>.</p></article></body></html>", long_alt);
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/wiki/", &ExtractOpts::default());
+        for l in &page.links {
+            assert!(!l.url.ends_with("Logo.svg"), "logo leaked into links: {:?}", l.url);
+        }
+        assert!(page.links.iter().any(|l| l.url.contains("chart.png")), "short-alt image link should stay: {:?}", page.links);
+        assert!(page.links.iter().any(|l| l.url.contains("ex.com/real")), "real link missing");
+    }
+
+    #[test]
+    fn find_excerpts_phrase_then_term_and() {
+        let text = "ownership of data matters here\nborrowing rules are strict indeed\nownership and borrowing both matter in this line\nfiller line without query terms today";
+        let (out, n) = find_excerpts(text, "ownership borrowing");
+        assert!(n >= 1, "n={} out={}", n, out);
+        assert!(out.contains("ownership and borrowing"), "out={}", out);
+        let (out2, n2) = find_excerpts(text, "borrowing rules");
+        assert_eq!(n2, 1);
+        assert!(out2.contains("borrowing rules are strict"), "out2={}", out2);
+        let (_, n3) = find_excerpts(text, "nonexistentterm");
+        assert_eq!(n3, 0);
+    }
+
+    #[test]
+    fn find_excerpts_no_duplicate_context_lines() {
+        let text = "alpha start line\nneedle one is here\nmiddle needle two\nomega end line";
+        let (out, n) = find_excerpts(text, "needle");
+        assert_eq!(n, 2);
+        assert_eq!(out.matches("needle one is here").count(), 1, "out={}", out);
+        assert_eq!(out.matches("middle needle two").count(), 1, "out={}", out);
     }
 }
