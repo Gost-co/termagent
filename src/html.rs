@@ -22,12 +22,7 @@ pub struct Node {
 
 impl Node {
     fn blank(tag: Rc<str>) -> Self {
-        Node {
-            tag,
-            attrs: Vec::new(),
-            children: Vec::new(),
-            text: String::new(),
-        }
+        Node { tag, attrs: Vec::new(), children: Vec::new(), text: String::new() }
     }
 }
 
@@ -49,11 +44,7 @@ pub struct Document {
 
 impl Document {
     pub fn attr(&self, node: usize, name: &str) -> Option<&str> {
-        self.nodes[node]
-            .attrs
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+        self.nodes[node].attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
     pub fn has_attr(&self, node: usize, name: &str) -> bool {
         self.nodes[node].attrs.iter().any(|(k, _)| k == name)
@@ -85,70 +76,20 @@ impl Document {
 pub fn is_void(tag: &str) -> bool {
     matches!(
         tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
     )
 }
 
 pub fn is_raw_text(tag: &str) -> bool {
-    matches!(
-        tag,
-        "script"
-            | "style"
-            | "textarea"
-            | "title"
-            | "xmp"
-            | "iframe"
-            | "noembed"
-            | "noframes"
-            | "noscript"
-    )
+    matches!(tag, "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript")
 }
 
 fn is_block_starter(tag: &str) -> bool {
     matches!(
         tag,
-        "address"
-            | "article"
-            | "aside"
-            | "blockquote"
-            | "details"
-            | "div"
-            | "dl"
-            | "fieldset"
-            | "figcaption"
-            | "figure"
-            | "footer"
-            | "form"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "hr"
-            | "li"
-            | "main"
-            | "nav"
-            | "ol"
-            | "p"
-            | "pre"
-            | "section"
-            | "table"
-            | "ul"
+        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figcaption" | "figure"
+            | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "nav" | "ol"
+            | "p" | "pre" | "section" | "table" | "ul"
     )
 }
 
@@ -163,9 +104,7 @@ fn auto_closes(open: &str, new_tag: &str) -> bool {
         "optgroup" => new_tag == "optgroup",
         "dt" | "dd" => matches!(new_tag, "dt" | "dd"),
         "head" => new_tag == "body",
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            matches!(new_tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => matches!(new_tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6"),
         "button" => new_tag == "button",
         "a" => new_tag == "a",
         _ => false,
@@ -220,15 +159,7 @@ pub fn parse(html: &str) -> Document {
                         Some(p) => {
                             let text = html[i + 9..i + 9 + p].to_string();
                             let parent = *stack.last().unwrap();
-                            let id = add_node(
-                                &mut doc,
-                                Node {
-                                    tag: text_tag.clone(),
-                                    attrs: Vec::new(),
-                                    children: Vec::new(),
-                                    text,
-                                },
-                            );
+                            let id = add_node(&mut doc, Node { tag: text_tag.clone(), attrs: Vec::new(), children: Vec::new(), text });
                             push_child(&mut doc, parent, id);
                             i += 9 + p + 3;
                         }
@@ -277,9 +208,7 @@ pub fn parse(html: &str) -> Document {
             if next.is_ascii_alphabetic() {
                 let name_start = i + 1;
                 let mut j = name_start;
-                while j < n
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
-                {
+                while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_') {
                     j += 1;
                 }
                 let name_slice = &html[name_start..j];
@@ -314,12 +243,7 @@ pub fn parse(html: &str) -> Document {
                         continue;
                     }
                     let a_start = j;
-                    while j < n
-                        && !bytes[j].is_ascii_whitespace()
-                        && bytes[j] != b'='
-                        && bytes[j] != b'>'
-                        && bytes[j] != b'/'
-                    {
+                    while j < n && !bytes[j].is_ascii_whitespace() && bytes[j] != b'=' && bytes[j] != b'>' && bytes[j] != b'/' {
                         j += 1;
                     }
                     let a_name = html[a_start..j].to_ascii_lowercase();
@@ -384,9 +308,7 @@ pub fn parse(html: &str) -> Document {
                     "meta" => {
                         let nm = doc.attr(id, "name").unwrap_or("").to_ascii_lowercase();
                         let prop = doc.attr(id, "property").unwrap_or("").to_ascii_lowercase();
-                        if (nm == "description" || prop == "og:description")
-                            && doc.meta_description.is_empty()
-                        {
+                        if (nm == "description" || prop == "og:description") && doc.meta_description.is_empty() {
                             if let Some(c) = doc.attr(id, "content") {
                                 doc.meta_description = c.to_string();
                             }
@@ -406,15 +328,7 @@ pub fn parse(html: &str) -> Document {
                             } else {
                                 raw.to_string()
                             };
-                            let tid = add_node(
-                                &mut doc,
-                                Node {
-                                    tag: text_tag.clone(),
-                                    attrs: Vec::new(),
-                                    children: Vec::new(),
-                                    text,
-                                },
-                            );
+                            let tid = add_node(&mut doc, Node { tag: text_tag.clone(), attrs: Vec::new(), children: Vec::new(), text });
                             push_child(&mut doc, id, tid);
                             i += p;
                             // consume the end tag itself
@@ -425,15 +339,7 @@ pub fn parse(html: &str) -> Document {
                         }
                         None => {
                             let text = rest.to_string();
-                            let tid = add_node(
-                                &mut doc,
-                                Node {
-                                    tag: text_tag.clone(),
-                                    attrs: Vec::new(),
-                                    children: Vec::new(),
-                                    text,
-                                },
-                            );
+                            let tid = add_node(&mut doc, Node { tag: text_tag.clone(), attrs: Vec::new(), children: Vec::new(), text });
                             push_child(&mut doc, id, tid);
                             i = n;
                         }
@@ -463,15 +369,7 @@ pub fn parse(html: &str) -> Document {
             let text = decode_entities(raw);
             if !text.is_empty() {
                 let parent = *stack.last().unwrap();
-                let id = add_node(
-                    &mut doc,
-                    Node {
-                        tag: text_tag.clone(),
-                        attrs: Vec::new(),
-                        children: Vec::new(),
-                        text,
-                    },
-                );
+                let id = add_node(&mut doc, Node { tag: text_tag.clone(), attrs: Vec::new(), children: Vec::new(), text });
                 push_child(&mut doc, parent, id);
             }
         }
@@ -513,10 +411,7 @@ fn find_raw_close(hay: &str, tag_lower: &str) -> Option<usize> {
         let name_end = name_start + tb.len();
         if name_end <= hb.len() && hb[name_start..name_end].eq_ignore_ascii_case(tb) {
             let boundary_ok = name_end >= hb.len()
-                || matches!(
-                    hb[name_end],
-                    b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>'
-                );
+                || matches!(hb[name_end], b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>');
             if boundary_ok {
                 return Some(i);
             }

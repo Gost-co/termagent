@@ -21,11 +21,7 @@ pub fn run(params: &FetchParams) -> i32 {
     }
 }
 
-pub fn run_with_agent(
-    agent: &ureq::Agent,
-    params: &FetchParams,
-    start_url: &str,
-) -> Option<(FetchResult, Page, String)> {
+pub fn run_with_agent(agent: &ureq::Agent, params: &FetchParams, start_url: &str) -> Option<(FetchResult, Page, String)> {
     // The TUI highlights [L#] refs, so links must be in ref form here.
     let mut owned_params = params.clone();
     owned_params.inline_links = false;
@@ -58,10 +54,7 @@ pub fn run_with_agent(
         history: Vec::new(),
         hist_pos: 0,
         current: None,
-        lines: vec![DLine {
-            text: "(nothing loaded — press o to open a URL, ? for help)".to_string(),
-            code: false,
-        }],
+        lines: vec![DLine { text: "(nothing loaded — press o to open a URL, ? for help)".to_string(), code: false }],
         width: 0,
         scroll: 0,
         refs: Vec::new(),
@@ -160,11 +153,7 @@ fn read_byte() -> Option<u8> {
 #[cfg(unix)]
 fn poll_readable(ms: i32) -> bool {
     unsafe {
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
         libc::poll(&mut pfd, 1, ms) > 0 && (pfd.revents & libc::POLLIN) != 0
     }
 }
@@ -275,10 +264,7 @@ fn read_key() -> Option<Key> {
                     bytes.push(cb);
                 }
             }
-            match std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|s| s.chars().next())
-            {
+            match std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
                 Some(c) => Key::Char(c),
                 None => Key::Unknown,
             }
@@ -318,24 +304,15 @@ fn wrap_markdown(md: &str, width: usize) -> Vec<DLine> {
     for line in md.lines() {
         if line.starts_with("```") {
             in_fence = !in_fence;
-            out.push(DLine {
-                text: truncate_disp(line, width),
-                code: false,
-            });
+            out.push(DLine { text: truncate_disp(line, width), code: false });
             continue;
         }
         if in_fence || line.starts_with('|') {
-            out.push(DLine {
-                text: truncate_disp(line, width),
-                code: in_fence,
-            });
+            out.push(DLine { text: truncate_disp(line, width), code: in_fence });
             continue;
         }
         if line.trim().is_empty() {
-            out.push(DLine {
-                text: String::new(),
-                code: false,
-            });
+            out.push(DLine { text: String::new(), code: false });
             continue;
         }
         let indent_len = line.chars().take_while(|c| *c == ' ').count();
@@ -348,11 +325,7 @@ fn wrap_markdown(md: &str, width: usize) -> Vec<DLine> {
             while rest.chars().count() > avail {
                 let cut: String = rest.chars().take(avail).collect();
                 tokens.push(cut);
-                let byte_idx = rest
-                    .char_indices()
-                    .nth(avail)
-                    .map(|(i, _)| i)
-                    .unwrap_or(rest.len());
+                let byte_idx = rest.char_indices().nth(avail).map(|(i, _)| i).unwrap_or(rest.len());
                 rest = &rest[byte_idx..];
             }
             if !rest.is_empty() {
@@ -360,10 +333,7 @@ fn wrap_markdown(md: &str, width: usize) -> Vec<DLine> {
             }
         }
         if tokens.is_empty() {
-            out.push(DLine {
-                text: String::new(),
-                code: false,
-            });
+            out.push(DLine { text: String::new(), code: false });
             continue;
         }
         let mut cur = indent.clone();
@@ -371,10 +341,7 @@ fn wrap_markdown(md: &str, width: usize) -> Vec<DLine> {
         for tok in tokens {
             let tl = disp_len(&tok);
             if cur_len > indent_len && cur_len + 1 + tl > width {
-                out.push(DLine {
-                    text: cur.clone(),
-                    code: false,
-                });
+                out.push(DLine { text: cur.clone(), code: false });
                 cur = indent.clone();
                 cur_len = indent_len;
                 cur.push_str(&tok);
@@ -388,16 +355,10 @@ fn wrap_markdown(md: &str, width: usize) -> Vec<DLine> {
                 cur_len += tl;
             }
         }
-        out.push(DLine {
-            text: cur,
-            code: false,
-        });
+        out.push(DLine { text: cur, code: false });
     }
     if out.is_empty() {
-        out.push(DLine {
-            text: String::new(),
-            code: false,
-        });
+        out.push(DLine { text: String::new(), code: false });
     }
     out
 }
@@ -465,7 +426,7 @@ fn term_size() -> (usize, usize) {
     (80, 24)
 }
 
-impl Tui<'_> {
+impl<'a> Tui<'a> {
     fn viewport_rows(&self) -> usize {
         term_size().1.saturating_sub(2).max(1)
     }
@@ -516,11 +477,7 @@ impl Tui<'_> {
                 }
                 let tok = crate::util::est_tokens(&page.markdown);
                 let raw = crate::util::est_tokens(&res.body);
-                let saved = if raw > tok && raw > 0 {
-                    100 * (raw - tok) / raw
-                } else {
-                    0
-                };
+                let saved = if raw > tok && raw > 0 { 100 * (raw - tok) / raw } else { 0 };
                 self.stats = format!("~{} tok · -{}%", tok, saved);
                 self.current = Some((res, page, key));
                 self.scroll = 0;
@@ -579,15 +536,9 @@ impl Tui<'_> {
             return;
         }
         let now = std::time::Instant::now();
-        let again = self
-            .last_click
-            .map(|(l, tm)| l == line_idx && tm.elapsed() < std::time::Duration::from_millis(400))
-            .unwrap_or(false);
+        let again = self.last_click.map(|(l, tm)| l == line_idx && tm.elapsed() < std::time::Duration::from_millis(400)).unwrap_or(false);
         self.last_click = Some((line_idx, now));
-        let found = self
-            .refs
-            .iter()
-            .position(|l| self.lines[line_idx].text.contains(&format!("[{}]", l.id)));
+        let found = self.refs.iter().position(|l| self.lines[line_idx].text.contains(&format!("[{}]", l.id)));
         match found {
             Some(i) => {
                 self.selected = i;
@@ -643,8 +594,7 @@ impl Tui<'_> {
     }
 
     fn render_line(&self, line: &DLine, selected_id: &str, query_lower: &str) -> String {
-        let is_match =
-            !query_lower.is_empty() && crate::util::contains_ci_ascii(&line.text, query_lower);
+        let is_match = !query_lower.is_empty() && crate::util::contains_ci_ascii(&line.text, query_lower);
         let base: &str = if is_match {
             "\x1b[1;33m"
         } else if line.code {
@@ -694,21 +644,13 @@ impl Tui<'_> {
         let (w, h) = term_size();
         let rows = self.viewport_rows();
         let query_lower = self.query.to_ascii_lowercase();
-        let selected_id: &str = self
-            .refs
-            .get(self.selected)
-            .map(|r| r.id.as_str())
-            .unwrap_or("");
+        let selected_id: &str = self.refs.get(self.selected).map(|r| r.id.as_str()).unwrap_or("");
         let mut frame = String::with_capacity(4096);
 
         // header (row 1, reversed)
         let header_text = match &self.current {
             Some((res, page, _)) => {
-                let title = if page.title.is_empty() {
-                    res.final_url.clone()
-                } else {
-                    page.title.clone()
-                };
+                let title = if page.title.is_empty() { res.final_url.clone() } else { page.title.clone() };
                 format!("{}  —  {}", title, res.final_url)
             }
             None => "termagent".to_string(),
@@ -757,11 +699,7 @@ impl Tui<'_> {
                 }
             }
         };
-        frame.push_str(&format!(
-            "\x1b[{};1H\x1b[2K\x1b[2m{}\x1b[0m",
-            h,
-            truncate_disp(&footer_text, w)
-        ));
+        frame.push_str(&format!("\x1b[{};1H\x1b[2K\x1b[2m{}\x1b[0m", h, truncate_disp(&footer_text, w)));
 
         let _ = out.write_all(frame.as_bytes());
         let _ = out.flush();
@@ -783,8 +721,7 @@ impl Tui<'_> {
                         if self.mode == Mode::Search {
                             self.query = self.input.clone();
                             self.find_matches();
-                            self.status =
-                                format!("{} match(es) for {:?}", self.matches.len(), self.query);
+                            self.status = format!("{} match(es) for {:?}", self.matches.len(), self.query);
                         } else {
                             let u = self.input.clone();
                             if !u.trim().is_empty() {
@@ -818,11 +755,7 @@ impl Tui<'_> {
                     Key::Char(' ') | Key::PageDown => self.scroll += self.viewport_rows(),
                     Key::PageUp => self.scroll = self.scroll.saturating_sub(self.viewport_rows()),
                     Key::Char('d') => self.scroll += (self.viewport_rows() / 2).max(1),
-                    Key::Char('u') => {
-                        self.scroll = self
-                            .scroll
-                            .saturating_sub((self.viewport_rows() / 2).max(1))
-                    }
+                    Key::Char('u') => self.scroll = self.scroll.saturating_sub((self.viewport_rows() / 2).max(1)),
                     Key::Char('g') | Key::Home => self.scroll = 0,
                     Key::Char('G') | Key::End => self.scroll = usize::MAX / 2,
                     Key::Tab => self.cycle_link(1),
@@ -844,22 +777,13 @@ impl Tui<'_> {
                             let mut target = link.url.clone();
                             // Local-file page: links were resolved against the
                             // fake base; map them back to sibling files.
-                            let cur_is_local = self
-                                .current
-                                .as_ref()
-                                .map(|(_, _, k)| !k.contains("://"))
-                                .unwrap_or(false);
+                            let cur_is_local = self.current.as_ref().map(|(_, _, k)| !k.contains("://")).unwrap_or(false);
                             if cur_is_local {
-                                if let Some(rel) = target
-                                    .strip_prefix("https://local.invalid")
-                                    .map(|s| s.trim_start_matches('/').to_string())
-                                {
+                                if let Some(rel) = target.strip_prefix("https://local.invalid").map(|s| s.trim_start_matches('/').to_string()) {
                                     let cur_key = self.current.as_ref().unwrap().2.clone();
                                     if rel.is_empty() {
                                         target = cur_key;
-                                    } else if let Some(parent) =
-                                        std::path::Path::new(&cur_key).parent()
-                                    {
+                                    } else if let Some(parent) = std::path::Path::new(&cur_key).parent() {
                                         target = parent.join(&rel).to_string_lossy().into_owned();
                                     }
                                 }
@@ -884,11 +808,7 @@ impl Tui<'_> {
                     Key::Char('N') => self.jump_match(-1),
                     Key::Char('o') => {
                         self.mode = Mode::Open;
-                        self.input = self
-                            .current
-                            .as_ref()
-                            .map(|(_, _, u)| u.clone())
-                            .unwrap_or_default();
+                        self.input = self.current.as_ref().map(|(_, _, u)| u.clone()).unwrap_or_default();
                     }
                     Key::Char('?') => {
                         self.show_help = !self.show_help;

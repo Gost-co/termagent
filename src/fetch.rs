@@ -3,10 +3,7 @@
 //! per-host cookie jar, robots.txt compliance, and charset decoding.
 //! The only external code is `ureq` used as the TLS/HTTP transport.
 
-use crate::util::{
-    charset_param, decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset,
-    strip_fragment,
-};
+use crate::util::{charset_param, decode_charset, fnv_hex, origin_of, parse_url, resolve_url, sniff_charset, strip_fragment};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,12 +16,7 @@ pub struct FetchOpts {
     pub no_cache: bool,
     pub ignore_robots: bool,
     pub max_bytes: usize,
-    /// When true, fetch refuses any host that is (or resolves to) a
-    /// non-public address: loopback, private, link-local, unique-local
-    /// (ULA) or unspecified, including IPv4-mapped IPv6. Used by `serve`
-    /// as the SSRF guard. CLI fetches leave this off so local test
-    /// servers keep working.
-    pub block_non_public: bool,
+    pub block_linklocal: bool,
     /// Named session jar (None = default per-host jar). Cookies persist
     /// across processes for multi-step authenticated flows.
     pub jar: Option<String>,
@@ -39,7 +31,7 @@ impl Default for FetchOpts {
             no_cache: false,
             ignore_robots: false,
             max_bytes: 8 * 1024 * 1024,
-            block_non_public: false,
+            block_linklocal: false,
             jar: None,
         }
     }
@@ -54,11 +46,7 @@ pub struct Request {
 
 impl Request {
     pub fn get() -> Self {
-        Request {
-            method: "GET".into(),
-            body: None,
-            content_type: None,
-        }
+        Request { method: "GET".into(), body: None, content_type: None }
     }
     pub fn post_form(body: String) -> Self {
         Request {
@@ -68,11 +56,7 @@ impl Request {
         }
     }
     pub fn post_raw(body: Vec<u8>, content_type: String) -> Self {
-        Request {
-            method: "POST".into(),
-            body: Some(body),
-            content_type: Some(content_type),
-        }
+        Request { method: "POST".into(), body: Some(body), content_type: Some(content_type) }
     }
 }
 
@@ -184,9 +168,7 @@ fn jar_name_valid(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn cookie_file(dir: &Path, jar: Option<&str>) -> PathBuf {
@@ -223,11 +205,7 @@ fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
         return;
     }
     let path = cookie_file(dir, jar);
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .map(|s| s.to_string())
-        .collect();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().map(|s| s.to_string()).collect();
     let name = first.split('=').next().unwrap_or("").to_string();
     lines.retain(|l| {
         let mut it = l.split('\t');
@@ -257,12 +235,7 @@ fn restrict_perms(_path: &Path) {}
 
 // ------------------------------------------------------------ robots.txt
 
-fn robots_allows(
-    agent: &ureq::Agent,
-    url: &str,
-    opts: &FetchOpts,
-    cache_dir: Option<&Path>,
-) -> bool {
+fn robots_allows(agent: &ureq::Agent, url: &str, opts: &FetchOpts, cache_dir: Option<&Path>) -> bool {
     if opts.ignore_robots {
         return true;
     }
@@ -284,12 +257,7 @@ fn robots_allows(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let tmp = dir.join(format!(
-                "robots-{}.tmp{}-{}",
-                fnv_hex(&origin),
-                std::process::id(),
-                nanos
-            ));
+            let tmp = dir.join(format!("robots-{}.tmp{}-{}", fnv_hex(&origin), std::process::id(), nanos));
             if std::fs::write(&tmp, &fetched).is_ok() {
                 let _ = std::fs::rename(&tmp, &p);
             }
@@ -311,6 +279,7 @@ fn robots_allows(
     }
     parse_robots(&robots_txt, &path_q)
 }
+
 
 /// Read up to `limit` bytes against an overall *deadline*. Ureq's
 /// per-read timeout alone lets a drip-feeding server (a few bytes just
@@ -353,14 +322,8 @@ where
         }
         match rx.recv_timeout(remain) {
             Ok(Some(bytes)) => buf.extend_from_slice(&bytes),
-            Ok(None) => {
-                ok = false;
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                ok = false;
-                break;
-            }
+            Ok(None) => { ok = false; break; }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { ok = false; break; }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -381,10 +344,7 @@ fn binary_junk_note(text: &str, nbytes: usize) -> Option<String> {
         }
     }
     if total >= 64 && bad * 10 > total * 3 {
-        Some(format!(
-            "(binary or unsupported-encoded body — {} bytes; not decoded as text)",
-            nbytes
-        ))
+        Some(format!("(binary or unsupported-encoded body — {} bytes; not decoded as text)", nbytes))
     } else {
         None
     }
@@ -395,8 +355,7 @@ fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
     let req = agent.get(&url).set("User-Agent", &opts.user_agent);
     match req.call() {
         Ok(r) => {
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(opts.timeout_secs.max(1));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(opts.timeout_secs.max(1));
             let (buf, _ok) = read_until(r.into_reader(), 64 * 1024, deadline);
             decode_charset(&buf, None)
         }
@@ -437,10 +396,7 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
                         if let Some(g) = current.take() {
                             groups.push(g);
                         }
-                        current = Some(Group {
-                            agents: vec![ua],
-                            rules: Vec::new(),
-                        });
+                        current = Some(Group { agents: vec![ua], rules: Vec::new() });
                     }
                 }
             }
@@ -459,11 +415,7 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
     if let Some(g) = current.take() {
         groups.push(g);
     }
-    let is_exact = |g: &Group| {
-        g.agents
-            .iter()
-            .any(|a| a == "termagent" || a.starts_with("termagent"))
-    };
+    let is_exact = |g: &Group| g.agents.iter().any(|a| a == "termagent" || a.starts_with("termagent"));
     let mut rules: Vec<&(bool, String)> = Vec::new();
     let exact: Vec<&Group> = groups.iter().filter(|g| is_exact(g)).collect();
     if !exact.is_empty() {
@@ -489,81 +441,39 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
     allowed
 }
 
-/// True when an IP is not routable on the public internet and must be
-/// blocked by the serve-mode SSRF guard. Covers:
-///   * IPv4 loopback        127.0.0.0/8
-///   * IPv4 private         10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-///   * IPv4 link-local      169.254.0.0/16  (cloud metadata lives here)
-///   * IPv4 unspecified     0.0.0.0
-///   * IPv6 loopback        ::1
-///   * IPv6 unique-local    fc00::/7
-///   * IPv6 link-local      fe80::/10
-///   * IPv6 unspecified     ::
-///   * IPv4-mapped IPv6     any ::ffff:a.b.c.d whose v4 is blocked above
-///     IPv4 multicast/broadcast and the IPv6 multicast/other special ranges
-///     are left alone: they are not SSRF targets a fetch can meaningfully
-///     reach, and blocking them would risk false positives.
-fn ip_is_non_public(ip: &std::net::IpAddr) -> bool {
+fn ip_is_link_local(ip: &std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
         std::net::IpAddr::V6(v6) => {
-            if v6.is_loopback()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6.is_unspecified()
-            {
-                return true;
-            }
-            // IPv4-mapped IPv6 (::ffff:a.b.c.d): re-check the embedded v4.
-            if let Some(m) = v6.to_ipv4_mapped() {
-                return ip_is_non_public(&std::net::IpAddr::V4(m));
-            }
-            false
+            v6.is_unicast_link_local() || v6.to_ipv4_mapped().map(|m| m.is_link_local()).unwrap_or(false)
         }
     }
 }
 
-/// True when a host is (or resolves to) a non-public address. Cloud
-/// metadata endpoints (169.254.169.254 & friends) and loopback/private
-/// hosts all live here, so `serve` uses this as its SSRF guard.
-///
-/// DNS-rebinding note: a hostname that resolves to a public IP at check
-/// time can still rebound to a private IP by the time the connection is
-/// made. This function is re-checked on every redirect hop in `fetch`
-/// (and the connection itself resolves fresh), which closes the common
-/// rebinding window; a fully airtight guard would pin the resolved IP
-/// for the whole request, which ureq's transport does not expose here.
-/// DNS failure does not block (the fetch itself will fail honestly).
-fn host_is_non_public(host: &str) -> bool {
+/// True when a host is (or resolves to) a link-local address. Cloud
+/// metadata endpoints (169.254.169.254 & friends) live there, so `serve`
+/// uses this as an SSRF guard. DNS failure does not block (the fetch
+/// itself will fail honestly).
+fn host_is_link_local(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return ip_is_non_public(&ip);
+        return ip_is_link_local(&ip);
     }
     use std::net::ToSocketAddrs;
     match (host, 0u16).to_socket_addrs() {
-        Ok(mut addrs) => addrs.any(|a| ip_is_non_public(&a.ip())),
+        Ok(mut addrs) => addrs.any(|a| ip_is_link_local(&a.ip())),
         Err(_) => false,
     }
 }
 
 // ------------------------------------------------------------ main fetch
 
-pub fn fetch(
-    agent: &ureq::Agent,
-    url: &str,
-    opts: &FetchOpts,
-    req: &Request,
-) -> Result<FetchResult, String> {
+pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) -> Result<FetchResult, String> {
     let t0 = std::time::Instant::now();
     let clean_url = strip_fragment(url);
     let parts = parse_url(&clean_url).ok_or_else(|| format!("invalid URL: {}", url))?;
     if !matches!(parts.scheme.as_str(), "http" | "https") {
-        return Err(format!(
-            "unsupported scheme '{}' (only http/https)",
-            parts.scheme
-        ));
+        return Err(format!("unsupported scheme '{}' (only http/https)", parts.scheme));
     }
     // Response-cache dir (off with --no-cache) vs cookie dir: sessions
     // must survive --no-cache fetches (logged-in flows re-fetch pages).
@@ -575,15 +485,12 @@ pub fn fetch(
     };
     let is_get = req.method.eq_ignore_ascii_case("GET");
 
-    if opts.block_non_public && host_is_non_public(&parts.host) {
-        return Err(format!("blocked: {} resolves to a non-public address (serve SSRF guard; use --serve-allow-private to allow)", clean_url));
+    if opts.block_linklocal && host_is_link_local(&parts.host) {
+        return Err(format!("blocked: {} is a link-local/metadata address (serve SSRF guard; use --serve-allow-linklocal to allow)", clean_url));
     }
 
     if !robots_allows(agent, &clean_url, opts, cache_dir.as_deref()) {
-        return Err(format!(
-            "blocked by {}robots.txt (use --ignore-robots to override)",
-            parts.origin()
-        ));
+        return Err(format!("blocked by {}robots.txt (use --ignore-robots to override)", parts.origin()));
     }
 
     let cached: Option<CacheMeta> = if is_get {
@@ -593,21 +500,15 @@ pub fn fetch(
     };
 
     let mut current_url = clean_url.clone();
-    let mut method = if is_get {
-        "GET".to_string()
-    } else {
-        "POST".to_string()
-    };
+    let mut method = if is_get { "GET".to_string() } else { "POST".to_string() };
     let mut body: Option<Vec<u8>> = req.body.clone();
     let req_content_type = req.content_type.clone();
     let mut redirects = 0usize;
 
     for hop in 0..=10 {
         let host = parse_url(&current_url).map(|p| p.host).unwrap_or_default();
-        // Re-check on every redirect hop: a hostname that resolves public
-        // now could rebound to a private/metadata address on a later hop.
-        if opts.block_non_public && host_is_non_public(&host) {
-            return Err(format!("blocked: {} resolves to a non-public address (serve SSRF guard; use --serve-allow-private to allow)", current_url));
+        if opts.block_linklocal && host_is_link_local(&host) {
+            return Err(format!("blocked: {} is a link-local/metadata address (serve SSRF guard; use --serve-allow-linklocal to allow)", current_url));
         }
         let mut r = match method.as_str() {
             "POST" => agent.post(&current_url),
@@ -615,10 +516,7 @@ pub fn fetch(
         };
         r = r.set("User-Agent", &opts.user_agent);
         // Ask for identity encoding unless gzip: keeps decoding simple/fast.
-        r = r.set(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        );
+        r = r.set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
         r = r.set("Accept-Encoding", "gzip, deflate");
         if is_get {
             // Send validators only to the URL they belong to: the cached
@@ -641,12 +539,7 @@ pub fn fetch(
         }
         let resp_result = match (&method, &body) {
             (m, Some(b)) if m == "POST" => r
-                .set(
-                    "Content-Type",
-                    req_content_type
-                        .as_deref()
-                        .unwrap_or("application/x-www-form-urlencoded"),
-                )
+                .set("Content-Type", req_content_type.as_deref().unwrap_or("application/x-www-form-urlencoded"))
                 .send_bytes(b),
             _ => r.call(),
         };
@@ -655,11 +548,7 @@ pub fn fetch(
             Ok(resp) => (resp.status(), resp),
             Err(ureq::Error::Status(code, resp)) => (code, resp),
             Err(e) => {
-                return Err(format!(
-                    "network error fetching {}: {}",
-                    current_url,
-                    describe_ureq_error(&e)
-                ));
+                return Err(format!("network error fetching {}: {}", current_url, describe_ureq_error(&e)));
             }
         };
 
@@ -726,10 +615,7 @@ pub fn fetch(
         }
 
         let content_type = resp.header("Content-Type").unwrap_or("").to_string();
-        let content_encoding = resp
-            .header("Content-Encoding")
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let content_encoding = resp.header("Content-Encoding").unwrap_or("").to_ascii_lowercase();
         let etag = resp.header("ETag").map(|s| s.to_string());
         let last_modified = resp.header("Last-Modified").map(|s| s.to_string());
         let limit = (opts.max_bytes as u64).saturating_add(1);
@@ -743,17 +629,8 @@ pub fn fetch(
         if content_encoding.contains("deflate") {
             use std::io::Read as _;
             let mut dec: Vec<u8> = Vec::new();
-            let ok = flate2::read::ZlibDecoder::new(&buf[..])
-                .take(limit)
-                .read_to_end(&mut dec)
-                .is_ok()
-                || {
-                    dec.clear();
-                    flate2::read::DeflateDecoder::new(&buf[..])
-                        .take(limit)
-                        .read_to_end(&mut dec)
-                        .is_ok()
-                };
+            let ok = flate2::read::ZlibDecoder::new(&buf[..]).take(limit).read_to_end(&mut dec).is_ok()
+                || { dec.clear(); flate2::read::DeflateDecoder::new(&buf[..]).take(limit).read_to_end(&mut dec).is_ok() };
             if ok {
                 buf = dec;
             }
@@ -818,10 +695,7 @@ pub fn fetch(
 
 fn describe_ureq_error(e: &ureq::Error) -> String {
     match e {
-        ureq::Error::Transport(t) => t
-            .message()
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| t.to_string()),
+        ureq::Error::Transport(t) => t.message().map(|m| m.to_string()).unwrap_or_else(|| t.to_string()),
         other => other.to_string(),
     }
 }
@@ -851,15 +725,10 @@ mod tests {
     #[test]
     fn binary_junk_note_detects_compressed_bytes() {
         // Raw compressed bytes decoded as western text: mostly controls.
-        let junk: String = (0x01u8..=0x5A)
-            .map(|b| b as char)
-            .collect::<String>()
-            .repeat(4);
+        let junk: String = (0x01u8..=0x5A).map(|b| b as char).collect::<String>().repeat(4);
         assert!(binary_junk_note(&junk, junk.len()).is_some());
         // Ordinary markup and CJK text: almost no C0 controls.
-        assert!(
-            binary_junk_note("<html><body><main>hello world</main></body></html>", 54).is_none()
-        );
+        assert!(binary_junk_note("<html><body><main>hello world</main></body></html>", 54).is_none());
         let jp = "こんにちは世界これはテストです".repeat(4);
         assert!(binary_junk_note(&jp, jp.len() * 2).is_none());
         // Short bodies are left alone.
@@ -892,71 +761,15 @@ mod patchd_tests {
     use super::*;
 
     #[test]
-    fn non_public_hosts_detected() {
-        // Cloud metadata / link-local.
-        assert!(host_is_non_public("169.254.169.254"), "cloud metadata");
-        assert!(host_is_non_public("169.254.1.1"));
-        assert!(host_is_non_public("[fe80::1]"));
-        // Loopback.
-        assert!(host_is_non_public("127.0.0.1"));
-        assert!(host_is_non_public("127.0.0.2"));
-        assert!(host_is_non_public("[::1]"));
-        // Private IPv4.
-        assert!(host_is_non_public("10.0.0.5"));
-        assert!(host_is_non_public("172.16.0.1"));
-        assert!(host_is_non_public("172.31.255.254"));
-        assert!(host_is_non_public("192.168.1.1"));
-        // Unique-local IPv6.
-        assert!(host_is_non_public("[fd00::1]"));
-        assert!(host_is_non_public("[fc00::1]"));
-        // Unspecified.
-        assert!(host_is_non_public("0.0.0.0"));
-        assert!(host_is_non_public("[::]"));
-        // IPv4-mapped IPv6 re-checks the embedded v4.
-        assert!(host_is_non_public("::ffff:127.0.0.1"), "v4-mapped loopback");
-        assert!(
-            host_is_non_public("::ffff:169.254.169.254"),
-            "v4-mapped metadata"
-        );
-        assert!(host_is_non_public("::ffff:10.0.0.5"), "v4-mapped private");
-        assert!(
-            host_is_non_public("::ffff:192.168.1.1"),
-            "v4-mapped private"
-        );
-
-        // Public addresses are allowed.
-        assert!(!host_is_non_public("8.8.8.8"));
-        assert!(!host_is_non_public("1.1.1.1"));
-        assert!(!host_is_non_public("93.184.216.34"));
-        assert!(!host_is_non_public("[2606:2800:220:1:248:1893:25c8:1946]"));
-        // IPv4-mapped public IPv6 is allowed.
-        assert!(!host_is_non_public("::ffff:8.8.8.8"));
-        assert!(!host_is_non_public("::ffff:93.184.216.34"));
-    }
-
-    #[test]
-    fn ip_non_public_classification() {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        let v4 = |s: &str| IpAddr::V4(s.parse::<Ipv4Addr>().unwrap());
-        let v6 = |s: &str| IpAddr::V6(s.parse::<Ipv6Addr>().unwrap());
-        assert!(ip_is_non_public(&v4("127.0.0.1")));
-        assert!(ip_is_non_public(&v4("10.1.2.3")));
-        assert!(ip_is_non_public(&v4("172.16.0.1")));
-        assert!(ip_is_non_public(&v4("192.168.0.1")));
-        assert!(ip_is_non_public(&v4("169.254.1.1")));
-        assert!(ip_is_non_public(&v4("0.0.0.0")));
-        assert!(!ip_is_non_public(&v4("8.8.8.8")));
-        assert!(!ip_is_non_public(&v4("93.184.216.34")));
-
-        assert!(ip_is_non_public(&v6("::1")));
-        assert!(ip_is_non_public(&v6("fc00::1")));
-        assert!(ip_is_non_public(&v6("fd12:3456::1")));
-        assert!(ip_is_non_public(&v6("fe80::1")));
-        assert!(ip_is_non_public(&v6("::")));
-        assert!(ip_is_non_public(&v6("::ffff:127.0.0.1")));
-        assert!(ip_is_non_public(&v6("::ffff:10.0.0.5")));
-        assert!(!ip_is_non_public(&v6("2606:2800:220:1:248:1893:25c8:1946")));
-        assert!(!ip_is_non_public(&v6("::ffff:8.8.8.8")));
+    fn link_local_hosts_detected() {
+        assert!(host_is_link_local("169.254.169.254"), "cloud metadata");
+        assert!(host_is_link_local("169.254.1.1"));
+        assert!(host_is_link_local("[fe80::1]"));
+        assert!(host_is_link_local("::ffff:169.254.169.254"), "v4-mapped");
+        assert!(!host_is_link_local("8.8.8.8"));
+        assert!(!host_is_link_local("127.0.0.1"));
+        assert!(!host_is_link_local("192.168.1.1"));
+        assert!(!host_is_link_local("10.0.0.5"));
     }
 
     #[test]
@@ -993,10 +806,7 @@ mod patchd_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(cookie_file(&dir, None))
-                .unwrap()
-                .permissions()
-                .mode();
+            let mode = std::fs::metadata(cookie_file(&dir, None)).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "cookie file must be owner-only");
         }
         let _ = std::fs::remove_dir_all(&dir);

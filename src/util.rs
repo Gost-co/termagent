@@ -37,32 +37,7 @@ pub fn est_tokens(s: &str) -> usize {
             || (0xFF00..=0xFFEF).contains(&cp)
         {
             cjk += 1;
-        } else if matches!(
-            c,
-            '{' | '}'
-                | '['
-                | ']'
-                | '('
-                | ')'
-                | '<'
-                | '>'
-                | '|'
-                | '\\'
-                | '/'
-                | '@'
-                | '#'
-                | '%'
-                | '^'
-                | '&'
-                | '*'
-                | '+'
-                | '='
-                | '~'
-                | '`'
-                | '$'
-                | ';'
-                | ':'
-        ) {
+        } else if matches!(c, '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>' | '|' | '\\' | '/' | '@' | '#' | '%' | '^' | '&' | '*' | '+' | '=' | '~' | '`' | '$' | ';' | ':') {
             punct += 1;
         }
     }
@@ -101,12 +76,7 @@ pub fn minify_json(s: &str) -> String {
 /// without pretending to render it.
 pub fn image_info(b: &[u8]) -> Option<(String, String)> {
     let be16 = |i: usize| -> u16 { ((b[i] as u16) << 8) | b[i + 1] as u16 };
-    let be32 = |i: usize| -> u32 {
-        ((b[i] as u32) << 24)
-            | ((b[i + 1] as u32) << 16)
-            | ((b[i + 2] as u32) << 8)
-            | b[i + 3] as u32
-    };
+    let be32 = |i: usize| -> u32 { ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | b[i + 3] as u32 };
     let le16 = |i: usize| -> u16 { (b[i] as u16) | ((b[i + 1] as u16) << 8) };
     if b.len() >= 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") && &b[12..16] == b"IHDR" {
         return Some(("PNG".into(), format!("{}x{}", be32(16), be32(20))));
@@ -121,8 +91,8 @@ pub fn image_info(b: &[u8]) -> Option<(String, String)> {
     }
     if b.len() >= 30 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
         if &b[12..16] == b"VP8X" && b.len() >= 30 {
-            let w = (1 + (b[24] as u32)) | ((b[25] as u32) << 8) | ((b[26] as u32) << 16);
-            let h = (1 + (b[27] as u32)) | ((b[28] as u32) << 8) | ((b[29] as u32) << 16);
+            let w = 1 + (b[24] as u32) | ((b[25] as u32) << 8) | ((b[26] as u32) << 16);
+            let h = 1 + (b[27] as u32) | ((b[28] as u32) << 8) | ((b[29] as u32) << 16);
             return Some(("WebP".into(), format!("{}x{}", w, h)));
         }
         return Some(("WebP".into(), String::new()));
@@ -278,10 +248,7 @@ pub struct UrlParts {
 impl UrlParts {
     pub fn origin(&self) -> String {
         match self.port {
-            Some(p)
-                if !((self.scheme == "https" && p == 443)
-                    || (self.scheme == "http" && p == 80)) =>
-            {
+            Some(p) if !((self.scheme == "https" && p == 443) || (self.scheme == "http" && p == 80)) => {
                 format!("{}://{}:{}", self.scheme, self.host, p)
             }
             _ => format!("{}://{}", self.scheme, self.host),
@@ -299,19 +266,12 @@ impl UrlParts {
         }
         // host[:port] with default-port elision, matching origin()
         match self.port {
-            Some(p)
-                if !((self.scheme == "https" && p == 443)
-                    || (self.scheme == "http" && p == 80)) =>
-            {
+            Some(p) if !((self.scheme == "https" && p == 443) || (self.scheme == "http" && p == 80)) => {
                 s.push_str(&format!("{}:{}", self.host, p));
             }
             _ => s.push_str(&self.host),
         }
-        s.push_str(if self.path.is_empty() {
-            "/"
-        } else {
-            &self.path
-        });
+        s.push_str(if self.path.is_empty() { "/" } else { &self.path });
         if let Some(q) = &self.query {
             if !q.is_empty() {
                 s.push('?');
@@ -327,19 +287,13 @@ pub fn parse_url(url: &str) -> Option<UrlParts> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let scheme_ok = !scheme.is_empty()
-        && scheme
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphabetic())
-            .unwrap_or(false)
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        && scheme.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     if !scheme_ok {
         return None;
     }
     // authority up to / ? #
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth_end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let after = &rest[auth_end..];
     let (userinfo, hostport) = match authority.rsplit_once('@') {
@@ -422,14 +376,8 @@ pub fn resolve_url(base: &str, href: &str) -> String {
     if let Some(colon) = href.find(':') {
         let scheme = &href[..colon];
         if !scheme.is_empty()
-            && scheme
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_alphabetic())
-                .unwrap_or(false)
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && scheme.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
             && !scheme.contains('/')
         {
             return href.to_string();
@@ -444,40 +392,30 @@ pub fn resolve_url(base: &str, href: &str) -> String {
     }
     if let Some(rest) = href.strip_prefix('/') {
         // split query/fragment off the path part
-        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        let end = rest.find(|c| c == '?' || c == '#').unwrap_or(rest.len());
         let (p, tail) = rest.split_at(end);
-        return format!(
-            "{}{}{}",
-            b.origin(),
-            normalize_path(&format!("/{}", p)),
-            tail
-        );
+        return format!("{}{}{}", b.origin(), normalize_path(&format!("/{}", p)), tail);
     }
     if href.starts_with('#') {
         return format!("{}{}", strip_fragment(&b.to_url()), href);
     }
-    if let Some(stripped) = href.strip_prefix('?') {
+    if href.starts_with('?') {
         let mut p = b.clone();
-        let (q, frag) = match stripped.split_once('#') {
+        let (q, frag) = match href[1..].split_once('#') {
             Some((q, f)) => (q.to_string(), format!("#{}", f)),
-            None => (stripped.to_string(), String::new()),
+            None => (href[1..].to_string(), String::new()),
         };
         p.query = Some(q);
         return format!("{}{}", p.to_url(), frag);
     }
     // Relative path: merge with base directory.
-    let end = href.find(['?', '#']).unwrap_or(href.len());
+    let end = href.find(|c| c == '?' || c == '#').unwrap_or(href.len());
     let (rel, tail) = href.split_at(end);
     let dir = match b.path.rfind('/') {
         Some(idx) => &b.path[..=idx],
         None => "/",
     };
-    format!(
-        "{}{}{}",
-        b.origin(),
-        normalize_path(&format!("{}{}", dir, rel)),
-        tail
-    )
+    format!("{}{}{}", b.origin(), normalize_path(&format!("{}{}", dir, rel)), tail)
 }
 
 // ---------------------------------------------------------------- entities
@@ -521,134 +459,39 @@ fn named_entity(name: &str) -> Option<char> {
         "iexcl" => '¡',
         "iquest" => '¿',
         "szlig" => 'ß',
-        "agrave" => 'à',
-        "aacute" => 'á',
-        "acirc" => 'â',
-        "atilde" => 'ã',
-        "auml" => 'ä',
-        "aring" => 'å',
-        "aelig" => 'æ',
+        "agrave" => 'à', "aacute" => 'á', "acirc" => 'â', "atilde" => 'ã', "auml" => 'ä', "aring" => 'å', "aelig" => 'æ',
         "ccedil" => 'ç',
-        "egrave" => 'è',
-        "eacute" => 'é',
-        "ecirc" => 'ê',
-        "euml" => 'ë',
-        "igrave" => 'ì',
-        "iacute" => 'í',
-        "icirc" => 'î',
-        "iuml" => 'ï',
+        "egrave" => 'è', "eacute" => 'é', "ecirc" => 'ê', "euml" => 'ë',
+        "igrave" => 'ì', "iacute" => 'í', "icirc" => 'î', "iuml" => 'ï',
         "ntilde" => 'ñ',
-        "ograve" => 'ò',
-        "oacute" => 'ó',
-        "ocirc" => 'ô',
-        "otilde" => 'õ',
-        "ouml" => 'ö',
-        "oslash" => 'ø',
-        "ugrave" => 'ù',
-        "uacute" => 'ú',
-        "ucirc" => 'û',
-        "uuml" => 'ü',
-        "yacute" => 'ý',
-        "yuml" => 'ÿ',
-        "Agrave" => 'À',
-        "Aacute" => 'Á',
-        "Acirc" => 'Â',
-        "Atilde" => 'Ã',
-        "Auml" => 'Ä',
-        "Aring" => 'Å',
-        "AElig" => 'Æ',
+        "ograve" => 'ò', "oacute" => 'ó', "ocirc" => 'ô', "otilde" => 'õ', "ouml" => 'ö', "oslash" => 'ø',
+        "ugrave" => 'ù', "uacute" => 'ú', "ucirc" => 'û', "uuml" => 'ü',
+        "yacute" => 'ý', "yuml" => 'ÿ',
+        "Agrave" => 'À', "Aacute" => 'Á', "Acirc" => 'Â', "Atilde" => 'Ã', "Auml" => 'Ä', "Aring" => 'Å', "AElig" => 'Æ',
         "Ccedil" => 'Ç',
-        "Egrave" => 'È',
-        "Eacute" => 'É',
-        "Ecirc" => 'Ê',
-        "Euml" => 'Ë',
-        "Igrave" => 'Ì',
-        "Iacute" => 'Í',
-        "Icirc" => 'Î',
-        "Iuml" => 'Ï',
+        "Egrave" => 'È', "Eacute" => 'É', "Ecirc" => 'Ê', "Euml" => 'Ë',
+        "Igrave" => 'Ì', "Iacute" => 'Í', "Icirc" => 'Î', "Iuml" => 'Ï',
         "Ntilde" => 'Ñ',
-        "Ograve" => 'Ò',
-        "Oacute" => 'Ó',
-        "Ocirc" => 'Ô',
-        "Otilde" => 'Õ',
-        "Ouml" => 'Ö',
-        "Oslash" => 'Ø',
-        "Ugrave" => 'Ù',
-        "Uacute" => 'Ú',
-        "Ucirc" => 'Û',
-        "Uuml" => 'Ü',
+        "Ograve" => 'Ò', "Oacute" => 'Ó', "Ocirc" => 'Ô', "Otilde" => 'Õ', "Ouml" => 'Ö', "Oslash" => 'Ø',
+        "Ugrave" => 'Ù', "Uacute" => 'Ú', "Ucirc" => 'Û', "Uuml" => 'Ü',
         "Yacute" => 'Ý',
-        "alpha" => 'α',
-        "beta" => 'β',
-        "gamma" => 'γ',
-        "delta" => 'δ',
-        "epsilon" => 'ε',
-        "lambda" => 'λ',
-        "mu" => 'μ',
-        "pi" => 'π',
-        "sigma" => 'σ',
-        "omega" => 'ω',
-        "Alpha" => 'Α',
-        "Beta" => 'Β',
-        "Gamma" => 'Γ',
-        "Delta" => 'Δ',
-        "Pi" => 'Π',
-        "Sigma" => 'Σ',
-        "Omega" => 'Ω',
-        "larr" => '←',
-        "rarr" => '→',
-        "uarr" => '↑',
-        "darr" => '↓',
-        "harr" => '↔',
-        "le" => '≤',
-        "ge" => '≥',
-        "ne" => '≠',
-        "asymp" => '≈',
-        "infin" => '∞',
-        "minus" => '−',
-        "lowast" => '∗',
-        "radic" => '√',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "sbquo" => '‚',
-        "bdquo" => '„',
-        "lsaquo" => '‹',
-        "rsaquo" => '›',
-        "spades" => '♠',
-        "clubs" => '♣',
-        "hearts" => '♥',
-        "diams" => '♦',
-        "check" => '✓',
-        "cross" => '✗',
-        "Tab" => '\t',
-        "NewLine" => '\n',
-        "excl" => '!',
-        "num" => '#',
-        "dollar" => '$',
-        "percnt" => '%',
-        "lpar" => '(',
-        "rpar" => ')',
-        "ast" => '*',
-        "plus" => '+',
-        "comma" => ',',
-        "period" => '.',
-        "sol" => '/',
-        "colon" => ':',
-        "semi" => ';',
-        "equals" => '=',
-        "quest" => '?',
-        "commat" => '@',
-        "lsqb" => '[',
-        "rsqb" => ']',
-        "Hat" => '^',
-        "lowbar" => '_',
-        "grave" => '`',
-        "lcub" => '{',
-        "verbar" => '|',
-        "rcub" => '}',
-        "tilde" => '~',
+        "alpha" => 'α', "beta" => 'β', "gamma" => 'γ', "delta" => 'δ', "epsilon" => 'ε',
+        "lambda" => 'λ', "mu" => 'μ', "pi" => 'π', "sigma" => 'σ', "omega" => 'ω',
+        "Alpha" => 'Α', "Beta" => 'Β', "Gamma" => 'Γ', "Delta" => 'Δ', "Pi" => 'Π', "Sigma" => 'Σ', "Omega" => 'Ω',
+        "larr" => '←', "rarr" => '→', "uarr" => '↑', "darr" => '↓', "harr" => '↔',
+        "le" => '≤', "ge" => '≥', "ne" => '≠', "asymp" => '≈', "infin" => '∞',
+        "minus" => '−', "lowast" => '∗', "radic" => '√',
+        "lsquo" => '‘', "rsquo" => '’', "ldquo" => '“', "rdquo" => '”', "sbquo" => '‚', "bdquo" => '„',
+        "lsaquo" => '‹', "rsaquo" => '›',
+        "spades" => '♠', "clubs" => '♣', "hearts" => '♥', "diams" => '♦',
+        "check" => '✓', "cross" => '✗',
+        "Tab" => '\t', "NewLine" => '\n',
+        "excl" => '!', "num" => '#', "dollar" => '$', "percnt" => '%',
+        "lpar" => '(', "rpar" => ')', "ast" => '*', "plus" => '+',
+        "comma" => ',', "period" => '.', "sol" => '/', "colon" => ':',
+        "semi" => ';', "equals" => '=', "quest" => '?', "commat" => '@',
+        "lsqb" => '[', "rsqb" => ']', "Hat" => '^', "lowbar" => '_',
+        "grave" => '`', "lcub" => '{', "verbar" => '|', "rcub" => '}', "tilde" => '~',
         _ => return None,
     })
 }
@@ -665,21 +508,13 @@ pub fn decode_entities(s: &str) -> String {
         if bytes[i] == b'&' {
             // find terminating ';' within a short window
             let mut j = i + 1;
-            while j < bytes.len()
-                && j - i <= 12
-                && bytes[j] != b';'
-                && bytes[j] != b'&'
-                && bytes[j] != b'<'
-                && bytes[j] != b' '
-            {
+            while j < bytes.len() && j - i <= 12 && bytes[j] != b';' && bytes[j] != b'&' && bytes[j] != b'<' && bytes[j] != b' ' {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b';' && j > i + 1 {
                 let ent = &s[i + 1..j];
                 let decoded: Option<String> = if let Some(num) = ent.strip_prefix('#') {
-                    let v = if let Some(hex) =
-                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
-                    {
+                    let v = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
                         u32::from_str_radix(hex, 16).ok()
                     } else {
                         num.parse::<u32>().ok()
@@ -748,16 +583,13 @@ fn decode_western(bytes: &[u8]) -> String {
     out
 }
 
+
 const REPLACEMENT: char = '\u{FFFD}';
 
 fn decode_sb(bytes: &[u8], hi: &[char; 128]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
-        out.push(if b >= 0x80 {
-            hi[(b - 0x80) as usize]
-        } else {
-            b as char
-        });
+        out.push(if b >= 0x80 { hi[(b - 0x80) as usize] } else { b as char });
     }
     out
 }
@@ -794,18 +626,9 @@ fn decode_sjis(bytes: &[u8]) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            0x5C => {
-                out.push('\u{00A5}');
-                i += 1;
-            }
-            0x7E => {
-                out.push('\u{203E}');
-                i += 1;
-            }
-            0x00..=0x7F => {
-                out.push(b as char);
-                i += 1;
-            }
+            0x5C => { out.push('\u{00A5}'); i += 1; }
+            0x7E => { out.push('\u{203E}'); i += 1; }
+            0x00..=0x7F => { out.push(b as char); i += 1; }
             0xA1..=0xDF => {
                 out.push(char::from_u32(0xFF61 + (b - 0xA1) as u32).unwrap_or(REPLACEMENT));
                 i += 1;
@@ -815,17 +638,10 @@ fn decode_sjis(bytes: &[u8]) -> String {
                     let t = bytes[i + 1];
                     let c = sjis_kuten(b, t).and_then(|k| lookup(JIS0208_KEYS, JIS0208_VALS, k));
                     match c {
-                        Some(c) => {
-                            out.push(c);
-                            i += 2;
-                        }
+                        Some(c) => { out.push(c); i += 2; }
                         None => {
                             out.push(REPLACEMENT);
-                            i += if (0x40..=0x7E).contains(&t) || (0x80..=0xFC).contains(&t) {
-                                2
-                            } else {
-                                1
-                            };
+                            i += if (0x40..=0x7E).contains(&t) || (0x80..=0xFC).contains(&t) { 2 } else { 1 };
                         }
                     }
                 } else {
@@ -845,22 +661,11 @@ fn decode_euc_jp(bytes: &[u8]) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            0x5C => {
-                out.push('\u{00A5}');
-                i += 1;
-            }
-            0x7E => {
-                out.push('\u{203E}');
-                i += 1;
-            }
-            0x00..=0x7F => {
-                out.push(b as char);
-                i += 1;
-            }
+            0x5C => { out.push('\u{00A5}'); i += 1; }
+            0x7E => { out.push('\u{203E}'); i += 1; }
+            0x00..=0x7F => { out.push(b as char); i += 1; }
             0x8E if i + 1 < bytes.len() && (0xA1..=0xDF).contains(&bytes[i + 1]) => {
-                out.push(
-                    char::from_u32(0xFF61 + (bytes[i + 1] - 0xA1) as u32).unwrap_or(REPLACEMENT),
-                );
+                out.push(char::from_u32(0xFF61 + (bytes[i + 1] - 0xA1) as u32).unwrap_or(REPLACEMENT));
                 i += 2;
             }
             0x8F => {
@@ -868,9 +673,7 @@ fn decode_euc_jp(bytes: &[u8]) -> String {
                 if i + 2 < bytes.len() && bytes[i + 1] >= 0xA1 && bytes[i + 2] >= 0xA1 {
                     let ku = (bytes[i + 1] - 0xA0) as u16;
                     let ten = (bytes[i + 2] - 0xA0) as u16;
-                    out.push(
-                        lookup(JIS0212_KEYS, JIS0212_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                    );
+                    out.push(lookup(JIS0212_KEYS, JIS0212_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                     i += 3;
                 } else {
                     out.push(REPLACEMENT);
@@ -880,15 +683,10 @@ fn decode_euc_jp(bytes: &[u8]) -> String {
             0xA1..=0xFE if i + 1 < bytes.len() && bytes[i + 1] >= 0xA1 => {
                 let ku = (b - 0xA0) as u16;
                 let ten = (bytes[i + 1] - 0xA0) as u16;
-                out.push(
-                    lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                );
+                out.push(lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                 i += 2;
             }
-            _ => {
-                out.push(REPLACEMENT);
-                i += 1;
-            }
+            _ => { out.push(REPLACEMENT); i += 1; }
         }
     }
     out
@@ -897,13 +695,7 @@ fn decode_euc_jp(bytes: &[u8]) -> String {
 fn decode_iso2022_jp(bytes: &[u8]) -> String {
     use crate::codecs::{lookup, JIS0208_KEYS, JIS0208_VALS, JIS0212_KEYS, JIS0212_VALS};
     #[derive(Clone, Copy, PartialEq)]
-    enum M {
-        Ascii,
-        Romaji,
-        Kana,
-        Kanji,
-        Kanji212,
-    }
+    enum M { Ascii, Romaji, Kana, Kanji, Kanji212 }
     let mut mode = M::Ascii;
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -914,37 +706,17 @@ fn decode_iso2022_jp(bytes: &[u8]) -> String {
             let n2 = bytes.get(i + 2).copied();
             let n3 = bytes.get(i + 3).copied();
             match (n1, n2, n3) {
-                (Some(b'$'), Some(b'('), Some(b'D')) => {
-                    mode = M::Kanji212;
-                    i += 4;
-                }
-                (Some(b'$'), Some(b'@'), _) | (Some(b'$'), Some(b'B'), _) => {
-                    mode = M::Kanji;
-                    i += 3;
-                }
-                (Some(b'('), Some(b'B'), _) => {
-                    mode = M::Ascii;
-                    i += 3;
-                }
-                (Some(b'('), Some(b'J'), _) => {
-                    mode = M::Romaji;
-                    i += 3;
-                }
-                (Some(b'('), Some(b'I'), _) => {
-                    mode = M::Kana;
-                    i += 3;
-                }
-                _ => {
-                    i += 2;
-                }
+                (Some(b'$'), Some(b'('), Some(b'D')) => { mode = M::Kanji212; i += 4; }
+                (Some(b'$'), Some(b'@'), _) | (Some(b'$'), Some(b'B'), _) => { mode = M::Kanji; i += 3; }
+                (Some(b'('), Some(b'B'), _) => { mode = M::Ascii; i += 3; }
+                (Some(b'('), Some(b'J'), _) => { mode = M::Romaji; i += 3; }
+                (Some(b'('), Some(b'I'), _) => { mode = M::Kana; i += 3; }
+                _ => { i += 2; }
             }
             continue;
         }
         match mode {
-            M::Ascii => {
-                out.push(if b < 0x80 { b as char } else { REPLACEMENT });
-                i += 1;
-            }
+            M::Ascii => { out.push(if b < 0x80 { b as char } else { REPLACEMENT }); i += 1; }
             M::Romaji => {
                 out.push(match b {
                     0x5C => '\u{00A5}',
@@ -965,15 +737,10 @@ fn decode_iso2022_jp(bytes: &[u8]) -> String {
                 i += 1;
             }
             M::Kanji => {
-                if (0x21..=0x7E).contains(&b)
-                    && i + 1 < bytes.len()
-                    && (0x21..=0x7E).contains(&bytes[i + 1])
-                {
+                if (0x21..=0x7E).contains(&b) && i + 1 < bytes.len() && (0x21..=0x7E).contains(&bytes[i + 1]) {
                     let ku = (b - 0x20) as u16;
                     let ten = (bytes[i + 1] - 0x20) as u16;
-                    out.push(
-                        lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                    );
+                    out.push(lookup(JIS0208_KEYS, JIS0208_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                     i += 2;
                 } else {
                     out.push(REPLACEMENT);
@@ -981,15 +748,10 @@ fn decode_iso2022_jp(bytes: &[u8]) -> String {
                 }
             }
             M::Kanji212 => {
-                if (0x21..=0x7E).contains(&b)
-                    && i + 1 < bytes.len()
-                    && (0x21..=0x7E).contains(&bytes[i + 1])
-                {
+                if (0x21..=0x7E).contains(&b) && i + 1 < bytes.len() && (0x21..=0x7E).contains(&bytes[i + 1]) {
                     let ku = (b - 0x20) as u16;
                     let ten = (bytes[i + 1] - 0x20) as u16;
-                    out.push(
-                        lookup(JIS0212_KEYS, JIS0212_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                    );
+                    out.push(lookup(JIS0212_KEYS, JIS0212_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                     i += 2;
                 } else {
                     out.push(REPLACEMENT);
@@ -1027,11 +789,7 @@ fn decode_euc_kr(bytes: &[u8]) -> String {
                 i += 2;
             } else {
                 out.push(REPLACEMENT);
-                i += if (0x41..=0xFE).contains(&t) && t != 0x7F {
-                    2
-                } else {
-                    1
-                };
+                i += if (0x41..=0xFE).contains(&t) && t != 0x7F { 2 } else { 1 };
             }
         } else {
             out.push(REPLACEMENT);
@@ -1064,29 +822,14 @@ fn decode_iso2022_kr(bytes: &[u8]) -> String {
             continue;
         }
         match b {
-            0x0E => {
-                g1 = true;
-                i += 1;
-            }
-            0x0F => {
-                g1 = false;
-                i += 1;
-            }
-            0x20 => {
-                out.push(' ');
-                i += 1;
-            }
+            0x0E => { g1 = true; i += 1; }
+            0x0F => { g1 = false; i += 1; }
+            0x20 => { out.push(' '); i += 1; }
             _ => {
-                if g1
-                    && (0x21..=0x7E).contains(&b)
-                    && i + 1 < bytes.len()
-                    && (0x21..=0x7E).contains(&bytes[i + 1])
-                {
+                if g1 && (0x21..=0x7E).contains(&b) && i + 1 < bytes.len() && (0x21..=0x7E).contains(&bytes[i + 1]) {
                     let ku = (b - 0x20) as u16;
                     let ten = (bytes[i + 1] - 0x20) as u16;
-                    out.push(
-                        lookup(KS1001_KEYS, KS1001_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                    );
+                    out.push(lookup(KS1001_KEYS, KS1001_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                     i += 2;
                 } else if b < 0x80 && !g1 {
                     out.push(b as char);
@@ -1094,9 +837,7 @@ fn decode_iso2022_kr(bytes: &[u8]) -> String {
                 } else if b >= 0xA1 && i + 1 < bytes.len() && bytes[i + 1] >= 0xA1 {
                     let ku = (b - 0xA0) as u16;
                     let ten = (bytes[i + 1] - 0xA0) as u16;
-                    out.push(
-                        lookup(KS1001_KEYS, KS1001_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT),
-                    );
+                    out.push(lookup(KS1001_KEYS, KS1001_VALS, (ku << 8) | ten).unwrap_or(REPLACEMENT));
                     i += 2;
                 } else {
                     out.push(REPLACEMENT);
@@ -1177,12 +918,7 @@ fn decode_named_legacy(bytes: &[u8], cs: &str) -> Option<String> {
         Gbk,
         Big5,
     }
-    let d = if n.contains("shiftjis")
-        || n.contains("sjis")
-        || n.contains("ms932")
-        || n.contains("cp932")
-        || n.contains("windows31j")
-    {
+    let d = if n.contains("shiftjis") || n.contains("sjis") || n.contains("ms932") || n.contains("cp932") || n.contains("windows31j") {
         D::Sjis
     } else if n.contains("iso2022jp") {
         D::Iso2022Jp
@@ -1190,23 +926,9 @@ fn decode_named_legacy(bytes: &[u8], cs: &str) -> Option<String> {
         D::Iso2022Kr
     } else if n.contains("eucjp") {
         D::EucJp
-    } else if n.contains("euckr")
-        || n.contains("cp949")
-        || n.contains("windows949")
-        || n.contains("ksx1001")
-        || n.contains("ksc5601")
-        || n.contains("korean")
-    {
+    } else if n.contains("euckr") || n.contains("cp949") || n.contains("windows949") || n.contains("ksx1001") || n.contains("ksc5601") || n.contains("korean") {
         D::EucKr
-    } else if n.contains("gbk")
-        || n.contains("gb2312")
-        || n.contains("gb18030")
-        || n.contains("cp936")
-        || n.contains("windows936")
-        || n.contains("euccn")
-        || n == "chinese"
-        || n.contains("csgb")
-    {
+    } else if n.contains("gbk") || n.contains("gb2312") || n.contains("gb18030") || n.contains("cp936") || n.contains("windows936") || n.contains("euccn") || n == "chinese" || n.contains("csgb") {
         D::Gbk
     } else if n.contains("big5") || n.contains("cp950") || n.contains("windows950") {
         D::Big5
@@ -1230,13 +952,7 @@ fn decode_named_legacy(bytes: &[u8], cs: &str) -> Option<String> {
         D::Sb(&crate::codecs::CP874_HI)
     } else if n.contains("koi8") {
         D::Sb(&crate::codecs::KOI8R_HI)
-    } else if n.contains("1252")
-        || n == "iso88591"
-        || n == "iso8859"
-        || n == "latin1"
-        || n == "ascii"
-        || n == "usascii"
-    {
+    } else if n.contains("1252") || n == "iso88591" || n == "iso8859" || n == "latin1" || n == "ascii" || n == "usascii" {
         D::Sb(&crate::codecs::CP1252_HI)
     } else {
         return None;
@@ -1287,9 +1003,7 @@ pub fn charset_param(ct: &str) -> Option<String> {
 }
 
 pub fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && hay.len() >= needle.len()
-        && hay.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
 pub fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
@@ -1355,18 +1069,9 @@ mod tests {
     use super::*;
     #[test]
     fn resolve_rel() {
-        assert_eq!(
-            resolve_url("https://a.b/dir/page.html", "../x?q=1#f"),
-            "https://a.b/x?q=1#f"
-        );
-        assert_eq!(
-            resolve_url("https://a.b/dir/page.html", "/top"),
-            "https://a.b/top"
-        );
-        assert_eq!(
-            resolve_url("https://a.b/dir/page.html", "//c.d/e"),
-            "https://c.d/e"
-        );
+        assert_eq!(resolve_url("https://a.b/dir/page.html", "../x?q=1#f"), "https://a.b/x?q=1#f");
+        assert_eq!(resolve_url("https://a.b/dir/page.html", "/top"), "https://a.b/top");
+        assert_eq!(resolve_url("https://a.b/dir/page.html", "//c.d/e"), "https://c.d/e");
     }
     #[test]
     fn query_only_resolution_keeps_port_and_userinfo() {
@@ -1374,21 +1079,12 @@ mod tests {
             resolve_url("https://user@a.b:8443/dir/p?q=1", "?q=2#f"),
             "https://user@a.b:8443/dir/p?q=2#f"
         );
-        assert_eq!(
-            resolve_url("https://[::1]:8080/a/b", "?x=1"),
-            "https://[::1]:8080/a/b?x=1"
-        );
+        assert_eq!(resolve_url("https://[::1]:8080/a/b", "?x=1"), "https://[::1]:8080/a/b?x=1");
     }
     #[test]
     fn sniff_quoted_charset() {
-        assert_eq!(
-            sniff_charset("<meta charset=\"utf-8\">").as_deref(),
-            Some("utf-8")
-        );
-        assert_eq!(
-            sniff_charset("<meta charset='windows-1252'>").as_deref(),
-            Some("windows-1252")
-        );
+        assert_eq!(sniff_charset("<meta charset=\"utf-8\">").as_deref(), Some("utf-8"));
+        assert_eq!(sniff_charset("<meta charset='windows-1252'>").as_deref(), Some("windows-1252"));
     }
     #[test]
     fn truncated_utf8_not_mojibaked() {
@@ -1400,106 +1096,38 @@ mod tests {
     }
     #[test]
     fn entities() {
-        assert_eq!(
-            decode_entities("a &amp; b &#65; &#x42; &copy;"),
-            "a & b A B ©"
-        );
+        assert_eq!(decode_entities("a &amp; b &#65; &#x42; &copy;"), "a & b A B ©");
     }
 
     #[test]
     fn legacy_codec_samples() {
-        assert_eq!(
-            decode_charset(
-                &[130, 177, 130, 241, 130, 201, 130, 191, 130, 205, 144, 162, 138, 69],
-                Some("shift_jis")
-            ),
-            "こんにちは世界"
-        );
+        assert_eq!(decode_charset(&[130, 177, 130, 241, 130, 201, 130, 191, 130, 205, 144, 162, 138, 69], Some("shift_jis")), "こんにちは世界");
         assert_eq!(decode_charset(&[182, 216, 182], Some("shift_jis")), "ｶﾘｶ");
-        assert_eq!(
-            decode_charset(
-                &[198, 252, 203, 220, 184, 236, 165, 198, 165, 185, 165, 200],
-                Some("euc-jp")
-            ),
-            "日本語テスト"
-        );
-        assert_eq!(
-            decode_charset(
-                &[27, 36, 66, 36, 51, 36, 115, 36, 75, 36, 65, 36, 79, 27, 40, 66, 65, 66, 67],
-                Some("iso-2022-jp")
-            ),
-            "こんにちはABC"
-        );
-        assert_eq!(
-            decode_charset(
-                &[199, 209, 177, 185, 190, 238, 32, 197, 215, 189, 186, 198, 174],
-                Some("euc-kr")
-            ),
-            "한국어 테스트"
-        );
-        assert_eq!(
-            decode_charset(
-                &[214, 208, 206, 196, 178, 226, 202, 212, 214, 208, 206, 196],
-                Some("gbk")
-            ),
-            "中文测试中文"
-        );
-        assert_eq!(
-            decode_charset(&[214, 208, 206, 196, 178, 226, 202, 212], Some("gb2312")),
-            "中文测试"
-        );
-        assert_eq!(
-            decode_charset(&[193, 99, 197, 233, 164, 164, 164, 229], Some("big5")),
-            "繁體中文"
-        );
-        assert_eq!(
-            decode_charset(
-                &[207, 240, 232, 226, 229, 242, 32, 236, 232, 240],
-                Some("windows-1251")
-            ),
-            "Привет мир"
-        );
-        assert_eq!(
-            decode_charset(
-                &[185, 230, 234, 156, 230, 191, 159, 241],
-                Some("windows-1250")
-            ),
-            "ąćęśćżźń"
-        );
-        assert_eq!(
-            decode_charset(&[227, 209, 205, 200, 199], Some("windows-1256")),
-            "مرحبا"
-        );
+        assert_eq!(decode_charset(&[198, 252, 203, 220, 184, 236, 165, 198, 165, 185, 165, 200], Some("euc-jp")), "日本語テスト");
+        assert_eq!(decode_charset(&[27, 36, 66, 36, 51, 36, 115, 36, 75, 36, 65, 36, 79, 27, 40, 66, 65, 66, 67], Some("iso-2022-jp")), "こんにちはABC");
+        assert_eq!(decode_charset(&[199, 209, 177, 185, 190, 238, 32, 197, 215, 189, 186, 198, 174], Some("euc-kr")), "한국어 테스트");
+        assert_eq!(decode_charset(&[214, 208, 206, 196, 178, 226, 202, 212, 214, 208, 206, 196], Some("gbk")), "中文测试中文");
+        assert_eq!(decode_charset(&[214, 208, 206, 196, 178, 226, 202, 212], Some("gb2312")), "中文测试");
+        assert_eq!(decode_charset(&[193, 99, 197, 233, 164, 164, 164, 229], Some("big5")), "繁體中文");
+        assert_eq!(decode_charset(&[207, 240, 232, 226, 229, 242, 32, 236, 232, 240], Some("windows-1251")), "Привет мир");
+        assert_eq!(decode_charset(&[185, 230, 234, 156, 230, 191, 159, 241], Some("windows-1250")), "ąćęśćżźń");
+        assert_eq!(decode_charset(&[227, 209, 205, 200, 199], Some("windows-1256")), "مرحبا");
     }
+
 
     #[test]
     fn legacy_codec_corners() {
         assert_eq!(decode_charset(&[135, 69], Some("big5")), "𧉧");
         assert_eq!(decode_charset(&[143, 162, 175], Some("euc-jp")), "˘");
         assert_eq!(decode_charset(&[129, 65], Some("cp949")), "갂");
-        assert_eq!(
-            decode_charset(
-                &[27, 36, 41, 67, 14, 71, 81, 49, 57, 62, 110, 15, 65, 66, 67],
-                Some("iso-2022-kr")
-            ),
-            "한국어ABC"
-        );
-        assert_eq!(
-            decode_charset(&[27, 36, 40, 68, 34, 47], Some("iso-2022-jp")),
-            "˘"
-        );
+        assert_eq!(decode_charset(&[27, 36, 41, 67, 14, 71, 81, 49, 57, 62, 110, 15, 65, 66, 67], Some("iso-2022-kr")), "한국어ABC");
+        assert_eq!(decode_charset(&[27, 36, 40, 68, 34, 47], Some("iso-2022-jp")), "˘");
     }
     #[test]
     fn utf8_mislabel_rescue() {
         // Body is really UTF-8 despite a legacy declaration.
-        assert_eq!(
-            decode_charset("日本語テスト".as_bytes(), Some("shift_jis")),
-            "日本語テスト"
-        );
-        assert_eq!(
-            decode_charset("Привет мир".as_bytes(), Some("windows-1251")),
-            "Привет мир"
-        );
+        assert_eq!(decode_charset("日本語テスト".as_bytes(), Some("shift_jis")), "日本語テスト");
+        assert_eq!(decode_charset("Привет мир".as_bytes(), Some("windows-1251")), "Привет мир");
         // Genuine legacy bytes (invalid UTF-8) are NOT rescued.
         assert_eq!(decode_charset(&[0x82, 0xB1], Some("shift_jis")), "こ");
     }
