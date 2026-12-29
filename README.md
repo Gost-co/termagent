@@ -11,6 +11,10 @@ For agents it is a deterministic JSON tool (token budgets, `--section` /
 `--tables-only` slicing, single-line `--compact` JSON, diffs, stable refs);
 for humans the same binary has a full-screen terminal UI (`termagent view`).
 A bounded-parallel crawler and a threaded local HTTP API are built in.
+On top sits a **sourcing pipeline** for agents: the *sourcing agent* (`source`)
+searches the web, opens the top hits **in parallel**, and returns query
+excerpts under one total token budget — search engine and browser fused into
+a single minimum-token call.
 Pages can also be **pasted** (stdin / file / clipboard / API body) and
 extracted through the same pipeline with no fetch at all.
 
@@ -62,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **2.7 MB** (2,763,328 bytes, stripped).
+the bottleneck. The release binary is **2.8 MB** (2,857,536 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -78,7 +82,7 @@ free extractor but emits plain text with **no links and no structure** (that
 link-stripping is its main saving), takes ~420 ms on the Wikipedia page, and
 needs a ~120 MB Python install. TermAgent MIN+`--no-links` lands within 15%
 of Trafilatura's token count while keeping headings/tables, and does the
-extraction in tens of ms inside a 2.7 MB binary. With links enabled (MIN
+extraction in tens of ms inside a 2.8 MB binary. With links enabled (MIN
 default), link URLs are prefix-compressed (`lb`) and refs stay clickable.
 Full rendering engines (Servo, Ladybird, Blink…) additionally cost 100 MB–GB
 binaries and GBs of RAM to produce *pixels* an agent cannot read at all.
@@ -102,12 +106,23 @@ Maximum speed on the machine that will run it:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
+Prebuilt binaries (Linux x86-64, macOS arm64) are attached to every
+[GitHub Release](../../releases) — no Rust toolchain needed. From a clone you
+can also `cargo install --path .`.
+
 No other runtime dependencies. JavaScript is never executed, so there is no
 browser engine to install.
 
 ## Quickstart
 
 ```bash
+# 0. Search first: the sourcing engine (~66 tokens per result, R1 = first hit)
+termagent search rust programming --max-results 5
+termagent search rust --open 1 --max-tokens 1500   # search + open hit 1 in ONE call
+
+# 0b. Sourcing agent: search + parallel-open top hits + query excerpts, ONE budget
+termagent source rust async traits --top 3 --max-tokens 2000
+
 # 1. Recon: headings only (~100 tokens on most pages)
 termagent fetch https://example.com --json --outline-only
 
@@ -185,6 +200,13 @@ versioned schema, stable IDs, explicit budgets:
   — single-letter keys, documented defaults omitted, link URLs compressed
   against a shared `lb` prefix, tables as TSV; `--no-links` drops refs and
   the link table entirely; `--full-json` forces the readable schema.
+* **Search, don't guess URLs:** `termagent search <words>` returns min-token
+  results (`k:"e"`, ~66 tok/result); `--open N` chains search→fetch in one
+  call carrying all fetch flags (`--max-tokens`, `--chunk`, …). `site:`
+  operators work inside the query.
+* **Source, don't chain calls:** `termagent source <words> --top 3
+  --max-tokens 2000` runs the whole sourcing pipeline (search → parallel
+  fetch → query excerpts) and returns one budget-capped answer (`k:"u"`).
 * **Caching:** responses are cached with `ETag`/`Last-Modified` revalidation,
   robots.txt is respected (per-origin, cached), cookies persist per host.
   `--no-cache` disables; cache lives in `$XDG_CACHE_HOME/termagent` or
@@ -202,7 +224,7 @@ termagent repl https://example.com
 Commands: `open <url>`, `text`, `md`, `json`, `outline`, `links`, `controls`,
 `chunk <n>`, `find <q>`, `section <heading>`, `tables`, `view`, `click <L#>`,
 `fill <C#> <value>`, `submit <C#>`, `back`, `forward`, `reload`, `parse <file>`,
-`cache-clear`, `help`, `quit`.
+`cache-clear`, `search <words> [--open N]`, `source <words> [--top N]`, `help`, `quit`.
 Piped stdin works too (scripted agent sessions).
 
 ### Crawl a site map cheaply
@@ -226,7 +248,9 @@ curl 'http://127.0.0.1:8787/fetch?url=https%3A%2F%2Fexample.com&format=json&max_
 curl http://127.0.0.1:8787/health
 ```
 
-Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** Exposing `serve` publicly turns it into an open SSRF proxy; if you must expose it, put it behind your own auth/reverse proxy. Cookies are stored as plain text in the cache dir — treat that directory as sensitive on shared machines.
+Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. `GET /search?q=...&max=N&open=R#` runs the search pipeline (opens hit R# when
+given); `GET /source?q=...&top=N&max_tokens=N` runs the full sourcing
+pipeline under one token budget. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** Exposing `serve` publicly turns it into an open SSRF proxy; if you must expose it, put it behind your own auth/reverse proxy. Cookies are stored as plain text in the cache dir — treat that directory as sensitive on shared machines.
 
 ## Command reference
 
@@ -237,6 +261,8 @@ termagent parse <file.html|->       same extraction, offline (--base URL for rel
 termagent paste [file] [--clipboard]  extract pasted source from stdin/file/clipboard (no fetch)
 termagent repl [url]                interactive session
 termagent crawl <url> --depth N     parallel site map (JSONL)
+termagent search <words> [--open N] web search, min-token results (one-call open)
+termagent source <words> [--top N]  sourcing agent: parallel top hits + excerpts under one budget
 termagent bench <url-or-file...>    ms + raw→content tokens + saved %
 termagent serve [--host H --port P] local agent HTTP API
 termagent cheatsheet                one-page learn card for agents
@@ -320,7 +346,7 @@ errors always use readable `{"schema":1,"error":…}`.
 | Full engines (Blink/WebKit/Gecko; experimental Servo, Ladybird/LibWeb) | Complete rendering + JS | 100 MB–GB binaries, GBs of RAM (Servo: ~175 MB stripped binary in a cited headless setup; Ladybird: ~2.8 GB across ~25 processes for five tabs in cited tests) |
 | Classic terminal browsers (Lynx, w3m, ELinks, Links, Chawan) | Human-oriented text browsing / dump modes | No agent protocol: no token budgets, stable refs, diffs, or JSON API |
 | Remote/embedded-browser TUIs (Browsh, Brow6el) | Real Firefox/Chromium rendering in a terminal | A full browser process per page; pixels and screenshots, not tokens |
-| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, API | **2.7 MB binary, ms-scale extraction, no JS by design** |
+| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **2.8 MB binary, ms-scale extraction, no JS by design** |
 
 TermAgent deliberately does *not* render the visual web. It extracts the
 *readable* web — the static substance agents actually consume — orders of
@@ -363,12 +389,13 @@ and megabytes finding out.
 ## Project layout (all original code except the noted transport)
 
 ```
-src/main.rs     CLI, REPL, crawler, bench, local API server, JSON assembly
+src/main.rs     CLI, REPL, search/source pipeline, crawler, bench, local API server, JSON assembly
 src/html.rs     HTML tokenizer + tree builder (arena, single pass, auto-close rules)
 src/extract.rs  main-content scoring, markdown reduction, control extraction,
                 chunking, LCS diff, in-page search
 src/fetch.rs    manual redirects, conditional-request cache, robots.txt,
                 cookie jar, charset decoding (via ureq/rustls transport only)
+src/search.rs   web search: DuckDuckGo html/lite parsing, redirect unwrapping (from scratch)
 src/tui.rs      full-screen `view` TUI (raw ANSI + termios raw mode, from scratch)
 src/util.rs     URL resolution, entity decoding, JSON writer, percent-encoding
 examples/testpage.html   hand-made fixture page (nav/article/table/form)
@@ -383,7 +410,8 @@ cargo test        # 36 tests: URL resolution (incl. query-only/userinfo),
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls
                   # (hidden masking, per-form grouping), colspan tables, paste detection,
-                  # min wire format, TSV conversion, dominant link prefix
+                  # min wire format, TSV conversion, dominant link prefix, search parsing,
+                  # source budget allocation/windowing
 ```
 
 ## License
