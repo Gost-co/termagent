@@ -958,7 +958,7 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
     Page {
         title: feed_title,
         description: String::new(),
-        plain: strip_markdown(&markdown),
+        plain: String::new(), // lazy: computed at render (--text only)
         markdown,
         outline,
         links,
@@ -1016,7 +1016,6 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         kept.push(line);
     }
     let markdown = kept.join("\n");
-    let plain = strip_markdown(&markdown);
 
     let mut title = doc.title.clone();
     if title.is_empty() {
@@ -1029,7 +1028,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         title,
         description: doc.meta_description.clone(),
         markdown,
-        plain,
+        plain: String::new(), // lazy: computed at render (--text only)
         outline: r.outline,
         links: r.links,
         controls,
@@ -1453,7 +1452,7 @@ mod integration_tests {
         assert!(!page.markdown.contains("evil"));
         assert_eq!(page.links.len(), 1);
         assert_eq!(page.links[0].url, "https://ex.com/x");
-        assert!(page.plain.contains("© 2026"));
+        assert!(strip_markdown(&page.markdown).contains("© 2026"));
     }
 
     #[test]

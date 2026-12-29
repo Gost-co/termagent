@@ -22,7 +22,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.5.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.6.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -251,10 +251,22 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
 
+## v1.6.0 changes
+
+- **Sourcing agent** (`source` command): search once, fetch the top hits in
+  parallel (4 workers), and return query excerpts under **one total token
+  budget** (`--max-tokens`, water-filled across sources so no hit starves).
+  Pipeline: sourcing agent (search) → sourcing engine (parallel fetch) →
+  browser (extract/excerpt) → one min-JSON answer (`k:"u"`). Also via
+  `GET /source` and the REPL.
+- Search min kind code is now `e` (engine) — `s` already meant *section*.
+- Speed: page plain-text is computed lazily (only `--text` renders it);
+  JSON-path extraction skips that pass entirely.
+
 ## v1.5.0 changes
 
 - **Web search for agents** (`search` command): `termagent search <words>`
-  returns min-token results (`{"v":2,"k":"s",…}`, ~660 cl100k tokens for 10
+  returns min-token results (`{"v":2,"k":"e",…}`, ~660 cl100k tokens for 10
   hits); `--open N` searches and opens hit N in one call. DuckDuckGo
   HTML/lite endpoints parsed by TermAgent's own parser — no API key, no new
   dependencies. Also in the REPL (`search … --open N`) and API (`GET /search`).
@@ -289,7 +301,7 @@ minimum-token wire format instead of the readable schema:
 Keys: `v` format version (2), `f` final URL, `st` status (only if ≠200),
 `ti` title, `de` description (both only if nonempty), `k` kind code
 (`f` full · `b` budget · `c` chunk · `q` find · `d` diff · `s` section ·
-`t` tables · `o` outline · `l` links), `et` returned-content tokens,
+`t` tables · `o` outline · `l` links · `e` search · `u` source), `et` returned-content tokens,
 `ft` full-content tokens (only if ≠et), `rt` raw tokens, `sp` saved %
 (only if ≠0), `cf:1` cached (only if true), `rd` redirects (only if >0),
 `ch` chunk count (only if ≠1), `cn` chunk №, `m` matches, `dc:1` changed,
@@ -366,7 +378,7 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 34 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 36 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls

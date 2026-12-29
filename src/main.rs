@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.5.0";
+const VERSION: &str = "1.6.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -141,6 +141,7 @@ struct Cli {
     clipboard: bool,
     search_max: usize,
     search_open: Option<usize>,
+    source_top: usize,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -157,6 +158,7 @@ fn parse_cli() -> Result<Cli, String> {
         clipboard: false,
         search_max: 10,
         search_open: None,
+        source_top: 3,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -228,6 +230,7 @@ fn parse_cli() -> Result<Cli, String> {
             "--port" => cli.port = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --port".to_string())?,
             "--max-results" => cli.search_max = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-results".to_string())?,
             "--open" => cli.search_open = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --open".to_string())?),
+            "--top" => cli.source_top = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --top".to_string())?,
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
@@ -247,7 +250,7 @@ fn parse_cli() -> Result<Cli, String> {
         i += 1;
     }
     // decide command
-    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "source", "serve", "view", "tui", "cheatsheet", "help", "version"];
     if cli.cmd.is_empty() {
         if let Some(first) = cli.positional.first() {
             if known.contains(&first.as_str()) {
@@ -332,6 +335,7 @@ fn run(cli: Cli) -> i32 {
         "crawl" => run_crawl(&cli),
         "bench" => run_bench(&cli),
         "search" => run_search(&cli),
+        "source" => run_source(&cli),
         "serve" => run_serve(&cli),
         "view" | "tui" => {
             let mut params = cli.params.clone();
@@ -910,7 +914,13 @@ fn tables_to_tsv(md: &str) -> String {
 
 fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[String]) -> Result<String, String> {
     let format = params.resolved_format();
-    let source: &str = if format == "text" { &page.plain } else { &page.markdown };
+    let plain_owned: String;
+    let source: &str = if format == "text" {
+        plain_owned = if page.plain.is_empty() { extract::strip_markdown(&page.markdown) } else { page.plain.clone() };
+        &plain_owned
+    } else {
+        &page.markdown
+    };
 
     let mut kind = "full".to_string();
     let content: Option<String>;
@@ -1507,7 +1517,7 @@ fn run_repl(cli: &Cli) -> i32 {
         };
         match cmd.as_str() {
             "quit" | "exit" | "q" => break,
-            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | help | quit"),
+            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | source <words> [--top N] | help | quit"),
             "open" | "goto" => {
                 if rest.is_empty() {
                     println!("usage: open <url>");
@@ -1540,6 +1550,34 @@ fn run_repl(cli: &Cli) -> i32 {
                                 } else {
                                     println!("no result R{}", n);
                                 }
+                            }
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
+                }
+            }
+            "source" => {
+                let (q, top_n) = match rest.rsplit_once("--top") {
+                    Some((before, after)) => (before.trim().to_string(), after.trim().parse::<usize>().ok()),
+                    None => (rest.clone(), None),
+                };
+                if q.is_empty() {
+                    println!("usage: source <words> [--top N]");
+                } else {
+                    let top = top_n.unwrap_or(3).clamp(1, 5);
+                    let budget = params.max_tokens.unwrap_or(2000);
+                    match gather_sources(&params, &q, top) {
+                        Ok((pages, failed)) => {
+                            let items = build_sources(&q, pages, budget);
+                            for (i, it) in items.iter().enumerate() {
+                                println!("S{}. {} — {}", i + 1, it.title, it.url);
+                                println!("{}", it.content);
+                            }
+                            if failed > 0 {
+                                println!("({} sources failed)", failed);
+                            }
+                            if items.is_empty() {
+                                println!("no readable content");
                             }
                         }
                         Err(e) => println!("error: {}", e),
@@ -2000,7 +2038,7 @@ fn render_search(params: &FetchParams, query: &str, results: &[search::SearchRes
             .collect();
         let arr = format!("[{}]", items.join(","));
         format!(
-            "{{\"v\":2,\"k\":\"s\",\"q\":{},\"et\":{},\"r\":{}}}",
+            "{{\"v\":2,\"k\":\"e\",\"q\":{},\"et\":{},\"r\":{}}}",
             json_str(query),
             est_tokens(&arr),
             arr
@@ -2050,6 +2088,231 @@ fn run_search(cli: &Cli) -> i32 {
     }
     write_stdout(&render_search(params, &query, &results));
     0
+}
+
+struct SourcePage {
+    title: String,
+    url: String,
+    markdown: String,
+}
+
+struct SourceItem {
+    title: String,
+    url: String,
+    content: String,
+}
+
+/// The sourcing engine: search once, then fetch the top hits in parallel
+/// (bounded workers, one pooled agent each — same pattern as crawl).
+/// Returns successful pages in rank order plus the failure count.
+fn gather_sources(params: &FetchParams, query: &str, top: usize) -> Result<(Vec<SourcePage>, usize), String> {
+    let hits = search_results(params, query, top)?;
+    let urls: Vec<String> = hits.iter().map(|h| h.url.clone()).collect();
+    const WORKERS: usize = 4;
+    let worker_count = urls.len().min(WORKERS).max(1);
+    let mut shards: Vec<Vec<(usize, String)>> = vec![Vec::new(); worker_count];
+    for (idx, u) in urls.iter().enumerate() {
+        shards[idx % worker_count].push((idx, u.clone()));
+    }
+    let mut indexed: Vec<(usize, Option<SourcePage>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for shard in shards {
+            if shard.is_empty() {
+                continue;
+            }
+            let p = params.clone();
+            handles.push(scope.spawn(move || {
+                let agent = fetch::make_agent(p.timeout);
+                shard
+                    .iter()
+                    .map(|(idx, u)| {
+                        let r = fetch_page(&agent, u, &p, &Request::get()).ok().and_then(|(res, page)| {
+                            if res.status >= 400 {
+                                None
+                            } else {
+                                Some(SourcePage { title: page.title, url: res.final_url, markdown: page.markdown })
+                            }
+                        });
+                        (*idx, r)
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let mut pages = Vec::new();
+    let mut failed = 0usize;
+    for (_, item) in indexed {
+        match item {
+            Some(pg) => pages.push(pg),
+            None => failed += 1,
+        }
+    }
+    if pages.is_empty() {
+        return Err(format!("all {} sources failed to fetch for {:?}", urls.len(), query));
+    }
+    Ok((pages, failed))
+}
+
+fn window_around(s: &str, needle: &str, max_tokens: usize) -> String {
+    if est_tokens(s) <= max_tokens {
+        return s.to_string();
+    }
+    let n = needle.to_ascii_lowercase();
+    if !n.is_empty() {
+        if let Some(pos) = s.to_ascii_lowercase().find(&n) {
+            let char_pos = s[..pos].chars().count();
+            let start = char_pos.saturating_sub(max_tokens);
+            return s.chars().skip(start).take(max_tokens * 4).collect::<String>().trim().to_string();
+        }
+    }
+    trunc_to_est(s, max_tokens)
+}
+
+/// Strip find_excerpts line markers (">> 12: " / "   12: ") — pure token saving.
+fn clean_excerpt(s: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in s.lines() {
+        let after = line.trim_start_matches('>').trim_start();
+        let digits: usize = after.chars().take_while(|c| c.is_ascii_digit()).map(|c| c.len_utf8()).sum();
+        if digits > 0 && after[digits..].starts_with(": ") {
+            out.push(&after[digits + 2..]);
+        } else {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+fn trunc_to_est(s: &str, max_tokens: usize) -> String {
+    if est_tokens(s) <= max_tokens {
+        return s.to_string();
+    }
+    s.chars().take(max_tokens * 4).collect::<String>().trim_end().to_string()
+}
+
+/// Allocate the total token budget across sources in rank order. Each page
+/// contributes query excerpts when they match (full query, then its longest
+/// term), else its head content — always trimmed to the remaining budget.
+fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<SourceItem> {
+    let longest = query.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or("");
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    let total_pages = pages.len();
+    for (done, pg) in pages.into_iter().enumerate() {
+        if used >= budget {
+            break;
+        }
+        let (ex, m) = find_excerpts(&pg.markdown, query);
+        let (mut content, needle) = if m > 0 {
+            (clean_excerpt(&ex), query.to_string())
+        } else if !longest.is_empty() && longest != query {
+            let (ex2, m2) = find_excerpts(&pg.markdown, longest);
+            if m2 > 0 { (clean_excerpt(&ex2), longest.to_string()) } else { (pg.markdown.clone(), longest.to_string()) }
+        } else {
+            (pg.markdown.clone(), query.to_string())
+        };
+        content = content.trim().to_string();
+        if content.is_empty() {
+            continue;
+        }
+        // Water-filling: each remaining source is guaranteed an equal share
+        // of what's left, so an early greedy excerpt can't starve later hits.
+        let pages_left = total_pages - done;
+        let remaining = budget - used;
+        let cap = remaining.div_ceil(pages_left.max(1));
+        if est_tokens(&content) > cap {
+            content = window_around(&content, &needle, cap);
+        }
+        if content.is_empty() {
+            continue;
+        }
+        used += est_tokens(&content);
+        out.push(SourceItem { title: pg.title, url: pg.url, content });
+    }
+    out
+}
+
+fn render_source(params: &FetchParams, query: &str, items: &[SourceItem], failed: usize) -> String {
+    let fmt = if params.format.is_empty() {
+        if std::io::stdout().is_terminal() { "text".to_string() } else { "json".to_string() }
+    } else {
+        params.format.clone()
+    };
+    let total: usize = items.iter().map(|i| est_tokens(&i.content)).sum();
+    if fmt == "text" || fmt == "md" {
+        let mut out = format!("{} — {} source{} ({} tok)\n", query, items.len(), if items.len() == 1 { "" } else { "s" }, total);
+        for (i, it) in items.iter().enumerate() {
+            out.push_str(&format!("\nS{}. {} — {}\n{}\n", i + 1, it.title, it.url, it.content));
+        }
+        return out.trim_end().to_string();
+    }
+    let readable = params.full_json || (std::io::stdout().is_terminal() && !params.min);
+    if readable {
+        let arr: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                format!(
+                    "{{\"id\":\"S{}\",\"title\":{},\"url\":{},\"est_tokens\":{},\"content\":{}}}",
+                    i + 1,
+                    json_str(&it.title),
+                    json_str(&it.url),
+                    est_tokens(&it.content),
+                    json_str(&it.content)
+                )
+            })
+            .collect();
+        format!(
+            "{{\"schema\":{},\"tool\":\"termagent\",\"kind\":\"source\",\"query\":{},\"count\":{},\"failed\":{},\"sources\":[{}]}}",
+            SCHEMA,
+            json_str(query),
+            items.len(),
+            failed,
+            arr.join(",")
+        )
+    } else {
+        let arr: Vec<String> = items
+            .iter()
+            .map(|it| format!("[{},{},{}]", json_str(&it.title), json_str(&it.url), json_str(&it.content)))
+            .collect();
+        let failed_part = if failed > 0 { format!(",\"x\":{}", failed) } else { String::new() };
+        format!(
+            "{{\"v\":2,\"k\":\"u\",\"q\":{},\"et\":{},\"n\":{}{},\"s\":[{}]}}",
+            json_str(query),
+            total,
+            items.len(),
+            failed_part,
+            arr.join(",")
+        )
+    }
+}
+
+fn run_source(cli: &Cli) -> i32 {
+    let params = &cli.params;
+    let query = cli.positional.join(" ");
+    if query.trim().is_empty() {
+        print_error(params, "source needs words: termagent source <query> [--top N] [--max-tokens N]");
+        return 1;
+    }
+    let top = cli.source_top.clamp(1, 5);
+    let budget = params.max_tokens.unwrap_or(2000);
+    match gather_sources(params, &query, top) {
+        Ok((pages, failed)) => {
+            let items = build_sources(&query, pages, budget);
+            if items.is_empty() {
+                print_error(params, &format!("no readable content from sources for {:?}", query));
+                return 1;
+            }
+            write_stdout(&render_source(params, &query, &items, failed));
+            0
+        }
+        Err(e) => {
+            print_error(params, &e);
+            1
+        }
+    }
 }
 
 fn run_crawl(cli: &Cli) -> i32 {
@@ -2542,7 +2805,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open"] {
+            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top"] {
                 if let Some(v) = json_number_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
@@ -2569,7 +2832,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         (
             200,
             "text/plain; charset=utf-8",
-            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\nGET /search?q=<words>&max=<n>&open=<R#>\n".to_string(),
+            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\nGET /search?q=<words>&max=<n>&open=<R#>\nGET /source?q=<words>&top=<n>&max_tokens=<n>\n".to_string(),
         )
     } else if path == "/fetch" && paste_source.is_some() {
         let src = paste_source.as_deref().unwrap_or("");
@@ -2642,8 +2905,29 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
             }
         }
+    } else if path == "/source" {
+        match params_from_query(&base_params, &query) {
+            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Ok(p) => {
+                let q = query.get("q").cloned().unwrap_or_default();
+                if q.is_empty() {
+                    (400, "application/json", "{\"schema\":1,\"error\":\"missing q\"}".to_string())
+                } else {
+                    let top: usize = query.get("top").and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 5);
+                    let budget = p.max_tokens.unwrap_or(2000);
+                    match gather_sources(&p, &q, top) {
+                        Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                        Ok((pages, failed)) => {
+                            let items = build_sources(&q, pages, budget);
+                            let ct = if p.format == "text" { "text/plain; charset=utf-8" } else if p.format == "md" { "text/markdown; charset=utf-8" } else { "application/json" };
+                            (200, ct, render_source(&p, &q, &items, failed))
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=...\"}".to_string())
+        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=... /source?q=...\"}".to_string())
     };
     let _ = stream.write_all(http_response(code, ctype, &resp_body).as_bytes());
     let _ = stream.flush();
@@ -2676,7 +2960,7 @@ fn run_serve(cli: &Cli) -> i32 {
 
 // ---------------------------------------------------------------- texts
 
-const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent cheatsheet | termagent repl";
+const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent source <words> --top 3 | termagent cheatsheet | termagent repl";
 
 const HELP: &str = "termagent — a from-scratch terminal browser built only for AI agents
 
@@ -2692,6 +2976,7 @@ Usage:
   termagent repl [url]                   scripted interactive session
   termagent crawl <url> --depth 1        site map as JSONL (parallel)
   termagent search <words> [--open N]    web search, min-token results
+  termagent source <words> [--top N]     sourcing agent: top hits opened in parallel, excerpts under one token budget
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787            local HTTP API for agents
   termagent cheatsheet                   one-page agent learn card
@@ -2751,6 +3036,7 @@ Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X
 Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
 Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit)
                    termagent search words here --open 1           (search + open hit 1 in one call)
+Sourcing agent:    termagent source words here --top 3 --max-tokens 2000  (search + parallel-open top hits + query excerpts, one budget)
 Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)
 Offline/test:      termagent parse file.html --json        termagent bench URL file.html
 Rules: outputs are deterministic; refs (L#, C#) are stable for the same page+options.
@@ -2878,7 +3164,7 @@ mod tests3 {
         let mut p = FetchParams::default();
         p.format = "json".into();
         let out = render_search(&p, "rust", &results);
-        assert!(out.contains("\"k\":\"s\""), "out={}", out);
+        assert!(out.contains("\"k\":\"e\""), "out={}", out);
         assert!(out.contains("\"r\":[[\"Rust\",\"https://rust-lang.org/\",\"Rust site\"]]"), "out={}", out);
         p.full_json = true;
         let out2 = render_search(&p, "rust", &results);
@@ -2888,5 +3174,45 @@ mod tests3 {
         p.format = "text".into();
         let out3 = render_search(&p, "rust", &results);
         assert!(out3.contains("R1. Rust"), "out={}", out3);
+    }
+}
+
+#[cfg(test)]
+mod tests4 {
+    use super::*;
+
+    fn page(title: &str, url: &str, md: &str) -> SourcePage {
+        SourcePage { title: title.into(), url: url.into(), markdown: md.into() }
+    }
+
+    #[test]
+    fn build_sources_respects_budget() {
+        let filler = "word ".repeat(400); // ~500 tokens
+        let pages = vec![
+            page("A", "https://a/", &format!("# A\n{} borrowing rocks {}", filler, filler)),
+            page("B", "https://b/", &format!("# B\n{} more borrowing here {}", filler, filler)),
+            page("C", "https://c/", &format!("# C\n{}", filler)),
+        ];
+        let items = build_sources("borrowing", pages, 120);
+        let total: usize = items.iter().map(|i| est_tokens(&i.content)).sum();
+        assert!(total <= 120, "total={}", total);
+        assert!(!items.is_empty());
+        assert!(items[0].content.to_ascii_lowercase().contains("borrowing"), "c={}", items[0].content);
+        assert!(!items[0].content.contains(">>"), "markers leaked: {}", items[0].content);
+    }
+
+    #[test]
+    fn render_source_min_and_readable() {
+        let items = vec![SourceItem { title: "T".into(), url: "https://x/".into(), content: "body".into() }];
+        let mut p = FetchParams::default();
+        p.format = "json".into();
+        let out = render_source(&p, "q", &items, 1);
+        assert!(out.contains("\"k\":\"u\""), "out={}", out);
+        assert!(out.contains("\"x\":1"), "out={}", out);
+        assert!(out.contains("\"s\":[[\"T\",\"https://x/\",\"body\"]]"), "out={}", out);
+        p.full_json = true;
+        let out2 = render_source(&p, "q", &items, 0);
+        assert!(out2.contains("\"kind\":\"source\""), "out={}", out2);
+        assert!(out2.contains("\"id\":\"S1\""), "out={}", out2);
     }
 }

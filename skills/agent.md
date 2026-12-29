@@ -48,9 +48,11 @@ termagent view URL     # humans: full-screen TUI on a TTY; piped => plain markdo
 ```
 
 Feeds: RSS/Atom URLs extract like pages (items as `##` headings, `[L#]` refs; readable JSON `"mt":"feed"`).
-Search the web: termagent search rust programming language --max-results 5   (min JSON, "k":"s", R1 = first hit; ~66 tok/result)
+Search the web: termagent search rust programming language --max-results 5   (min JSON, "k":"e", R1 = first hit; ~66 tok/result)
                 termagent search rust --open 1 --max-tokens 1500          (search + open hit 1 in ONE call)
                 Supports site: operators in the query. REPL: search words --open N. API: GET /search?q=...&open=N.
+Sourcing agent (best one-call research): termagent source rust async traits --top 3 --max-tokens 2000
+  (searches, opens top hits in parallel, returns query excerpts under ONE budget; min JSON "k":"u", et = total content tokens). API: GET /source?q=...&top=3&max_tokens=2000.
 
 ## Bigger jobs
 
