@@ -3,6 +3,7 @@ mod tui;
 mod fetch;
 mod html;
 mod util;
+mod search;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.4.0";
+const VERSION: &str = "1.5.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -94,7 +95,7 @@ impl FetchParams {
     fn fetch_opts(&self) -> FetchOpts {
         FetchOpts {
             timeout_secs: self.timeout,
-            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.3.0 (AI-agent terminal browser; no-js)".to_string()),
+            user_agent: self.user_agent.clone().unwrap_or_else(|| format!("termagent/{} (AI-agent terminal browser; no-js)", VERSION)),
             cache_dir: Some(self.cache_dir.clone().unwrap_or_else(default_cache_dir)),
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
@@ -138,6 +139,8 @@ struct Cli {
     output: Option<String>,
     stdin: bool,
     clipboard: bool,
+    search_max: usize,
+    search_open: Option<usize>,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -152,6 +155,8 @@ fn parse_cli() -> Result<Cli, String> {
         output: None,
         stdin: false,
         clipboard: false,
+        search_max: 10,
+        search_open: None,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -221,6 +226,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--depth" => cli.params.depth = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --depth".to_string())?,
             "--max-pages" => cli.params.max_pages = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-pages".to_string())?,
             "--port" => cli.port = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --port".to_string())?,
+            "--max-results" => cli.search_max = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --max-results".to_string())?,
+            "--open" => cli.search_open = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --open".to_string())?),
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
@@ -240,7 +247,7 @@ fn parse_cli() -> Result<Cli, String> {
         i += 1;
     }
     // decide command
-    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "serve", "view", "tui", "cheatsheet", "help", "version"];
     if cli.cmd.is_empty() {
         if let Some(first) = cli.positional.first() {
             if known.contains(&first.as_str()) {
@@ -324,6 +331,7 @@ fn run(cli: Cli) -> i32 {
         "repl" | "interactive" => run_repl(&cli),
         "crawl" => run_crawl(&cli),
         "bench" => run_bench(&cli),
+        "search" => run_search(&cli),
         "serve" => run_serve(&cli),
         "view" | "tui" => {
             let mut params = cli.params.clone();
@@ -1499,13 +1507,43 @@ fn run_repl(cli: &Cli) -> i32 {
         };
         match cmd.as_str() {
             "quit" | "exit" | "q" => break,
-            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | help | quit"),
+            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | help | quit"),
             "open" | "goto" => {
                 if rest.is_empty() {
                     println!("usage: open <url>");
                 } else {
                     fills.clear();
                     open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                }
+            }
+            "search" => {
+                let (q, open_n) = match rest.rsplit_once("--open") {
+                    Some((before, after)) => (before.trim().to_string(), after.trim().parse::<usize>().ok()),
+                    None => (rest.clone(), None),
+                };
+                if q.is_empty() {
+                    println!("usage: search <words> [--open N]");
+                } else {
+                    match search_results(&params, &q, 10) {
+                        Ok(results) => {
+                            for (i, r) in results.iter().enumerate() {
+                                println!("R{}. {} — {}", i + 1, r.title, r.url);
+                                if !r.snippet.is_empty() {
+                                    println!("   {}", r.snippet);
+                                }
+                            }
+                            if let Some(n) = open_n {
+                                if n >= 1 && n <= results.len() {
+                                    let u = results[n - 1].url.clone();
+                                    fills.clear();
+                                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, true);
+                                } else {
+                                    println!("no result R{}", n);
+                                }
+                            }
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
                 }
             }
             "reload" => {
@@ -1880,6 +1918,138 @@ fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem
             error: Some(e),
         },
     }
+}
+
+fn write_stdout(s: &str) {
+    let mut so = std::io::stdout();
+    let _ = so.write_all(s.as_bytes());
+    if !s.ends_with('\n') {
+        let _ = so.write_all(b"\n");
+    }
+    let _ = so.flush();
+}
+
+/// Search the web via DuckDuckGo (html endpoint, lite fallback) and return
+/// parsed results. Search requests bypass cache + robots (they are
+/// user-triggered queries, not crawls) and are never cached.
+fn search_results(params: &FetchParams, query: &str, max: usize) -> Result<Vec<search::SearchResult>, String> {
+    let mut p = params.clone();
+    p.no_cache = true;
+    p.ignore_robots = true;
+    let agent = fetch::make_agent(p.timeout);
+    for lite in [false, true] {
+        let url = search::search_url(query, lite);
+        let res = fetch::fetch(&agent, &url, &p.fetch_opts(), &Request::get())?;
+        if res.status >= 400 {
+            continue;
+        }
+        let doc = html::parse(&res.body);
+        let results = search::parse_results(&doc, max);
+        if !results.is_empty() {
+            return Ok(results);
+        }
+    }
+    Err(format!(
+        "search returned no results for {:?} (engine blocked the request or no matches; try different words)",
+        query
+    ))
+}
+
+fn render_search(params: &FetchParams, query: &str, results: &[search::SearchResult]) -> String {
+    let fmt = if params.format.is_empty() {
+        if std::io::stdout().is_terminal() { "text".to_string() } else { "json".to_string() }
+    } else {
+        params.format.clone()
+    };
+    if fmt == "text" || fmt == "md" {
+        let mut out = format!("{} — {} results\n", query, results.len());
+        for (i, r) in results.iter().enumerate() {
+            out.push_str(&format!("R{}. {}\n   {}\n", i + 1, r.title, r.url));
+            if !r.snippet.is_empty() {
+                out.push_str(&format!("   {}\n", r.snippet));
+            }
+        }
+        return out.trim_end().to_string();
+    }
+    let readable = params.full_json || (std::io::stdout().is_terminal() && !params.min);
+    if readable {
+        let items: Vec<String> = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                format!(
+                    "{{\"id\":\"R{}\",\"title\":{},\"url\":{},\"snippet\":{}}}",
+                    i + 1,
+                    json_str(&r.title),
+                    json_str(&r.url),
+                    json_str(&r.snippet)
+                )
+            })
+            .collect();
+        format!(
+            "{{\"schema\":{},\"tool\":\"termagent\",\"kind\":\"search\",\"query\":{},\"count\":{},\"results\":[{}]}}",
+            SCHEMA,
+            json_str(query),
+            results.len(),
+            items.join(",")
+        )
+    } else {
+        let items: Vec<String> = results
+            .iter()
+            .map(|r| format!("[{},{},{}]", json_str(&r.title), json_str(&r.url), json_str(&r.snippet)))
+            .collect();
+        let arr = format!("[{}]", items.join(","));
+        format!(
+            "{{\"v\":2,\"k\":\"s\",\"q\":{},\"et\":{},\"r\":{}}}",
+            json_str(query),
+            est_tokens(&arr),
+            arr
+        )
+    }
+}
+
+fn run_search(cli: &Cli) -> i32 {
+    let params = &cli.params;
+    let query = cli.positional.join(" ");
+    if query.trim().is_empty() {
+        print_error(params, "search needs words: termagent search <query> [--max-results N] [--open N]");
+        return 1;
+    }
+    let max = cli.search_max.clamp(1, 20);
+    let results = match search_results(params, &query, max) {
+        Ok(r) => r,
+        Err(e) => {
+            print_error(params, &e);
+            return 1;
+        }
+    };
+    if let Some(n) = cli.search_open {
+        if n == 0 || n > results.len() {
+            print_error(params, &format!("--open {} out of range ({} results)", n, results.len()));
+            return 1;
+        }
+        let mut p2 = params.clone();
+        p2.url = results[n - 1].url.clone();
+        let agent = fetch::make_agent(p2.timeout);
+        return match fetch_page(&agent, &p2.url.clone(), &p2, &Request::get()) {
+            Ok((res, page)) => match render_output(&p2, &res, &page, &[]) {
+                Ok(out) => {
+                    write_stdout(&out);
+                    if p2.fail_on_http_error && res.status >= 400 { 1 } else { 0 }
+                }
+                Err(e) => {
+                    print_error(&p2, &e);
+                    1
+                }
+            },
+            Err(e) => {
+                print_error(&p2, &e);
+                1
+            }
+        };
+    }
+    write_stdout(&render_search(params, &query, &results));
+    0
 }
 
 fn run_crawl(cli: &Cli) -> i32 {
@@ -2367,12 +2537,12 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             paste_source = Some(body_str.clone());
         } else if trimmed.starts_with('{') {
             // JSON body: pull the known fields out of the flat object.
-            for key in ["url", "format", "query", "section", "click", "submit", "fill"] {
+            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q"] {
                 if let Some(v) = json_string_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes"] {
+            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open"] {
                 if let Some(v) = json_number_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
@@ -2399,7 +2569,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         (
             200,
             "text/plain; charset=utf-8",
-            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\n".to_string(),
+            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\nGET /search?q=<words>&max=<n>&open=<R#>\n".to_string(),
         )
     } else if path == "/fetch" && paste_source.is_some() {
         let src = paste_source.as_deref().unwrap_or("");
@@ -2439,8 +2609,41 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
             }
         }
+    } else if path == "/search" {
+        match params_from_query(&base_params, &query) {
+            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Ok(p) => {
+                let q = query.get("q").cloned().unwrap_or_default();
+                if q.is_empty() {
+                    (400, "application/json", "{\"schema\":1,\"error\":\"missing q\"}".to_string())
+                } else {
+                    let max: usize = query.get("max").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 20);
+                    match search_results(&p, &q, max) {
+                        Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                        Ok(results) => {
+                            let open_raw = query.get("open");
+                            let open_n = open_raw.and_then(|v| v.parse::<usize>().ok());
+                            let open_bad = open_raw.is_some() && open_n.is_none();
+                            let ct = if p.format == "text" { "text/plain; charset=utf-8" } else if p.format == "md" { "text/markdown; charset=utf-8" } else { "application/json" };
+                            if open_bad || open_n.map(|n| n == 0 || n > results.len()).unwrap_or(false) {
+                                (400, "application/json", format!("{{\"schema\":{},\"error\":\"open out of range ({} results)\"}}", SCHEMA, results.len()))
+                            } else if let Some(n) = open_n {
+                                let mut p2 = p.clone();
+                                p2.url = results[n - 1].url.clone();
+                                match execute_fetch(&p2) {
+                                    Ok(out) => (200, ct, out),
+                                    Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                                }
+                            } else {
+                                (200, ct, render_search(&p, &q, &results))
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=...\"}".to_string())
+        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=...\"}".to_string())
     };
     let _ = stream.write_all(http_response(code, ctype, &resp_body).as_bytes());
     let _ = stream.flush();
@@ -2473,7 +2676,7 @@ fn run_serve(cli: &Cli) -> i32 {
 
 // ---------------------------------------------------------------- texts
 
-const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent cheatsheet | termagent repl";
+const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent cheatsheet | termagent repl";
 
 const HELP: &str = "termagent — a from-scratch terminal browser built only for AI agents
 
@@ -2488,6 +2691,7 @@ Usage:
   termagent paste [file.html] [--clipboard]  extract pasted HTML/text from stdin (no fetch)
   termagent repl [url]                   scripted interactive session
   termagent crawl <url> --depth 1        site map as JSONL (parallel)
+  termagent search <words> [--open N]    web search, min-token results
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787            local HTTP API for agents
   termagent cheatsheet                   one-page agent learn card
@@ -2545,6 +2749,8 @@ Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a f
 Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
 Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
 Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
+Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit)
+                   termagent search words here --open 1           (search + open hit 1 in one call)
 Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)
 Offline/test:      termagent parse file.html --json        termagent bench URL file.html
 Rules: outputs are deterministic; refs (L#, C#) are stable for the same page+options.
@@ -2655,5 +2861,32 @@ mod tests2 {
         assert!(looks_like_file_path("page.xml"));
         assert!(!looks_like_file_path("https://example.com/page.html"));
         assert!(!looks_like_file_path("https://example.com"));
+    }
+}
+
+#[cfg(test)]
+mod tests3 {
+    use super::*;
+
+    #[test]
+    fn search_render_min_readable_text() {
+        let results = vec![search::SearchResult {
+            title: "Rust".into(),
+            url: "https://rust-lang.org/".into(),
+            snippet: "Rust site".into(),
+        }];
+        let mut p = FetchParams::default();
+        p.format = "json".into();
+        let out = render_search(&p, "rust", &results);
+        assert!(out.contains("\"k\":\"s\""), "out={}", out);
+        assert!(out.contains("\"r\":[[\"Rust\",\"https://rust-lang.org/\",\"Rust site\"]]"), "out={}", out);
+        p.full_json = true;
+        let out2 = render_search(&p, "rust", &results);
+        assert!(out2.contains("\"id\":\"R1\""), "out={}", out2);
+        assert!(out2.contains("\"kind\":\"search\""), "out={}", out2);
+        p.full_json = false;
+        p.format = "text".into();
+        let out3 = render_search(&p, "rust", &results);
+        assert!(out3.contains("R1. Rust"), "out={}", out3);
     }
 }

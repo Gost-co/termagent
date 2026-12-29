@@ -22,7 +22,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.4.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.5.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -251,6 +251,15 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
 
+## v1.5.0 changes
+
+- **Web search for agents** (`search` command): `termagent search <words>`
+  returns min-token results (`{"v":2,"k":"s",…}`, ~660 cl100k tokens for 10
+  hits); `--open N` searches and opens hit N in one call. DuckDuckGo
+  HTML/lite endpoints parsed by TermAgent's own parser — no API key, no new
+  dependencies. Also in the REPL (`search … --open N`) and API (`GET /search`).
+- Search snippets capped at 200 chars; results deduplicated, ads filtered.
+
 ## v1.4.0 changes
 
 - **Feeds**: RSS (`<item>`) and Atom (`<entry>`) documents extract to lean
@@ -314,6 +323,11 @@ and megabytes finding out.
   thin/empty. This is a deliberate speed/security trade-off: for agent
   reading, static content is the overwhelming majority of value. Check
   `--full` and `--query` before concluding a page is empty.
+* Search uses DuckDuckGo's HTML/lite endpoints (single engine, first results
+  page only — refine the query instead of paginating). The HTML endpoint is
+  meant for browsers; heavy automated use can be rate-limited, in which case
+  search fails with a clean JSON error. `site:` operators work as part of the
+  query.
 * Text/JSON/XML API responses pass through raw; true binary formats (PDF,
   images) are not rendered.
 * Forms: GET/POST `application/x-www-form-urlencoded` only; one `Set-Cookie`
@@ -352,7 +366,7 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 29 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 34 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls
