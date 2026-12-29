@@ -81,13 +81,16 @@ struct Stats {
 }
 
 /// One bottom-up pass (parent indices are always < child indices in our arena).
-fn compute_stats(doc: &Document) -> Vec<Stats> {
+fn compute_stats(doc: &Document, hidden: &[bool]) -> Vec<Stats> {
     let mut st = vec![Stats::default(); doc.nodes.len()];
     for i in (0..doc.nodes.len()).rev() {
         let node = &doc.nodes[i];
         if &*node.tag == "#text" {
             st[i].text_len = node.text.trim().len(); // bytes: only relative density matters
             continue;
+        }
+        if hidden.get(i).copied().unwrap_or(false) {
+            continue; // hidden subtree: contributes nothing to scoring
         }
         let mut s = Stats::default();
         match &*node.tag {
@@ -123,40 +126,605 @@ fn is_soft_skip_tag(tag: &str) -> bool {
     matches!(tag, "nav" | "footer" | "aside")
 }
 
-fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
-    // A site header (<header> as a child of body) is usually chrome, but a
-    // header inside <article> is content; only trust explicit roles plus
-    // hidden-ish markup here, and let the density score handle wrappers.
-    // Single pass over attrs, no allocations.
-    for (k, v) in &doc.nodes[id].attrs {
-        match k.as_str() {
-            "hidden" => return true,
-            "aria-hidden" => {
-                if v == "true" {
-                    return true;
+// ------------------------------------------------------------ hidden text
+//
+// "Hidden" means not perceivable by a sighted reader: the `hidden`
+// attribute, aria-hidden="true", inline or stylesheet rules that remove
+// the box (display:none, visibility:hidden/collapse, opacity:0,
+// font-size:0, transparent text, zero-size clipped boxes, off-screen
+// positioning, content-visibility:hidden, full clipping) and the common
+// utility-class spellings (hidden, d-none, invisible, sr-only,
+// visually-hidden, hide). Hidden subtrees are dropped in every mode,
+// including --full, from the rendered text, the outline, tables, the
+// main-content scoring stats, form controls and crawl link discovery.
+// Responsive utility pairs that re-show the box at some width
+// (`hidden md:block`, `d-none d-md-block`) are NOT treated as hidden:
+// an agent has no viewport, and the content is visible somewhere.
+// External stylesheets are never fetched (by design), so only inline
+// styles and internal <style> rules can be evaluated; @media/@supports
+// blocks and selectors with combinators/pseudo-classes are skipped.
+
+fn has_soft_skip_role(doc: &Document, id: usize) -> bool {
+    // Landmark roles that mark page chrome. Applied only in non-full
+    // mode; genuinely hidden subtrees are handled by `hidden_flags`.
+    matches!(
+        doc.attr(id, "role"),
+        Some("navigation") | Some("banner") | Some("contentinfo") | Some("complementary") | Some("search")
+    )
+}
+
+/// Split a style attribute / declaration block into normalized
+/// (property, value) pairs: property and value lower-cased, `!important`
+/// removed, CSS comments stripped. Splitting respects quotes and
+/// parentheses so `content:"a;b"` stays one declaration.
+fn parse_style_decls(style: &str) -> Vec<(String, String)> {
+    // Strip /* ... */ comments outside quotes, replacing each with a space.
+    let chars: Vec<char> = style.chars().collect();
+    let mut cleaned = String::with_capacity(style.len());
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                cleaned.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    cleaned.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                cleaned.push(c);
+                i += 1;
+            }
+            None if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                cleaned.push(' ');
+            }
+            None => {
+                cleaned.push(c);
+                i += 1;
+            }
+        }
+    }
+    // Split on top-level ';'.
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in cleaned.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
                 }
             }
-            "role" => {
-                if !full && matches!(v.as_str(), "navigation" | "banner" | "contentinfo" | "complementary" | "search") {
-                    return true;
-                }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                cur.push(c);
             }
-            "style" => {
-                // whitespace-insensitive check without building a cleaned copy:
-                // "display:none" / "visibility:hidden" with optional spaces
-                // around ':' and a case-insensitive property name.
-                let lower_needed = contains_ci_ascii(v, "display") || contains_ci_ascii(v, "visibility");
-                if lower_needed {
-                    let cleaned: String = v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-                    if cleaned.contains("display:none") || cleaned.contains("visibility:hidden") {
-                        return true;
-                    }
-                }
+            None if c == '(' => {
+                depth += 1;
+                cur.push(c);
             }
-            _ => {}
+            None if c == ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            None if c == ';' && depth <= 0 => segments.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    segments.push(cur);
+    let mut out = Vec::new();
+    for seg in segments {
+        if let Some(colon) = seg.find(':') {
+            let prop = seg[..colon].trim().to_ascii_lowercase();
+            if prop.is_empty() {
+                continue;
+            }
+            let mut val = seg[colon + 1..].trim().to_ascii_lowercase();
+            if let Some(stripped) = val.strip_suffix("!important") {
+                val = stripped.trim().to_string();
+            }
+            out.push((prop, val));
+        }
+    }
+    out
+}
+
+fn decl_get<'a>(props: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    props.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// True for CSS lengths that are numerically zero in any unit
+/// ("0", "0px", "0.0em", "0%"), false for keywords like "auto"/"thin".
+fn zero_length(v: &str) -> bool {
+    let num = v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    !num.is_empty() && num.parse::<f64>().map(|n| n == 0.0).unwrap_or(false)
+}
+
+/// Length in CSS pixels (em/rem treated as 16px); None for percentages
+/// and keywords, which cannot be judged without layout.
+fn px_value(v: &str) -> Option<f64> {
+    let v = v.trim();
+    let end = v.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(v.len());
+    if end == 0 {
+        return None;
+    }
+    let n: f64 = v[..end].parse().ok()?;
+    Some(match v[end..].trim() {
+        "" | "px" => n,
+        "em" | "rem" | "pc" => n * 16.0,
+        "pt" => n * 4.0 / 3.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        _ => return None,
+    })
+}
+
+/// True when a color value is fully transparent: the `transparent`
+/// keyword, rgba()/hsla() with alpha 0, or modern `rgb(... / 0)`.
+fn alpha_zero_color(v: &str) -> bool {
+    let v = v.trim();
+    if v == "transparent" {
+        return true;
+    }
+    if let Some(open) = v.find('(') {
+        let fname = &v[..open];
+        let inner = v[open + 1..].trim_end_matches(')');
+        if let Some(slash) = inner.rfind('/') {
+            return zero_length(inner[slash + 1..].trim());
+        }
+        if (fname == "rgba" || fname == "hsla") && inner.contains(',') {
+            let last = inner.rsplit(',').next().unwrap_or("").trim();
+            return zero_length(last);
         }
     }
     false
+}
+
+fn clip_path_hides(v: &str) -> bool {
+    let v = v.trim();
+    if let Some(rest) = v.strip_prefix("inset(") {
+        let inner = rest.trim_end_matches(')');
+        if let Some(first) = inner.split_whitespace().next() {
+            if let Some(pct) = first.strip_suffix('%') {
+                return pct.trim().parse::<f64>().map(|n| n >= 100.0).unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+fn clip_rect_hides(v: &str) -> bool {
+    let v = v.trim();
+    if let Some(rest) = v.strip_prefix("rect(") {
+        let inner = rest.trim_end_matches(')');
+        let toks: Vec<&str> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
+        return !toks.is_empty() && toks.iter().all(|t| zero_length(t));
+    }
+    false
+}
+
+/// Do these declarations make the box invisible? Shared by inline
+/// styles and (merged, cascade-resolved) stylesheet rules.
+fn props_hide_hidden(props: &[(String, String)]) -> bool {
+    if props.is_empty() {
+        return false;
+    }
+    let get = |name: &str| decl_get(props, name);
+    if get("display") == Some("none") {
+        return true;
+    }
+    if matches!(get("visibility"), Some("hidden") | Some("collapse")) {
+        return true;
+    }
+    if get("content-visibility") == Some("hidden") {
+        return true;
+    }
+    if let Some(o) = get("opacity") {
+        if zero_length(o) {
+            return true;
+        }
+    }
+    if let Some(fs) = get("font-size") {
+        if zero_length(fs) {
+            return true;
+        }
+    }
+    if let Some(col) = get("color") {
+        if alpha_zero_color(col) {
+            return true;
+        }
+    }
+    let overflow_hidden = ["overflow", "overflow-x", "overflow-y"]
+        .iter()
+        .any(|p| matches!(get(p), Some(v) if v.split_whitespace().any(|t| t == "hidden" || t == "clip")));
+    if overflow_hidden
+        && (get("width").map(zero_length).unwrap_or(false) || get("height").map(zero_length).unwrap_or(false))
+    {
+        return true;
+    }
+    if let Some(ti) = get("text-indent") {
+        if px_value(ti).map(|n| n <= -999.0).unwrap_or(false) {
+            return true;
+        }
+    }
+    if let Some(cp) = get("clip-path") {
+        if clip_path_hides(cp) {
+            return true;
+        }
+    }
+    if let Some(cl) = get("clip") {
+        if clip_rect_hides(cl) {
+            return true;
+        }
+    }
+    if matches!(get("position"), Some("absolute") | Some("fixed")) {
+        for p in ["left", "top"] {
+            if let Some(v) = get(p) {
+                if px_value(v).map(|n| n <= -999.0).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        // The visually-hidden recipe: a 1px (or 0px) absolutely
+        // positioned box with overflow hidden clips its text away.
+        let tiny = |p: &str| get(p).and_then(px_value).map(|n| (0.0..=1.0).contains(&n)).unwrap_or(false);
+        if overflow_hidden && tiny("width") && tiny("height") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tailwind-style display utilities, optionally variant-prefixed
+/// (`md:block`, `lg:flex`): these re-show a `hidden` element at some
+/// viewport width, so its content is not hidden text.
+fn display_restore_token(t: &str) -> bool {
+    let base = t.rsplit(':').next().unwrap_or(t);
+    matches!(
+        base,
+        "block" | "flex" | "grid" | "table" | "list-item" | "inline" | "inline-block" | "inline-flex" | "flow-root"
+    )
+}
+
+fn class_tokens_hide_hidden(tokens: &[String]) -> bool {
+    let has = |t: &str| tokens.iter().any(|x| x == t);
+    if has("hidden") && !tokens.iter().any(|t| display_restore_token(t)) {
+        return true;
+    }
+    if has("d-none") {
+        // Bootstrap: d-none unless a d-* display utility re-shows it
+        // at some breakpoint (d-block, d-md-flex, d-lg-inline-block).
+        let restored = tokens.iter().any(|t| {
+            t.starts_with("d-")
+                && t != "d-none"
+                && ["inline-block", "inline-flex", "table-cell", "table-row", "block", "flex", "grid", "table", "inline"]
+                    .iter()
+                    .any(|d| t.ends_with(d))
+        });
+        if !restored {
+            return true;
+        }
+    }
+    if has("visually-hidden") || has("sr-only") || has("screen-reader-only") {
+        return true;
+    }
+    if has("invisible") && !has("visible") {
+        return true;
+    }
+    if has("hide") {
+        return true; // Foundation-style .hide { display: none }
+    }
+    false
+}
+
+struct CssRule {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    props: Vec<(String, String)>,
+    order: usize,
+}
+
+struct CssSheet {
+    rules: Vec<CssRule>,
+    by_tag: HashMap<String, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+}
+
+impl CssSheet {
+    /// Cascade-resolve the simple rules matching this element
+    /// (specificity, then document order; later declarations win per
+    /// property) and report whether the result hides the box.
+    fn props_hide(&self, doc: &Document, id: usize) -> bool {
+        let node = &doc.nodes[id];
+        let mut cand: Vec<usize> = Vec::new();
+        if let Some(v) = self.by_tag.get(&*node.tag) {
+            cand.extend(v.iter().copied());
+        }
+        if let Some(v) = doc.attr(id, "id") {
+            if let Some(list) = self.by_id.get(v) {
+                cand.extend(list.iter().copied());
+            }
+        }
+        if let Some(class) = doc.attr(id, "class") {
+            for tok in class.split_whitespace() {
+                if let Some(list) = self.by_class.get(tok) {
+                    cand.extend(list.iter().copied());
+                }
+            }
+        }
+        if cand.is_empty() {
+            return false;
+        }
+        cand.sort_unstable();
+        cand.dedup();
+        let class_attr = doc.attr(id, "class").unwrap_or("");
+        let classes: Vec<&str> = class_attr.split_whitespace().collect();
+        let id_attr = doc.attr(id, "id");
+        cand.retain(|&ri| {
+            let r = &self.rules[ri];
+            r.tag.as_ref().map(|t| t == &*node.tag).unwrap_or(true)
+                && r.id.as_ref().map(|v| Some(v.as_str()) == id_attr).unwrap_or(true)
+                && r.classes.iter().all(|c| classes.contains(&c.as_str()))
+        });
+        if cand.is_empty() {
+            return false;
+        }
+        cand.sort_by_key(|&ri| {
+            let r = &self.rules[ri];
+            (
+                (if r.id.is_some() { 100usize } else { 0 }) + r.classes.len() * 10 + (if r.tag.is_some() { 1 } else { 0 }),
+                r.order,
+            )
+        });
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for ri in cand {
+            for (k, v) in &self.rules[ri].props {
+                if let Some(slot) = merged.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = v.clone();
+                } else {
+                    merged.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        props_hide_hidden(&merged)
+    }
+}
+
+/// Parse one simple selector (`div`, `.cls`, `#id`, `div.cls#a`,
+/// `.a.b`). Returns None for anything with combinators, pseudo
+/// classes/elements, attribute selectors or `*` — those cannot be
+/// evaluated reliably without a CSS engine.
+fn parse_simple_selector(sel: &str) -> Option<(Option<String>, Option<String>, Vec<String>)> {
+    let sel = sel.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    if sel.bytes().any(|b| matches!(b, b' ' | b'\t' | b'>' | b'+' | b'~' | b':' | b'[' | b']' | b'(' | b')' | b'*' | b'|')) {
+        return None;
+    }
+    let bytes = sel.as_bytes();
+    let mut tag: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut classes: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    if bytes[0] != b'.' && bytes[0] != b'#' {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+            i += 1;
+        }
+        tag = Some(sel[start..i].to_ascii_lowercase());
+    }
+    while i < bytes.len() {
+        let kind = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        let name = &sel[start..i];
+        match kind {
+            b'.' => classes.push(name.to_string()),
+            b'#' => {
+                if id.is_some() {
+                    return None;
+                }
+                id = Some(name.to_string());
+            }
+            _ => return None,
+        }
+    }
+    if tag.is_none() && id.is_none() && classes.is_empty() {
+        return None;
+    }
+    Some((tag, id, classes))
+}
+
+fn parse_css_rules(css: &str, rules: &mut Vec<CssRule>) {
+    // Strip /* ... */ comments.
+    let chars: Vec<char> = css.chars().collect();
+    let mut cleaned = String::with_capacity(css.len());
+    let mut ci = 0usize;
+    while ci < chars.len() {
+        if chars[ci] == '/' && ci + 1 < chars.len() && chars[ci + 1] == '*' {
+            ci += 2;
+            while ci + 1 < chars.len() && !(chars[ci] == '*' && chars[ci + 1] == '/') {
+                ci += 1;
+            }
+            ci = (ci + 2).min(chars.len());
+            cleaned.push(' ');
+        } else {
+            cleaned.push(chars[ci]);
+            ci += 1;
+        }
+    }
+    let b: Vec<char> = cleaned.chars().collect();
+    let mut order = rules.len();
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i] != '{' && b[i] != ';' {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == ';' {
+            i += 1; // @import and friends: no block to evaluate
+            continue;
+        }
+        let prelude: String = b[start..i].iter().collect();
+        // Find the matching close brace (at-rules nest).
+        let body_start = i + 1;
+        let mut depth = 0i32;
+        let mut j = i;
+        while j < b.len() {
+            if b[j] == '{' {
+                depth += 1;
+            } else if b[j] == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let body: String = b[body_start..j.min(b.len())].iter().collect();
+        i = if j < b.len() { j + 1 } else { j };
+        let prelude_t = prelude.trim();
+        if prelude_t.starts_with('@') {
+            continue; // @media/@supports/@keyframes are viewport-dependent: skipped
+        }
+        let props = parse_style_decls(&body);
+        if props.is_empty() {
+            continue;
+        }
+        for sel in prelude_t.split(',') {
+            if let Some((tag, id, classes)) = parse_simple_selector(sel) {
+                rules.push(CssRule { tag, id, classes, props: props.clone(), order });
+                order += 1;
+            }
+        }
+    }
+}
+
+/// The page's internal stylesheet, reduced to simple rules that can
+/// hide a box. External CSS is never fetched, so class-based hiding
+/// from linked stylesheets remains invisible to us (documented).
+fn stylesheet(doc: &Document) -> Option<CssSheet> {
+    let mut rules: Vec<CssRule> = Vec::new();
+    for (i, node) in doc.nodes.iter().enumerate() {
+        if &*node.tag == "style" {
+            let css = doc.subtree_text(i, 4);
+            if !css.trim().is_empty() {
+                parse_css_rules(&css, &mut rules);
+            }
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    let mut sheet = CssSheet { rules, by_tag: HashMap::new(), by_id: HashMap::new(), by_class: HashMap::new() };
+    for (idx, r) in sheet.rules.iter().enumerate() {
+        if let Some(t) = &r.tag {
+            sheet.by_tag.entry(t.clone()).or_default().push(idx);
+        }
+        if let Some(v) = &r.id {
+            sheet.by_id.entry(v.clone()).or_default().push(idx);
+        }
+        for c in &r.classes {
+            sheet.by_class.entry(c.clone()).or_default().push(idx);
+        }
+    }
+    Some(sheet)
+}
+
+fn element_is_hidden(doc: &Document, id: usize, sheet: Option<&CssSheet>) -> bool {
+    if doc.has_attr(id, "hidden") {
+        return true;
+    }
+    if let Some(v) = doc.attr(id, "aria-hidden") {
+        if v.trim().eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if let Some(style) = doc.attr(id, "style") {
+        if props_hide_hidden(&parse_style_decls(style)) {
+            return true;
+        }
+    }
+    if let Some(class) = doc.attr(id, "class") {
+        let tokens: Vec<String> = class.split_whitespace().map(|t| t.to_ascii_lowercase()).collect();
+        if class_tokens_hide_hidden(&tokens) {
+            return true;
+        }
+    }
+    if let Some(sheet) = sheet {
+        if sheet.props_hide(doc, id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Per-node hidden flags for the whole document (text nodes: false).
+/// Ancestor-hidden subtrees are handled by consumers propagating a
+/// blocked flag during traversal, exactly like skip tags.
+fn hidden_flags(doc: &Document) -> Vec<bool> {
+    let sheet = stylesheet(doc);
+    doc.nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| if &*node.tag == "#text" { false } else { element_is_hidden(doc, i, sheet.as_ref()) })
+        .collect()
+}
+
+/// Descendant text with hidden subtrees dropped (mirrors
+/// `Document::subtree_text` concatenation and depth cap).
+fn visible_subtree_text(doc: &Document, root: usize, hidden: &[bool], max_depth: usize) -> String {
+    if &*doc.nodes[root].tag != "#text" && hidden.get(root).copied().unwrap_or(false) {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    while let Some((id, depth)) = stack.pop() {
+        let node = &doc.nodes[id];
+        if &*node.tag == "#text" {
+            out.push_str(&node.text);
+            continue;
+        }
+        if depth > max_depth {
+            continue;
+        }
+        if id != root && hidden.get(id).copied().unwrap_or(false) {
+            continue;
+        }
+        for &c in node.children.iter().rev() {
+            stack.push((c, depth + 1));
+        }
+    }
+    out
 }
 
 fn boilerplate_hint(doc: &Document, id: usize) -> bool {
@@ -176,6 +744,7 @@ struct Renderer<'a> {
     doc: &'a Document,
     base: String,
     opts: &'a ExtractOpts,
+    hidden: &'a [bool],
     stats: &'a [Stats],
     links: Vec<LinkRef>,
     link_ids: HashMap<String, String>,
@@ -193,12 +762,15 @@ impl<'a> Renderer<'a> {
         if is_skip_tag(&node.tag) {
             return true;
         }
-        if self.opts.full {
-            // --full renders chrome (nav/footer/aside, landmark roles) too;
-            // only genuinely invisible subtrees are still dropped.
-            return has_skip_role(self.doc, id, true);
+        if self.hidden.get(id).copied().unwrap_or(false) {
+            // Genuinely invisible in every mode, including --full.
+            return true;
         }
-        if is_soft_skip_tag(&node.tag) || has_skip_role(self.doc, id, false) {
+        if self.opts.full {
+            // --full renders chrome (nav/footer/aside, landmark roles) too.
+            return false;
+        }
+        if is_soft_skip_tag(&node.tag) || has_soft_skip_role(self.doc, id) {
             return true;
         }
         // small boilerplate-looking widgets are dropped; big ones are left to scoring
@@ -213,10 +785,13 @@ impl<'a> Renderer<'a> {
         [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp"].iter().any(|e| path.ends_with(e))
     }
 
-    fn subtree_has_img(doc: &Document, root: usize) -> bool {
+    fn subtree_has_img(doc: &Document, root: usize, hidden: &[bool]) -> bool {
         let mut stack = vec![root];
         let mut guard = 0usize;
         while let Some(id) = stack.pop() {
+            if hidden.get(id).copied().unwrap_or(false) {
+                continue;
+            }
             if &*doc.nodes[id].tag == "img" {
                 return true;
             }
@@ -310,7 +885,7 @@ impl<'a> Renderer<'a> {
                     return;
                 }
                 let url = resolve_url(&self.base, href);
-                if Self::is_image_file_url(&url) && Self::subtree_has_img(self.doc, id) && (text.is_empty() || text.chars().count() > 80) {
+                if Self::is_image_file_url(&url) && Self::subtree_has_img(self.doc, id, self.hidden) && (text.is_empty() || text.chars().count() > 80) {
                     // Logo/file image anchor with long alt text: keep the
                     // words as prose, keep the file out of the link table.
                     if !text.is_empty() {
@@ -356,6 +931,16 @@ impl<'a> Renderer<'a> {
                 }
             }
             "input" | "select" | "textarea" | "button" => {}
+            "details" => {
+                // Closed <details> shows only its <summary> until opened.
+                let open = self.doc.has_attr(id, "open");
+                for &c in &node.children {
+                    if !open && &*self.doc.nodes[c].tag != "summary" {
+                        continue;
+                    }
+                    self.render_inline(c, cur, depth + 1);
+                }
+            }
             _ => {
                 for &c in &node.children {
                     self.render_inline(c, cur, depth + 1);
@@ -422,7 +1007,7 @@ impl<'a> Renderer<'a> {
             }
             "pre" => {
                 Self::flush(cur, out);
-                let raw = self.doc.subtree_text(id, 64);
+                let raw = visible_subtree_text(self.doc, id, self.hidden, 64);
                 let raw = raw.trim_matches('\n');
                 out.push("```".to_string());
                 if !raw.is_empty() {
@@ -475,7 +1060,20 @@ impl<'a> Renderer<'a> {
                     out.push(format!("_{}_", t));
                 }
             }
-            "div" | "section" | "article" | "main" | "body" | "html" | "header" | "span" | "fieldset" | "details" | "summary"
+            "details" => {
+                // Closed <details> shows only its <summary> until opened;
+                // the rest is hidden text (also under --full).
+                Self::flush(cur, out);
+                let open = self.doc.has_attr(id, "open");
+                for &c in &self.doc.nodes[id].children {
+                    if !open && &*self.doc.nodes[c].tag != "summary" {
+                        continue;
+                    }
+                    self.render(c, out, cur, depth + 1);
+                }
+                Self::flush(cur, out);
+            }
+            "div" | "section" | "article" | "main" | "body" | "html" | "header" | "span" | "fieldset" | "summary"
             | "#root" => {
                 for &c in &self.doc.nodes[id].children {
                     self.render(c, out, cur, depth + 1);
@@ -548,14 +1146,17 @@ impl<'a> Renderer<'a> {
         let mut rows_cells: Vec<Vec<String>> = Vec::new();
         // collect rows in document order without descending into nested tables
         let mut rows: Vec<usize> = Vec::new();
-        let mut stack: Vec<usize> = self.doc.nodes[id].children.iter().rev().cloned().collect();
-        while let Some(x) = stack.pop() {
+        let mut stack: Vec<(usize, bool)> = self.doc.nodes[id].children.iter().rev().map(|&c| (c, false)).collect();
+        while let Some((x, blocked)) = stack.pop() {
+            let blocked = blocked || self.hidden.get(x).copied().unwrap_or(false);
             let t = &self.doc.nodes[x].tag;
             if &**t == "tr" {
-                rows.push(x);
+                if !blocked {
+                    rows.push(x);
+                }
             } else if &**t != "table" {
                 for &c in self.doc.nodes[x].children.iter().rev() {
-                    stack.push(c);
+                    stack.push((c, blocked));
                 }
             }
         }
@@ -579,7 +1180,11 @@ impl<'a> Renderer<'a> {
                         cells.push(carried.clone());
                         col += 1;
                     }
-                    let t = self.inline_children(cell).replace('|', "/");
+                    let t = if self.hidden.get(cell).copied().unwrap_or(false) {
+                        String::new() // hidden cell: keep the column, drop the text
+                    } else {
+                        self.inline_children(cell).replace('|', "/")
+                    };
                     let span: usize = doc_colspan(self.doc, cell);
                     let rspan: usize = doc_rowspan(self.doc, cell, rows.len());
                     for _ in 0..span {
@@ -663,7 +1268,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usize, String) {
+fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool, hidden: &[bool]) -> (usize, String) {
     if full {
         return (body, "body(full)".to_string());
     }
@@ -679,7 +1284,8 @@ fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usi
         let blocked = ancestor_blocked
             || is_skip_tag(&node.tag)
             || is_soft_skip_tag(&node.tag)
-            || has_skip_role(doc, id, false)
+            || hidden.get(id).copied().unwrap_or(false)
+            || has_soft_skip_role(doc, id)
             || (stats[id].text_len < 2000 && boilerplate_hint(doc, id));
         if candidate && !blocked {
             let st = &stats[id];
@@ -745,6 +1351,7 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
         Some(b) => resolve_url(final_url, b),
         None => final_url.to_string(),
     };
+    let hidden = hidden_flags(doc);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stack: Vec<usize> = vec![0];
@@ -754,6 +1361,9 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
         if matches!(tag, "script" | "style" | "template" | "noscript") {
             continue;
         }
+        if hidden.get(id).copied().unwrap_or(false) {
+            continue; // hidden subtree: neither its links nor its text
+        }
         if tag == "a" {
             if let Some(href) = doc.attr(id, "href") {
                 let href = href.trim();
@@ -761,7 +1371,7 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
                     let abs = resolve_url(&base, href);
                     let abs = abs.split('#').next().unwrap_or(&abs).to_string();
                     if seen.insert(abs.clone()) {
-                        let text: String = collapse_ws(&doc.subtree_text(id, 6)).trim().chars().take(80).collect();
+                        let text: String = collapse_ws(&visible_subtree_text(doc, id, &hidden, 6)).trim().chars().take(80).collect();
                         out.push((abs, text));
                     }
                 }
@@ -775,13 +1385,13 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
 }
 
 
-fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control> {
-    // label-for map
+fn collect_controls(doc: &Document, final_url: &str, base: &str, hidden: &[bool]) -> Vec<Control> {
+    // label-for map (hidden labels and hidden spans inside labels excluded)
     let mut for_labels: HashMap<String, String> = HashMap::new();
     for (i, n) in doc.nodes.iter().enumerate() {
-        if &*n.tag == "label" {
+        if &*n.tag == "label" && !hidden.get(i).copied().unwrap_or(false) {
             if let Some(f) = doc.attr(i, "for") {
-                for_labels.insert(f.to_string(), collapse_ws(&doc.subtree_text(i, 32)));
+                for_labels.insert(f.to_string(), collapse_ws(&visible_subtree_text(doc, i, hidden, 32)));
             }
         }
     }
@@ -795,6 +1405,7 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
         id: usize,
         form: Option<Rc<FormCtx>>,
         base: &str,
+        hidden: &[bool],
         for_labels: &HashMap<String, String>,
         out: &mut Vec<Control>,
         next_form_index: &mut usize,
@@ -802,6 +1413,9 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
     ) {
         if depth > 400 {
             return;
+        }
+        if hidden.get(id).copied().unwrap_or(false) {
+            return; // controls in hidden subtrees are not live controls
         }
         let node = &doc.nodes[id];
         let tag_rc = node.tag.clone();
@@ -860,7 +1474,7 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
             "button" => {
                 let kind = doc.attr(id, "type").unwrap_or("submit").to_ascii_lowercase();
                 let name = doc.attr(id, "name").unwrap_or("").to_string();
-                let text = collapse_ws(&doc.subtree_text(id, 32));
+                let text = collapse_ws(&visible_subtree_text(doc, id, hidden, 32));
                 let label = doc.attr(id, "aria-label").map(|s| s.to_string()).unwrap_or(text);
                 let value = doc.attr(id, "value").unwrap_or("").to_string();
                 make!(kind, name, label, value, false, Vec::new());
@@ -877,8 +1491,11 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                 let mut value = String::new();
                 let mut stack: Vec<usize> = doc.nodes[id].children.iter().rev().cloned().collect();
                 while let Some(x) = stack.pop() {
+                    if hidden.get(x).copied().unwrap_or(false) {
+                        continue;
+                    }
                     if &*doc.nodes[x].tag == "option" {
-                        let lab = collapse_ws(&doc.subtree_text(x, 8));
+                        let lab = collapse_ws(&visible_subtree_text(doc, x, hidden, 8));
                         let v = doc.attr(x, "value").unwrap_or("").to_string();
                         if doc.has_attr(x, "selected") {
                             value = if v.is_empty() { lab.clone() } else { v.clone() };
@@ -910,17 +1527,17 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                     .or_else(|| doc.attr(id, "placeholder"))
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| name.clone());
-                let value = doc.subtree_text(id, 16);
+                let value = visible_subtree_text(doc, id, hidden, 16);
                 make!("textarea".to_string(), name, label, value, false, Vec::new());
             }
             _ => {}
         }
         for &c in &doc.nodes[id].children {
-            visit(doc, c, form_ctx.clone(), base, for_labels, out, next_form_index, depth + 1);
+            visit(doc, c, form_ctx.clone(), base, hidden, for_labels, out, next_form_index, depth + 1);
         }
     }
 
-    visit(doc, 0, None, base, &for_labels, &mut controls, &mut next_form_index, 0);
+    visit(doc, 0, None, base, hidden, &for_labels, &mut controls, &mut next_form_index, 0);
     let _ = final_url;
     controls
 }
@@ -1943,13 +2560,15 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         None => final_url.to_string(),
     };
     let body = doc.find_first("body").unwrap_or(0);
-    let stats = compute_stats(doc);
-    let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full);
+    let hidden = hidden_flags(doc);
+    let stats = compute_stats(doc, &hidden);
+    let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full, &hidden);
 
     let mut r = Renderer {
         doc,
         base: base.clone(),
         opts,
+        hidden: &hidden,
         stats: &stats,
         links: Vec::new(),
         link_ids: HashMap::new(),
@@ -1994,7 +2613,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
             title = h.text.clone();
         }
     }
-    let controls = collect_controls(doc, final_url, &base);
+    let controls = collect_controls(doc, final_url, &base, &hidden);
     let page = Page {
         title,
         description: doc.meta_description.clone(),
@@ -2900,5 +3519,166 @@ mod tests_deep {
         );
         let doc = crate::html::parse(&html);
         let _ = extract_structured(&doc); // must return, not abort
+    }
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+    use crate::html;
+
+    fn page(html: &str) -> Page {
+        let doc = html::parse(html);
+        extract(&doc, "https://ex.com/", &ExtractOpts::default())
+    }
+
+    #[test]
+    fn hidden_inline_styles_filtered() {
+        let p = page(
+            "<body><article><h1>Visible</h1>\
+             <p>Lead paragraph with enough visible text to be the main content of this page.</p>\
+             <div style=\"opacity:0\">SECRET opacity</div>\
+             <div style=\"font-size:0px\">SECRET fontsize</div>\
+             <div style=\"color:transparent\">SECRET color</div>\
+             <div style=\"color:rgba(10,10,10,0)\">SECRET rgba</div>\
+             <div style=\"visibility:collapse\">SECRET collapse</div>\
+             <div style=\"position:absolute;left:-9999px\">SECRET offscreen</div>\
+             <div style=\"text-indent:-9999px\">SECRET indent</div>\
+             <div style=\"width:0;height:0;overflow:hidden\">SECRET zerosize</div>\
+             <div style=\"clip-path:inset(100%)\">SECRET clip</div>\
+             <div style=\"content-visibility:hidden\">SECRET contentvisibility</div>\
+             <p aria-hidden=\"TRUE\">SECRET ariaupper</p>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body>",
+        );
+        for secret in [
+            "SECRET opacity",
+            "SECRET fontsize",
+            "SECRET color",
+            "SECRET rgba",
+            "SECRET collapse",
+            "SECRET offscreen",
+            "SECRET indent",
+            "SECRET zerosize",
+            "SECRET clip",
+            "SECRET contentvisibility",
+            "SECRET ariaupper",
+        ] {
+            assert!(!p.markdown.contains(secret), "leaked {} in: {}", secret, p.markdown);
+        }
+        assert!(p.markdown.contains("Lead paragraph"), "markdown: {}", p.markdown);
+    }
+
+    #[test]
+    fn hidden_attrs_and_spans_filtered_in_all_surfaces() {
+        let p = page(
+            "<body><article><h1>Visible heading</h1>\
+             <p>Lead paragraph with enough visible text to be the main content of this page.</p>\
+             <h2 hidden>SECRET hidden heading</h2>\
+             <p>Visible with <span style=\"display:none\">SECRET span</span> inline text.</p>\
+             <pre>code <span style=\"display:none\">SECRET pre</span> tail</pre>\
+             <table><tr><th>A</th><th>B</th></tr>\
+             <tr style=\"display:none\"><td>SECRET</td><td>row</td></tr>\
+             <tr><td>one</td><td style=\"visibility:hidden\">SECRET cell</td></tr>\
+             <tr hidden><td>SECRET</td><td>attr row</td></tr></table>\
+             <details><summary>Closed summary</summary><p>SECRET closed details</p></details>\
+             <details open><summary>Open summary</summary><p>Visible open details body.</p></details>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body>",
+        );
+        assert!(!p.markdown.contains("SECRET"), "markdown: {}", p.markdown);
+        assert!(!p.markdown.contains("closed details"), "markdown: {}", p.markdown);
+        assert!(p.markdown.contains("Closed summary"), "markdown: {}", p.markdown);
+        assert!(p.markdown.contains("Visible open details"), "markdown: {}", p.markdown);
+        assert!(p.markdown.contains("code tail") || p.markdown.contains("code"), "markdown: {}", p.markdown);
+        assert!(p.outline.iter().all(|o| !o.text.contains("SECRET")), "outline: {:?}", p.outline);
+        // visible table rows survive; the hidden cell leaves an empty column
+        assert!(p.markdown.contains("| one |"), "markdown: {}", p.markdown);
+    }
+
+    #[test]
+    fn hidden_utility_classes_filtered_but_responsive_restores_kept() {
+        let p = page(
+            "<body><article><h1>Visible</h1>\
+             <p>Lead paragraph with enough visible text to be the main content of this page.</p>\
+             <div class=\"hidden\">SECRET class hidden</div>\
+             <div class=\"d-none\">SECRET dnone</div>\
+             <div class=\"sr-only\">SECRET sronly</div>\
+             <div class=\"visually-hidden\">SECRET visuallyhidden</div>\
+             <div class=\"invisible\">SECRET invisible</div>\
+             <div class=\"hidden md:block\">Visible responsive paragraph kept here.</div>\
+             <div class=\"d-none d-md-block\">Visible bootstrap responsive kept.</div>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body>",
+        );
+        for secret in ["SECRET class hidden", "SECRET dnone", "SECRET sronly", "SECRET visuallyhidden", "SECRET invisible"] {
+            assert!(!p.markdown.contains(secret), "leaked {} in: {}", secret, p.markdown);
+        }
+        assert!(p.markdown.contains("Visible responsive paragraph kept"), "markdown: {}", p.markdown);
+        assert!(p.markdown.contains("Visible bootstrap responsive kept"), "markdown: {}", p.markdown);
+    }
+
+    #[test]
+    fn hidden_stylesheet_rules_filtered_with_cascade() {
+        let p = page(
+            "<html><head><style>\
+             .ghost{display:none} .vishid{visibility:hidden} .reShown{display:none} .reShown{display:block} \
+             div.tagged{opacity:0} #byid{font-size:0} @media screen{.mq{display:none}} \
+             </style></head><body><article><h1>Visible</h1>\
+             <p>Lead paragraph with enough visible text to be the main content of this page.</p>\
+             <p class=\"ghost\">SECRET stylesheet class</p>\
+             <p class=\"vishid\">SECRET stylesheet visibility</p>\
+             <p class=\"reShown\">Visible re-shown by later rule paragraph.</p>\
+             <div class=\"tagged\">SECRET tag class combo</div>\
+             <p id=\"byid\">SECRET stylesheet id</p>\
+             <p class=\"mq\">Media query ghost kept (viewport dependent).</p>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body></html>",
+        );
+        for secret in ["SECRET stylesheet class", "SECRET stylesheet visibility", "SECRET tag class combo", "SECRET stylesheet id"] {
+            assert!(!p.markdown.contains(secret), "leaked {} in: {}", secret, p.markdown);
+        }
+        assert!(p.markdown.contains("Visible re-shown"), "markdown: {}", p.markdown);
+        assert!(p.markdown.contains("Media query ghost kept"), "markdown: {}", p.markdown);
+    }
+
+    #[test]
+    fn hidden_controls_and_crawl_links_filtered() {
+        let html = "<body><article><h1>Visible</h1>\
+             <p>Lead paragraph with enough visible text to be the main content of this page.</p>\
+             <span hidden><a href=\"https://ex.com/hidden\">SECRET hidden link</a></span>\
+             <a href=\"https://ex.com/visible\">visible link</a>\
+             <form action=\"/ghost\" style=\"display:none\"><input name=\"ghostfield\" value=\"x\"></form>\
+             <form action=\"/go\"><input name=\"normalfield\" value=\"y\">\
+             <input type=\"hidden\" name=\"tok\" value=\"sekrit\"></form>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body>";
+        let doc = html::parse(html);
+        let p = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        // controls in hidden subtrees are gone; the visible form keeps its
+        // fields, including the type=hidden input (masked at render time)
+        assert!(p.controls.iter().all(|c| c.name != "ghostfield"), "controls: {:?}", p.controls);
+        assert!(p.controls.iter().any(|c| c.name == "normalfield"));
+        assert!(p.controls.iter().any(|c| c.name == "tok" && c.kind == "hidden"));
+        assert!(!p.markdown.contains("SECRET hidden link"), "markdown: {}", p.markdown);
+        let anchors = all_anchor_links(&doc, "https://ex.com/");
+        assert!(anchors.iter().all(|(u, _)| !u.contains("hidden")), "anchors: {:?}", anchors);
+        assert!(anchors.iter().any(|(u, _)| u.contains("visible")), "anchors: {:?}", anchors);
+    }
+
+    #[test]
+    fn full_mode_keeps_chrome_but_still_drops_hidden() {
+        let html = "<body><nav><p>Nav chrome text kept in full mode.</p></nav>\
+             <article><h1>Visible</h1><p>Lead paragraph with enough visible text to be the main content.</p>\
+             <p style=\"display:none\">SECRET still hidden in full</p>\
+             <p class=\"sr-only\">SECRET sr only in full</p>\
+             <p>Closing visible paragraph with enough text to round out the article properly.</p>\
+             </article></body>";
+        let doc = html::parse(html);
+        let opts = ExtractOpts { full: true, ..Default::default() };
+        let p = extract(&doc, "https://ex.com/", &opts);
+        assert!(p.markdown.contains("Nav chrome text kept"), "markdown: {}", p.markdown);
+        assert!(!p.markdown.contains("SECRET still hidden"), "markdown: {}", p.markdown);
+        assert!(!p.markdown.contains("SECRET sr only"), "markdown: {}", p.markdown);
     }
 }
