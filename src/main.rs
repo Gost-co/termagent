@@ -6,6 +6,7 @@ mod util;
 mod search;
 mod pdf;
 mod codecs;
+mod mcp;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
@@ -294,7 +295,7 @@ fn parse_cli() -> Result<Cli, String> {
         i += 1;
     }
     // decide command
-    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "source", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "search", "source", "serve", "mcp", "view", "tui", "cheatsheet", "help", "version"];
     if cli.cmd.is_empty() {
         if let Some(first) = cli.positional.first() {
             if known.contains(&first.as_str()) {
@@ -381,6 +382,7 @@ fn run(cli: Cli) -> i32 {
         "search" => run_search(&cli),
         "source" => run_source(&cli),
         "serve" => run_serve(&cli),
+        "mcp" => mcp::run(),
         "view" | "tui" => {
             let mut params = cli.params.clone();
             if let Some(u) = cli.positional.first() {
@@ -3806,7 +3808,7 @@ fn run_serve(cli: &Cli) -> i32 {
 
 // ---------------------------------------------------------------- texts
 
-const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent source <words> --top 3 | termagent cheatsheet | termagent repl";
+const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent source <words> --top 3 | termagent mcp (MCP server) | termagent cheatsheet | termagent repl";
 
 const HELP: &str = "termagent — a from-scratch terminal browser built only for AI agents
 
@@ -3826,6 +3828,8 @@ Usage:
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787 [--serve-token T] [--serve-allow-linklocal]
                                            local HTTP API for agents (Bearer auth; link-local blocked)
+  termagent mcp                            MCP server over stdio for MCP hosts (tools: fetch_url,
+                                           parse_html, search_web, source_search)
   termagent cheatsheet                   one-page agent learn card
 
 Fetch options:
