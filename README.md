@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.0 MB** (2,964,032 bytes, stripped).
+the bottleneck. The release binary is **3.1 MB** (3,062,336 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -193,8 +193,12 @@ versioned schema, stable IDs, explicit budgets:
   lines are emitted at most twice.
 * **Slice, don't skim:** `--section HEADING` returns only the section under a
   heading (`section_found:false` + the available headings when it misses);
-  `--tables-only` returns only table lines; `--compact` emits single-line
-  JSON (fewest possible tokens).
+  `--tables-only` returns only table lines; `--tables-json` returns them as
+  typed JSON arrays (`[[[cell, …], …], …]`); `--structured-only` reduces the
+  page to its embedded schema.org JSON-LD — typed records (FAQ q/a pairs,
+  Article headline/author/body, Product offers/ratings, Event,
+  BreadcrumbList) as compact JSON; `--compact` emits single-line JSON
+  (fewest possible tokens).
 * **Paste, don't fetch:** `termagent paste [--clipboard]` (or `fetch --stdin`)
   runs piped HTML/markdown through the identical pipeline — budgets, chunks,
   sections, compact JSON — with zero network. Via the API: `POST /fetch`
@@ -394,8 +398,10 @@ and megabytes finding out.
   offsets for stateless clients, so refining the query usually beats
   paging. Heavy automated use can be rate-limited (clean JSON error,
   exit 1). `site:` operators work inside the query.
-* PDFs: text-layer extraction only (FlateDecode streams) — no layout, no
-  scanned/image-only or encrypted PDFs (reported honestly in content).
+* PDFs: text-layer extraction with `ToUnicode` CMap decoding (CID fonts
+  included), `/Length`-aware stream slicing, and control-char cleanup —
+  no layout, no scanned/image-only or encrypted PDFs (reported honestly
+  in content).
   Images are described by format/dimensions, never rendered; SVG yields
   its text/labels. JSON APIs are minified to a single line.
 * Forms: GET (query), POST urlencoded / `multipart/form-data` (file uploads

@@ -55,6 +55,8 @@ pub struct Page {
     pub main_tag: String,
     pub dropped_dup_lines: usize,
     pub tables: usize,
+    pub structured: String,
+    pub tables_data: Vec<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +181,7 @@ struct Renderer<'a> {
     link_ids: HashMap<String, String>,
     outline: Vec<OutlineItem>,
     tables: usize,
+    tables_data: Vec<Vec<Vec<String>>>,
 }
 
 impl<'a> Renderer<'a> {
@@ -542,6 +545,7 @@ impl<'a> Renderer<'a> {
 
     fn render_table(&mut self, id: usize, out: &mut Vec<String>) {
         self.tables += 1;
+        let mut rows_cells: Vec<Vec<String>> = Vec::new();
         // collect rows in document order without descending into nested tables
         let mut rows: Vec<usize> = Vec::new();
         let mut stack: Vec<usize> = self.doc.nodes[id].children.iter().rev().cloned().collect();
@@ -577,6 +581,7 @@ impl<'a> Renderer<'a> {
             if !any_cell || cells.iter().all(|c| c.is_empty()) {
                 continue;
             }
+            rows_cells.push(cells.clone());
             out.push(format!("| {} |", cells.join(" | ")));
             if ri == 0 && all_th {
                 first_header = true;
@@ -585,6 +590,9 @@ impl<'a> Renderer<'a> {
             }
         }
         let _ = first_header;
+        if !rows_cells.is_empty() {
+            self.tables_data.push(rows_cells);
+        }
     }
 }
 
@@ -1003,6 +1011,8 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
         main_tag: "feed".to_string(),
         dropped_dup_lines: 0,
         tables: 0,
+        structured: String::new(),
+        tables_data: Vec::new(),
     }
 }
 
@@ -1220,6 +1230,524 @@ fn add_embedded_para(raw: &str, paras: &mut Vec<String>, seen: &mut HashSet<Stri
     }
 }
 
+// ------------------------------------------------------------ JSON-LD structured data
+
+#[derive(Debug, Clone)]
+enum JVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
+}
+
+fn j_skip_ws(c: &[char], i: &mut usize) {
+    while *i < c.len() && c[*i].is_whitespace() {
+        *i += 1;
+    }
+}
+
+fn j_parse_string(c: &[char], i: &mut usize) -> Option<String> {
+    if c.get(*i) != Some(&'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < c.len() {
+        let ch = c[*i];
+        *i += 1;
+        match ch {
+            '"' => return Some(out),
+            '\\' => {
+                let e = *c.get(*i)?;
+                *i += 1;
+                match e {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = c.get(*i..*i + 4)?.iter().collect();
+                        let mut code = u32::from_str_radix(&hex, 16).ok()?;
+                        *i += 4;
+                        if (0xD800..0xDC00).contains(&code) {
+                            if c.get(*i) == Some(&'\\') && c.get(*i + 1) == Some(&'u') {
+                                if let Some(hex2) = c.get(*i + 2..*i + 6).map(|h| h.iter().collect::<String>()) {
+                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                        if (0xDC00..0xE000).contains(&low) {
+                                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                            *i += 6;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    other => out.push(other),
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn j_expect(c: &[char], i: &mut usize, lit: &str) -> Option<()> {
+    for lc in lit.chars() {
+        if c.get(*i) != Some(&lc) {
+            return None;
+        }
+        *i += 1;
+    }
+    Some(())
+}
+
+fn j_parse_value(c: &[char], i: &mut usize) -> Option<JVal> {
+    j_skip_ws(c, i);
+    match *c.get(*i)? {
+        '{' => {
+            *i += 1;
+            let mut obj: Vec<(String, JVal)> = Vec::new();
+            j_skip_ws(c, i);
+            if c.get(*i) == Some(&'}') {
+                *i += 1;
+                return Some(JVal::Obj(obj));
+            }
+            loop {
+                j_skip_ws(c, i);
+                let key = j_parse_string(c, i)?;
+                j_skip_ws(c, i);
+                if c.get(*i) != Some(&':') {
+                    return None;
+                }
+                *i += 1;
+                let val = j_parse_value(c, i)?;
+                obj.push((key, val));
+                j_skip_ws(c, i);
+                match c.get(*i) {
+                    Some(',') => {
+                        *i += 1;
+                    }
+                    Some('}') => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(JVal::Obj(obj))
+        }
+        '[' => {
+            *i += 1;
+            let mut arr: Vec<JVal> = Vec::new();
+            j_skip_ws(c, i);
+            if c.get(*i) == Some(&']') {
+                *i += 1;
+                return Some(JVal::Arr(arr));
+            }
+            loop {
+                arr.push(j_parse_value(c, i)?);
+                j_skip_ws(c, i);
+                match c.get(*i) {
+                    Some(',') => {
+                        *i += 1;
+                    }
+                    Some(']') => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(JVal::Arr(arr))
+        }
+        '"' => Some(JVal::Str(j_parse_string(c, i)?)),
+        't' => {
+            j_expect(c, i, "true")?;
+            Some(JVal::Bool(true))
+        }
+        'f' => {
+            j_expect(c, i, "false")?;
+            Some(JVal::Bool(false))
+        }
+        'n' => {
+            j_expect(c, i, "null")?;
+            Some(JVal::Null)
+        }
+        '-' | '0'..='9' => {
+            let start = *i;
+            while *i < c.len() && matches!(c[*i], '-' | '+' | '.' | 'e' | 'E' | '0'..='9') {
+                *i += 1;
+            }
+            Some(JVal::Num(c[start..*i].iter().collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Minimal JSON parser for JSON-LD blocks (lenient: trailing content is
+/// ignored, invalid escapes pass through literally).
+fn parse_json(s: &str) -> Option<JVal> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    j_parse_value(&chars, &mut i)
+}
+
+fn jval_write(v: &JVal, out: &mut String) {
+    match v {
+        JVal::Null => out.push_str("null"),
+        JVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JVal::Num(n) => out.push_str(n),
+        JVal::Str(s) => out.push_str(&crate::util::json_str(s)),
+        JVal::Arr(a) => {
+            out.push('[');
+            for (k, x) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                jval_write(x, out);
+            }
+            out.push(']');
+        }
+        JVal::Obj(o) => {
+            out.push('{');
+            for (k, (key, val)) in o.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push_str(&crate::util::json_str(key));
+                out.push(':');
+                jval_write(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn jget<'a>(v: &'a JVal, key: &str) -> Option<&'a JVal> {
+    match v {
+        JVal::Obj(o) => o.iter().find(|(k, _)| k == key).map(|(_, val)| val),
+        _ => None,
+    }
+}
+
+fn jstr(v: &JVal) -> Option<&str> {
+    match v {
+        JVal::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// A value's display name: the string itself, or an object's "name".
+fn jname(v: &JVal) -> Option<String> {
+    match v {
+        JVal::Str(s) => Some(s.clone()),
+        JVal::Obj(_) => jget(v, "name").and_then(jstr).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn jaddr(v: &JVal) -> Option<String> {
+    match v {
+        JVal::Str(s) => Some(s.clone()),
+        JVal::Obj(_) => {
+            let mut parts: Vec<String> = Vec::new();
+            for k in ["name", "streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry"] {
+                if let Some(s) = jget(v, k).and_then(jstr) {
+                    if !s.is_empty() {
+                        parts.push(s.to_string());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(", "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn jpush_str(fields: &mut Vec<(String, JVal)>, key: &str, v: &JVal) {
+    if fields.iter().any(|(k, _)| k == key) {
+        return;
+    }
+    if let Some(s) = jstr(v) {
+        if !s.is_empty() {
+            fields.push((key.to_string(), JVal::Str(s.to_string())));
+        }
+    }
+}
+
+fn jpush_name(fields: &mut Vec<(String, JVal)>, key: &str, v: &JVal) {
+    if fields.iter().any(|(k, _)| k == key) {
+        return;
+    }
+    if let Some(n) = jname(v) {
+        if !n.is_empty() {
+            fields.push((key.to_string(), JVal::Str(n)));
+        }
+    }
+}
+
+/// Copy remaining scalar fields of an entity (generic @type fallback and
+/// top-up for the typed builders): strings/numbers/bools as-is, objects
+/// with a "name" as that name, short scalar arrays as-is. Keys already
+/// present win; capped to keep output bounded.
+fn jgeneric(v: &JVal, fields: &mut Vec<(String, JVal)>) {
+    if let JVal::Obj(o) = v {
+        for (k, val) in o {
+            if fields.len() >= 24 {
+                break;
+            }
+            if matches!(k.as_str(), "@context" | "@id" | "@type") {
+                continue;
+            }
+            if fields.iter().any(|ek| &ek.0 == k) {
+                continue;
+            }
+            match val {
+                JVal::Str(_) | JVal::Num(_) | JVal::Bool(_) => fields.push((k.clone(), val.clone())),
+                JVal::Obj(_) => {
+                    if let Some(n) = jname(val) {
+                        fields.push((k.clone(), JVal::Str(n)));
+                    }
+                }
+                JVal::Arr(a) if a.len() <= 8 && a.iter().all(|x| matches!(x, JVal::Str(_) | JVal::Num(_))) => {
+                    fields.push((k.clone(), val.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Normalize one schema.org entity into a compact typed record. Returns
+/// None when nothing beyond the type would be emitted.
+fn structured_record(v: &JVal) -> Option<JVal> {
+    let ty = match jget(v, "@type") {
+        Some(JVal::Str(s)) => s.clone(),
+        Some(JVal::Arr(a)) => a.iter().find_map(jstr)?.to_string(),
+        _ => return None,
+    };
+    let mut fields: Vec<(String, JVal)> = vec![("type".to_string(), JVal::Str(ty.clone()))];
+    match ty.as_str() {
+        "FAQPage" => {
+            let mut qa: Vec<JVal> = Vec::new();
+            if let Some(JVal::Arr(items)) = jget(v, "mainEntity") {
+                for it in items {
+                    let q = jget(it, "name").and_then(jstr).unwrap_or("");
+                    let a = match jget(it, "acceptedAnswer") {
+                        Some(ans @ JVal::Obj(_)) => jget(ans, "text").and_then(jstr).unwrap_or(""),
+                        Some(JVal::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    if !q.is_empty() {
+                        qa.push(JVal::Obj(vec![
+                            ("q".to_string(), JVal::Str(q.to_string())),
+                            ("a".to_string(), JVal::Str(a.to_string())),
+                        ]));
+                    }
+                }
+            }
+            if !qa.is_empty() {
+                fields.push(("questions".to_string(), JVal::Arr(qa)));
+            }
+        }
+        "Article" | "NewsArticle" | "BlogPosting" | "Report" | "ScholarlyArticle" => {
+            if let Some(h) = jget(v, "headline").and_then(jstr) {
+                fields.push(("headline".to_string(), JVal::Str(h.to_string())));
+            }
+            if let Some(auth) = jget(v, "author") {
+                match auth {
+                    JVal::Arr(a) => {
+                        if let Some(n) = a.first().and_then(jname) {
+                            fields.push(("author".to_string(), JVal::Str(n)));
+                        }
+                    }
+                    other => jpush_name(&mut fields, "author", other),
+                }
+            }
+            for k in ["datePublished", "dateModified", "description", "url", "inLanguage"] {
+                if let Some(val) = jget(v, k) {
+                    jpush_str(&mut fields, k, val);
+                }
+            }
+            if let Some(pubv) = jget(v, "publisher") {
+                jpush_name(&mut fields, "publisher", pubv);
+            }
+            if let Some(body) = jget(v, "articleBody").and_then(jstr) {
+                fields.push(("articleBody".to_string(), JVal::Str(truncate_chars(body, 1500))));
+            }
+        }
+        "Product" => {
+            if let Some(val) = jget(v, "name") {
+                jpush_str(&mut fields, "name", val);
+            }
+            if let Some(val) = jget(v, "description") {
+                jpush_str(&mut fields, "description", val);
+            }
+            if let Some(val) = jget(v, "brand") {
+                jpush_name(&mut fields, "brand", val);
+            }
+            let offers = match jget(v, "offers") {
+                Some(JVal::Arr(a)) => a.first(),
+                Some(o @ JVal::Obj(_)) => Some(o),
+                _ => None,
+            };
+            if let Some(off) = offers {
+                let mut of: Vec<(String, JVal)> = Vec::new();
+                for k in ["price", "priceCurrency", "availability", "url"] {
+                    if let Some(val) = jget(off, k) {
+                        match val {
+                            JVal::Str(s) => of.push((k.to_string(), JVal::Str(s.clone()))),
+                            JVal::Num(n) => of.push((k.to_string(), JVal::Num(n.clone()))),
+                            _ => {}
+                        }
+                    }
+                }
+                if !of.is_empty() {
+                    fields.push(("offers".to_string(), JVal::Obj(of)));
+                }
+            }
+            if let Some(rating) = jget(v, "aggregateRating") {
+                let mut rf: Vec<(String, JVal)> = Vec::new();
+                for k in ["ratingValue", "reviewCount", "bestRating"] {
+                    if let Some(val) = jget(rating, k) {
+                        match val {
+                            JVal::Num(n) => rf.push((k.to_string(), JVal::Num(n.clone()))),
+                            JVal::Str(s) => rf.push((k.to_string(), JVal::Str(s.clone()))),
+                            _ => {}
+                        }
+                    }
+                }
+                if !rf.is_empty() {
+                    fields.push(("aggregateRating".to_string(), JVal::Obj(rf)));
+                }
+            }
+        }
+        "Event" => {
+            for k in ["name", "startDate", "endDate", "description", "url"] {
+                if let Some(val) = jget(v, k) {
+                    jpush_str(&mut fields, k, val);
+                }
+            }
+            if let Some(loc) = jget(v, "location") {
+                if let Some(a) = jaddr(loc) {
+                    fields.push(("location".to_string(), JVal::Str(a)));
+                }
+            }
+            if let Some(org) = jget(v, "organizer") {
+                jpush_name(&mut fields, "organizer", org);
+            }
+            if let Some(off) = jget(v, "offers") {
+                if let Some(p) = jget(off, "price") {
+                    match p {
+                        JVal::Num(n) => fields.push(("price".to_string(), JVal::Num(n.clone()))),
+                        JVal::Str(s) => fields.push(("price".to_string(), JVal::Str(s.clone()))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "BreadcrumbList" => {
+            let mut items: Vec<JVal> = Vec::new();
+            if let Some(JVal::Arr(list)) = jget(v, "itemListElement") {
+                for it in list {
+                    let mut rec: Vec<(String, JVal)> = Vec::new();
+                    let item = jget(it, "item");
+                    let name = jget(it, "name").and_then(jstr).map(|s| s.to_string()).or_else(|| item.and_then(jname));
+                    if let Some(n) = name {
+                        rec.push(("name".to_string(), JVal::Str(n)));
+                    }
+                    let url = item.and_then(jstr).or_else(|| jget(it, "item").and_then(|x| jget(x, "url")).and_then(jstr));
+                    if let Some(u) = url {
+                        rec.push(("url".to_string(), JVal::Str(u.to_string())));
+                    }
+                    if !rec.is_empty() {
+                        items.push(JVal::Obj(rec));
+                    }
+                }
+            }
+            if !items.is_empty() {
+                fields.push(("items".to_string(), JVal::Arr(items)));
+            }
+        }
+        _ => {}
+    }
+    jgeneric(v, &mut fields);
+    if fields.len() < 2 {
+        None
+    } else {
+        Some(JVal::Obj(fields))
+    }
+}
+
+fn structured_from_jsonld(v: &JVal, out: &mut Vec<JVal>) {
+    if out.len() >= 20 {
+        return;
+    }
+    match v {
+        JVal::Arr(a) => {
+            for x in a {
+                structured_from_jsonld(x, out);
+            }
+        }
+        JVal::Obj(_) => {
+            if let Some(JVal::Arr(g)) = jget(v, "@graph") {
+                for x in g {
+                    structured_from_jsonld(x, out);
+                }
+            }
+            if let Some(rec) = structured_record(v) {
+                out.push(rec);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// All JSON-LD entities on the page, normalized to typed records and
+/// serialized as one compact JSON array ("" when the page has none).
+pub fn extract_structured(doc: &Document) -> String {
+    let mut records: Vec<JVal> = Vec::new();
+    for id in 0..doc.nodes.len() {
+        if &*doc.nodes[id].tag != "script" {
+            continue;
+        }
+        let ty = doc.attr(id, "type").unwrap_or("");
+        if !ty.to_ascii_lowercase().contains("ld+json") {
+            continue;
+        }
+        let t = doc.subtree_text(id, 8);
+        if let Some(v) = parse_json(&t) {
+            structured_from_jsonld(&v, &mut records);
+        }
+        if records.len() >= 20 {
+            break;
+        }
+    }
+    if records.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[");
+    for (k, r) in records.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        jval_write(r, &mut out);
+    }
+    out.push(']');
+    out
+}
+
 /// Mine text from embedded app state: <noscript> fallbacks and JSON blobs
 /// in <script> (ld+json articleBody, __NEXT_DATA__, Next.js flight payloads,
 /// window.__INITIAL_STATE__,
@@ -1294,6 +1822,8 @@ fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &
         main_tag: "embedded-data".into(),
         dropped_dup_lines: 0,
         tables: 0,
+        structured: String::new(),
+        tables_data: Vec::new(),
     })
 }
 
@@ -1385,6 +1915,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         link_ids: HashMap::new(),
         outline: Vec::new(),
         tables: 0,
+        tables_data: Vec::new(),
     };
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -1435,6 +1966,8 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         main_tag: main_desc,
         dropped_dup_lines: dropped,
         tables: r.tables,
+        structured: extract_structured(doc),
+        tables_data: r.tables_data.clone(),
     };
     // JS-shell fallback: visible text is thin but the page embeds its data
     // (SSR/hydration JSON, ld+json, <noscript>) — mine it instead of
@@ -1819,10 +2352,74 @@ fn emit_excerpt_blocks(lines: &[&str], matches: &[(usize, bool)], cap: usize) ->
     out
 }
 
+/// Porter-lite stemming for query matching: enough to equate
+/// borrowing/borrowed/borrows, running/run, studies/study. Applied to
+/// both query terms and page words, so consistency matters more than
+/// linguistic perfection.
+fn stem_word(w: &str) -> String {
+    let mut s: String = w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    if let Some(x) = s.strip_suffix("'s") {
+        s = x.to_string();
+    }
+    fn dedouble(x: &str) -> String {
+        let b: Vec<char> = x.chars().collect();
+        let n = b.len();
+        if n >= 3 && b[n - 1] == b[n - 2] && !"aeiou".contains(b[n - 1]) {
+            b[..n - 1].iter().collect()
+        } else {
+            x.to_string()
+        }
+    }
+    if s.len() > 4 && s.ends_with("ies") {
+        s.truncate(s.len() - 3);
+        s.push('y');
+    } else if s.len() > 5 && s.ends_with("ing") {
+        s.truncate(s.len() - 3);
+        s = dedouble(&s);
+    } else if s.len() > 4 && s.ends_with("ed") {
+        s.truncate(s.len() - 2);
+        s = dedouble(&s);
+    } else if s.len() > 4 && (s.ends_with("ches") || s.ends_with("shes") || s.ends_with("sses") || s.ends_with("xes") || s.ends_with("zes")) {
+        s.truncate(s.len() - 2);
+    } else if s.len() > 3 && s.ends_with('s') && !s.ends_with("ss") {
+        s.truncate(s.len() - 1);
+    } else if s.len() > 5 && s.ends_with("ly") {
+        s.truncate(s.len() - 2);
+    }
+    s
+}
+
+/// (distinct terms matched, total matching words) for one line, using
+/// stemmed whole-word matching plus a substring fallback for terms of
+/// 4+ chars (so query "owner" still hits "ownership", but "cat" does
+/// not hit "category").
+fn line_term_score(line: &str, terms: &[String]) -> (usize, usize) {
+    let mut seen: Vec<bool> = vec![false; terms.len()];
+    let mut occ = 0usize;
+    for w in line.split(|c: char| !c.is_alphanumeric()) {
+        if w.len() < 2 {
+            continue;
+        }
+        let st = stem_word(w);
+        if st.len() < 2 {
+            continue;
+        }
+        let wl = w.to_ascii_lowercase();
+        for (ti, tm) in terms.iter().enumerate() {
+            if st == *tm || (tm.len() >= 4 && wl.contains(tm.as_str())) {
+                seen[ti] = true;
+                occ += 1;
+            }
+        }
+    }
+    (seen.iter().filter(|&&x| x).count(), occ)
+}
+
 /// In-page find. Exact-phrase matching first (the documented behavior);
-/// when the phrase never occurs, multi-word queries fall back to
-/// term-AND matching (lines containing every term, then all-but-one),
-/// ranked by coverage. Context lines are emitted once across blocks.
+/// when the phrase never occurs, queries fall back to stemmed term
+/// matching: lines matching every term (then all-but-one), ranked by
+/// distinct-term coverage, hit count, and a heading bonus, emitted
+/// best-first with line numbers. Context lines are emitted once.
 pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -1839,30 +2436,40 @@ pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
         let m: Vec<(usize, bool)> = phrase.iter().map(|&i| (i, true)).collect();
         return (emit_excerpt_blocks(&lines, &m, 30), phrase.len());
     }
-    let terms: Vec<String> = q.split_whitespace().map(|w| w.to_string()).collect();
-    if terms.len() < 2 {
+    let mut terms: Vec<String> = Vec::new();
+    for w in q.split_whitespace() {
+        let st = stem_word(w);
+        if st.len() >= 2 && !terms.contains(&st) {
+            terms.push(st);
+        }
+    }
+    if terms.is_empty() {
         return (String::new(), 0);
     }
-    let score: Vec<usize> = lines
-        .iter()
-        .map(|l| terms.iter().filter(|tm| contains_ci_ascii(l, tm)).count())
-        .collect();
+    let scores: Vec<(usize, usize)> = lines.iter().map(|l| line_term_score(l, &terms)).collect();
     let full = terms.len();
-    let mut threshold = full;
-    let mut cands: Vec<usize> = score.iter().enumerate().filter(|(_, &s)| s >= threshold).map(|(i, _)| i).collect();
-    if cands.is_empty() {
-        threshold = full - 1;
-        cands = score.iter().enumerate().filter(|(_, &s)| s >= threshold).map(|(i, _)| i).collect();
+    let mut cands: Vec<usize> = scores.iter().enumerate().filter(|(_, s)| s.0 >= full).map(|(i, _)| i).collect();
+    if cands.is_empty() && full >= 2 {
+        cands = scores.iter().enumerate().filter(|(_, s)| s.0 >= full - 1).map(|(i, _)| i).collect();
     }
     if cands.is_empty() {
         return (String::new(), 0);
     }
-    let mut ranked = cands.clone();
-    ranked.sort_by_key(|&i| std::cmp::Reverse(score[i]));
-    ranked.truncate(30);
-    ranked.sort_unstable();
-    let m: Vec<(usize, bool)> = ranked.iter().map(|&i| (i, score[i] >= full)).collect();
-    (emit_excerpt_blocks(&lines, &m, 30), cands.len())
+    let total = cands.len();
+    // Rank best-first: distinct terms, then hits (heading matches count
+    // extra), then document order. Emitted in that order — line numbers
+    // in each block still pin the excerpt to its source position.
+    cands.sort_by(|&a, &b| {
+        let rank = |i: usize| {
+            let (d, o) = scores[i];
+            let bonus = if lines[i].trim_start().starts_with('#') { 3 } else { 0 };
+            (d, o + bonus)
+        };
+        rank(b).cmp(&rank(a)).then(a.cmp(&b))
+    });
+    cands.truncate(30);
+    let m: Vec<(usize, bool)> = cands.iter().map(|&i| (i, scores[i].0 >= full)).collect();
+    (emit_excerpt_blocks(&lines, &m, 30), total)
 }
 
 #[cfg(test)]
@@ -2135,5 +2742,95 @@ mod tests6 {
         // flight scanner shares the pattern
         let f = flight_strings("self.__next_f.push([1,\"1:{\\\"t\\\":\\\"\\u你好世界你好 tail text here\\\"}\"])");
         assert!(f.iter().any(|x| x.contains("tail text here")), "f={:?}", f);
+    }
+}
+
+#[cfg(test)]
+mod tests7 {
+    use super::*;
+    use crate::html;
+
+    #[test]
+    fn json_parser_basics() {
+        let v = parse_json(r#"{"a":[1,2.5,"x\ny",true,null],"b":{"c":"é😀"}}"#).expect("parse");
+        assert_eq!(jget(&v, "a").and_then(|x| match x { JVal::Arr(a) => a.get(2).and_then(jstr), _ => None }), Some("x\ny"));
+        assert_eq!(jget(&v, "b").and_then(|b| jget(b, "c")).and_then(jstr), Some("é😀"));
+        let mut s = String::new();
+        jval_write(&v, &mut s);
+        assert!(s.contains("\"a\":[1,2.5,"), "roundtrip: {}", s);
+        assert!(parse_json("{not json").is_none());
+        assert!(parse_json("").is_none());
+    }
+
+    #[test]
+    fn jsonld_structured_extraction() {
+        let html = r#"<html><head><title>T</title>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"What is Rust?","acceptedAnswer":{"@type":"Answer","text":"A systems language."}},{"@type":"Question","name":"Is it fast?","acceptedAnswer":{"@type":"Answer","text":"Yes."}}]}</script>
+<script type="application/ld+json">{"@type":"Article","headline":"Ferris News","author":{"@type":"Person","name":"Ada"},"datePublished":"2026-01-01"}</script>
+<script type="application/ld+json">{"@type":"Product","name":"Widget","offers":{"@type":"Offer","price":9.99,"priceCurrency":"USD"},"aggregateRating":{"ratingValue":4.5,"reviewCount":12}}</script>
+</head><body><p>body text</p></body></html>"#;
+        let doc = html::parse(html);
+        let sd = extract_structured(&doc);
+        assert!(sd.starts_with('['), "sd={}", sd);
+        assert!(sd.contains("\"type\":\"FAQPage\""), "sd={}", sd);
+        assert!(sd.contains("\"q\":\"What is Rust?\""), "sd={}", sd);
+        assert!(sd.contains("\"a\":\"A systems language.\""), "sd={}", sd);
+        assert!(sd.contains("\"headline\":\"Ferris News\""), "sd={}", sd);
+        assert!(sd.contains("\"author\":\"Ada\""), "sd={}", sd);
+        assert!(sd.contains("\"type\":\"Product\""), "sd={}", sd);
+        assert!(sd.contains("\"price\":9.99"), "sd={}", sd);
+        assert!(sd.contains("\"ratingValue\":4.5"), "sd={}", sd);
+        // no ld+json -> empty
+        let doc2 = html::parse("<html><body><p>x</p></body></html>");
+        assert_eq!(extract_structured(&doc2), "");
+    }
+
+    #[test]
+    fn tables_data_captured() {
+        let html = "<html><head><title>T</title></head><body><main><p>intro para text here</p><table><tr><th>Name</th><th>Age</th></tr><tr><td>Ada</td><td>36</td></tr><tr><td>Bo</td><td>7</td></tr></table></main></body></html>";
+        let doc = html::parse(html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert_eq!(page.tables, 1);
+        assert_eq!(page.tables_data.len(), 1);
+        assert_eq!(page.tables_data[0][0], vec!["Name".to_string(), "Age".to_string()]);
+        assert_eq!(page.tables_data[0][2], vec!["Bo".to_string(), "7".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod tests8 {
+    use super::*;
+
+    #[test]
+    fn stem_equates_inflections() {
+        assert_eq!(stem_word("borrowing"), "borrow");
+        assert_eq!(stem_word("borrowed"), "borrow");
+        assert_eq!(stem_word("running"), "run");
+        assert_eq!(stem_word("studies"), "study");
+        assert_eq!(stem_word("ownership"), "ownership");
+        assert_eq!(stem_word("rules"), "rule");
+        assert_eq!(stem_word("classes"), "class");
+    }
+
+    #[test]
+    fn query_stems_single_and_multi() {
+        // phrase "borrows" never occurs; stemming must ride to the rescue
+        let text = "he borrowed the book.\nborrowing is fun.\nnothing here.";
+        let (out, n) = find_excerpts(text, "borrows");
+        assert_eq!(n, 2, "out={}", out);
+        // multi-word: each line matches one stemmed term -> all-but-one tier
+        let text2 = "she owns the borrowing rights\nborrowed books and owned pens";
+        let (out2, n2) = find_excerpts(text2, "ownership borrowing");
+        assert_eq!(n2, 2, "out={}", out2);
+    }
+
+    #[test]
+    fn query_heading_boost_ranks_first() {
+        let text = "borrowing mention one here\n# Borrowing Guide\nplain borrowing mention two";
+        let (out, n) = find_excerpts(text, "borrows");
+        assert_eq!(n, 3, "out={}", out);
+        let hpos = out.find("Borrowing Guide").unwrap_or(usize::MAX);
+        let ppos = out.find("plain borrowing").unwrap_or(usize::MAX);
+        assert!(hpos < ppos, "heading not ranked first: {}", out);
     }
 }

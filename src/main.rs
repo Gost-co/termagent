@@ -53,6 +53,8 @@ struct FetchParams {
     fail_on_http_error: bool,
     block_linklocal: bool,
     serve_token: Option<String>,
+    structured_only: bool,
+    tables_json: bool,
 }
 
 impl Default for FetchParams {
@@ -92,6 +94,8 @@ impl Default for FetchParams {
             fail_on_http_error: false,
             block_linklocal: false,
             serve_token: None,
+            structured_only: false,
+            tables_json: false,
         }
     }
 }
@@ -100,7 +104,7 @@ impl FetchParams {
     fn fetch_opts(&self) -> FetchOpts {
         FetchOpts {
             timeout_secs: self.timeout,
-            user_agent: self.user_agent.clone().unwrap_or_else(|| format!("termagent/{} (AI-agent terminal browser; no-js)", VERSION)),
+            user_agent: self.user_agent.clone().unwrap_or_else(|| format!("termagent/{} (AI-agent terminal browser; +https://github.com/Gost-co/termagent)", VERSION)),
             cache_dir: Some(self.cache_dir.clone().unwrap_or_else(default_cache_dir)),
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
@@ -250,6 +254,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
             "--serve-allow-linklocal" => cli.serve_allow_linklocal = true,
+            "--structured-only" => cli.params.structured_only = true,
+            "--tables-json" => cli.params.tables_json = true,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
             "--user-agent" => cli.params.user_agent = Some(take_val(&mut i, &inline_val, &flag)?),
             "--base" => {
@@ -461,6 +467,8 @@ fn source_page(source: &str, base_url: &str, params: &FetchParams, display_url: 
                 main_tag: "pasted-text".to_string(),
                 dropped_dup_lines: 0,
                 tables,
+                structured: String::new(),
+                tables_data: Vec::new(),
             },
             "text/plain; charset=utf-8",
         )
@@ -646,6 +654,8 @@ fn plain_page(body: &str) -> Page {
         main_tag: "raw-body".to_string(),
         dropped_dup_lines: 0,
         tables: 0,
+        structured: String::new(),
+        tables_data: Vec::new(),
     }
 }
 
@@ -673,6 +683,8 @@ fn pdf_result_page(bytes: Vec<u8>, final_url: &str, content_type: &str) -> (Fetc
         main_tag: "pdf".into(),
         dropped_dup_lines: 0,
         tables: 0,
+        structured: String::new(),
+        tables_data: Vec::new(),
     };
     let res = FetchResult {
         requested_url: final_url.to_string(),
@@ -1080,6 +1092,7 @@ fn min_kind_code(kind: &str) -> &'static str {
         "tables" => "t",
         "outline" => "o",
         "links" => "l",
+        "structured" => "j",
         _ => "f",
     }
 }
@@ -1143,6 +1156,37 @@ fn tables_to_tsv(md: &str) -> String {
     if md.ends_with('\n') && !out.ends_with('\n') {
         out.push('\n');
     }
+    out
+}
+
+/// Tables as compact JSON: [ [ [cell, ...], ... ], ... ] (one array of
+/// row arrays per table; header rows stay as row 0).
+fn tables_json_text(tables: &[Vec<Vec<String>>]) -> String {
+    if tables.is_empty() {
+        return "(no tables on this page)".to_string();
+    }
+    let mut out = String::from("[");
+    for (ti, tb) in tables.iter().enumerate() {
+        if ti > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        for (ri, row) in tb.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            for (ci, cell) in row.iter().enumerate() {
+                if ci > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_str(cell));
+            }
+            out.push(']');
+        }
+        out.push(']');
+    }
+    out.push(']');
     out
 }
 
@@ -1218,6 +1262,16 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             let lines: Vec<String> = page.outline.iter().map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text)).collect();
             content = Some(lines.join("\n"));
         }
+    } else if params.structured_only {
+        kind = "structured".into();
+        content = Some(if page.structured.is_empty() {
+            "(no structured data (JSON-LD) on this page)".to_string()
+        } else {
+            page.structured.clone()
+        });
+    } else if params.tables_json {
+        kind = "tables".into();
+        content = Some(tables_json_text(&page.tables_data));
     } else if params.tables_only {
         let tbl = extract::table_lines(working);
         if let Some(q) = &params.query {
@@ -1394,7 +1448,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         let notes_json: Vec<String> = notes.iter().map(|n| json_str(n)).collect();
         let est = content.as_ref().map(|c| est_tokens(c)).unwrap_or(0);
         let mut hints: Vec<String> = Vec::new();
-        if total_chunks > 1 && chunk_used.is_none() && params.query.is_none() && !params.diff && !matches!(kind.as_str(), "outline" | "links" | "find" | "tables") {
+        if total_chunks > 1 && chunk_used.is_none() && params.query.is_none() && !params.diff && !matches!(kind.as_str(), "outline" | "links" | "find" | "tables" | "structured") {
             hints.push(format!("read in pages: --chunk 1..{} ({} tokens each)", total_chunks, params.chunk_size));
         }
         if params.max_tokens.is_none() && params.chunk.is_none() && full_est > 4000 && !matches!(kind.as_str(), "outline" | "links") {
@@ -1468,6 +1522,9 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             }
             if page.tables > 0 {
                 f.push(format!("\"tb\":{}", page.tables));
+            }
+            if !page.structured.is_empty() && kind != "structured" {
+                f.push(format!("\"sd\":{}", page.structured));
             }
             if page.dropped_dup_lines > 0 {
                 f.push(format!("\"dd\":{}", page.dropped_dup_lines));
@@ -1610,9 +1667,15 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         if !minimal || page.tables > 0 {
             fields.push(format!("\"tables\":{}", page.tables));
         }
+        if !page.structured.is_empty() && kind != "structured" {
+            fields.push(format!("\"structured\":{}", page.structured));
+        }
+        if !page.tables_data.is_empty() && !params.tables_json {
+            fields.push(format!("\"tables_data\":{}", tables_json_text(&page.tables_data)));
+        }
         // In minimum-token mode the headings are already inside `content`
         // for these kinds; the separate outline[] would only repeat them.
-        let omit_outline = minimal && matches!(kind.as_str(), "full" | "find" | "chunk" | "budget" | "section" | "tables" | "outline");
+        let omit_outline = minimal && matches!(kind.as_str(), "full" | "find" | "chunk" | "budget" | "section" | "tables" | "outline" | "structured");
         if !omit_outline {
             fields.push(format!("\"outline\":[{}]", outline_json.join(",")));
         }
@@ -3130,7 +3193,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only", "min", "full_json", "no_links"] {
+            for key in ["diff", "full", "links_only", "outline_only", "no_cache", "ignore_robots", "inline_links", "no_images", "compact", "tables_only", "min", "full_json", "no_links", "structured_only", "tables_json"] {
                 if let Some(v) = json_bool_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
@@ -3315,6 +3378,8 @@ Fetch options:
   --tables-only                           only table lines
   --diff                                  only lines changed since last fetch
   --outline-only | --links-only           headings, or link table, only
+  --structured-only                       JSON-LD structured records only
+  --tables-json                           tables as JSON arrays (typed data)
   --compact                               single-line JSON (fewest tokens)
   --min | --full-json                     min wire format (default when piped) | readable JSON schema
   --no-links                              drop [L#] refs + link table (pure-text reading)
@@ -3329,7 +3394,7 @@ Fetch options:
 JSON output fields: schema, url, final_url, status, redirects, title,
 est_tokens, full_est_tokens, raw_est_tokens, saved_pct, ms, from_cache,
 chunks, outline[], links[{id,text,url}], controls[{id,kind,name,label,
-value,checked,options,method,action,form}], content (null for links-only).
+value,checked,options,method,action,form}], content (null for links-only), structured (JSON-LD records when present), tables_data (when tables exist).
 Link refs look like [L12]; control refs like C3 (see controls[]).
 
 Examples:
@@ -3356,6 +3421,7 @@ links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdow
 [L#] refs, resolve ids in links[]), est_tokens, saved_pct, redirects.
 Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET/POST urlencoded, multipart, or JSON enctype). File inputs: --fill C2=@/path/to/file.
            --links-only lists the link table without page text. --full includes nav/footer.
+Structured data: JSON-LD records ship in `structured` (full-json) / `sd` (min) when present; --structured-only dumps them alone, --tables-json emits tables as JSON arrays (also in `tables_data` full-json).
 Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
 Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
 Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
@@ -3607,5 +3673,36 @@ mod tests7 {
         assert!(!serve_token_ok("", "", "s3cret"));
         assert!(!serve_token_ok("bearer ", "", "s3cret"));
         assert!(!serve_token_ok("basic c3czcmV0", "", "s3cret"));
+    }
+}
+
+#[cfg(test)]
+mod tests9 {
+    use super::*;
+
+    #[test]
+    fn structured_and_tables_json_render() {
+        let html = "<html><head><title>T</title><script type=\"application/ld+json\">{\"@type\":\"Article\",\"headline\":\"Hi There\"}</script></head><body><main><p>some body text for the page</p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table></main></body></html>";
+        let mut params = FetchParams { format: "json".into(), full_json: true, ..Default::default() };
+        let (res, page) = source_page(html, "https://ex.com/", &params, "https://ex.com/");
+        assert!(page.structured.contains("\"headline\":\"Hi There\""), "sd={}", page.structured);
+        let out = render_output(&params, &res, &page, &[]).unwrap();
+        assert!(out.contains("\"structured\":["), "out={}", out);
+        assert!(out.contains("\"tables_data\":[[[\"A\",\"B\"],[\"1\",\"2\"]]]"), "out={}", out);
+        // min format carries sd
+        let pmin = FetchParams { format: "json".into(), min: true, ..Default::default() };
+        let omin = render_output(&pmin, &res, &page, &[]).unwrap();
+        assert!(omin.contains("\"sd\":["), "out={}", omin);
+        // --tables-json: kind tables, content is the JSON arrays
+        params.tables_json = true;
+        let out2 = render_output(&params, &res, &page, &[]).unwrap();
+        assert!(out2.contains("\"kind\":\"tables\""), "out={}", out2);
+        assert!(out2.contains("[[[") && out2.contains("\\\"A\\\""), "out={}", out2);
+        // --structured-only
+        params.tables_json = false;
+        params.structured_only = true;
+        let out3 = render_output(&params, &res, &page, &[]).unwrap();
+        assert!(out3.contains("\"kind\":\"structured\""), "out={}", out3);
+        assert!(out3.contains("Hi There"), "out={}", out3);
     }
 }

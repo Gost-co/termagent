@@ -24,7 +24,7 @@ impl Default for FetchOpts {
     fn default() -> Self {
         FetchOpts {
             timeout_secs: 20,
-            user_agent: "termagent/1.7.0 (AI-agent terminal browser; no-js)".to_string(),
+            user_agent: "termagent/1.7.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
             cache_dir: None,
             no_cache: false,
             ignore_robots: false,

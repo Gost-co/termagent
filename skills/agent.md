@@ -13,7 +13,8 @@ termagent fetch URL --json --max-tokens 1500   # 2. read within a token budget
 termagent fetch URL --json --chunk 2           #    or page chunk-by-chunk (1-based; "chunks" field = total)
 termagent fetch URL --json --query "price"     #    or jump to excerpts around a term
 termagent fetch URL --json --section "Bench"   #    or one heading's section (section_found tells you)
-termagent fetch URL --json --tables-only       #    or just the data tables
+termagent fetch URL --json --tables-only       #    or just the data tables (--tables-json for typed JSON arrays)
+termagent fetch URL --json --structured-only     #    or: only the page's schema.org JSON-LD records
 termagent fetch URL --json --compact           #    single-line JSON: fewest tokens possible
 # DEFAULT piped/API JSON is MIN format {"v":2,...} (schema below). Cheapest full read: add --no-links.
 <page-html> | termagent paste --json --max-tokens 1500   # paste source instead of fetching (also: paste --clipboard; REPL paste; POST /fetch text/html)
@@ -28,7 +29,7 @@ Fields: `url`, `final_url`, `status`, `redirects`, `title`, `description`, `est_
 (returned content, calibrated ≈BPE), `full_est_tokens`, `raw_est_tokens`, `saved_pct`,
 `bytes`, `ms`, `from_cache`, `chunks`, `chunk`, `truncated`, `main`,
 `outline[]`, `links[]`, `links_in_page`, `controls[]`, `controls_in_page`,
-`content`, optional `hints[]`, `interactions[]`, `matches`, `changed`, `section_found`.
+`content`, optional `hints[]`, `interactions[]`, `matches`, `changed`, `section_found`, `structured` (only when the page carries JSON-LD), `tables_data` (typed table arrays, when present).
 Errors: `{"schema":1,"error":"..."}` and exit code 1 (always readable).
 MIN format (default when piped): `{"v":2,"f":final_url,"c":content,...}` single-letter keys; defaults omitted (st only if !=200, cf=1 only if cached, rd only if >0, ch only if !=1, ft only if !=et, sp only if !=0, ti/de only if nonempty). k codes: f,b,c,q,d,s,t,o,l = full,budget,chunk,find,diff,section,tables,outline,links. li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless url starts with http). co=[[id,kind,name,label,value,0/1,options,method,action,form]]. c tables = TSV (header first, no separator). lp/cp = totals when lists are trimmed. --full-json forces the readable schema above. In recon/chunk/find modes
 `links[]`/`outline[]` are trimmed to what the returned content actually uses.
