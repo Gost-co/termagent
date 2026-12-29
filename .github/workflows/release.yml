@@ -14,18 +14,35 @@ jobs:
         include:
           - os: ubuntu-latest
             name: termagent-linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            name: termagent-linux-x86_64-musl.tar.gz
+            target: x86_64-unknown-linux-musl
+            musl: true
           - os: macos-latest
             name: termagent-macos-arm64
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --target ${{ matrix.target }}
       - name: Stage artifact
         run: |
-          cp target/release/termagent ${{ matrix.name }}
-          strip ${{ matrix.name }} || true
+          BIN="target/${{ matrix.target }}/release/termagent"
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            mkdir -p pkg && cp "$BIN" pkg/termagent && strip pkg/termagent || true
+            tar -czf "${{ matrix.name }}" -C pkg termagent
+          else
+            cp "$BIN" "${{ matrix.name }}"
+            strip "${{ matrix.name }}" || true
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -39,9 +56,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - name: Checksums
+        run: sha256sum termagent-linux-x86_64 termagent-macos-arm64 termagent-linux-x86_64-musl.tar.gz > SHA256SUMS
       - name: Publish to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" termagent-linux-x86_64 termagent-macos-arm64 --clobber
+          gh release upload "$GITHUB_REF_NAME" termagent-linux-x86_64 termagent-macos-arm64 termagent-linux-x86_64-musl.tar.gz SHA256SUMS --clobber

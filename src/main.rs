@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.8.1";
+const VERSION: &str = "1.9.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -25,7 +25,9 @@ struct FetchParams {
     chunk: Option<usize>, // 1-based
     chunk_size: usize,
     query: Option<String>,
-    section: Option<String>,
+    sections: Vec<String>,
+    jar: Option<String>,
+    filters: Vec<String>,
     tables_only: bool,
     compact: bool,
     min: bool,
@@ -66,7 +68,9 @@ impl Default for FetchParams {
             chunk: None,
             chunk_size: 1000,
             query: None,
-            section: None,
+            sections: Vec::new(),
+            jar: None,
+            filters: Vec::new(),
             tables_only: false,
             compact: false,
             min: false,
@@ -110,6 +114,7 @@ impl FetchParams {
             ignore_robots: self.ignore_robots,
             max_bytes: self.max_bytes,
             block_linklocal: self.block_linklocal,
+            jar: self.jar.clone(),
         }
     }
     fn extract_opts(&self) -> ExtractOpts {
@@ -228,7 +233,11 @@ fn parse_cli() -> Result<Cli, String> {
             "--chunk" => cli.params.chunk = Some(take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk".to_string())?),
             "--chunk-size" => cli.params.chunk_size = take_val(&mut i, &inline_val, &flag)?.parse().map_err(|_| "bad --chunk-size".to_string())?,
             "--query" | "-q" => cli.params.query = Some(take_val(&mut i, &inline_val, &flag)?),
-            "--section" => cli.params.section = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--section" => {
+                // Repeatable: --section A --section B (one fetch, local slices).
+                let v = take_val(&mut i, &inline_val, &flag)?;
+                cli.params.sections.push(v);
+            }
             "--tables-only" => cli.params.tables_only = true,
             "--compact" => cli.params.compact = true,
             "--min" => cli.params.min = true,
@@ -254,6 +263,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
             "--serve-allow-linklocal" => cli.serve_allow_linklocal = true,
+            "--jar" => cli.params.jar = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--filter" => cli.params.filters.push(take_val(&mut i, &inline_val, &flag)?),
             "--structured-only" => cli.params.structured_only = true,
             "--tables-json" => cli.params.tables_json = true,
             "--cache-dir" => cli.params.cache_dir = Some(PathBuf::from(take_val(&mut i, &inline_val, &flag)?)),
@@ -1104,7 +1115,7 @@ fn diff_snapshot_path(params: &FetchParams, final_url: &str) -> Option<PathBuf> 
     }
     let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir).join("diff");
     let flavor = if params.resolved_format() == "text" { "text" } else { "md" };
-    let key = format!("{}\n{}\n{}", final_url, flavor, params.section.as_deref().unwrap_or(""));
+    let key = format!("{}\n{}\n{}", final_url, flavor, params.sections.join("\n"));
     Some(dir.join(format!("{}.md", fnv_hex(&key))))
 }
 
@@ -1216,6 +1227,89 @@ fn tables_json_text(tables: &[Vec<Vec<String>>]) -> String {
     out
 }
 
+/// Case-insensitive substring search over bytes (needle must be ASCII).
+fn find_ci_from(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > bytes.len() || bytes.len() < needle.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()].iter().zip(needle.iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// (script-tag count, inline script content bytes, external-src count) —
+/// the mechanical footprint used for SPA-shell detection.
+fn script_stats(body: &str) -> (usize, usize, usize) {
+    let b = body.as_bytes();
+    let (mut count, mut content, mut external) = (0usize, 0usize, 0usize);
+    let mut i = 0usize;
+    while let Some(p) = find_ci_from(b, b"<script", i) {
+        count += 1;
+        let gt = match b[p..].iter().position(|&c| c == b'>') {
+            Some(o) => p + o,
+            None => break,
+        };
+        if find_ci_from(&b[p..=gt], b"src", 0).is_some() {
+            external += 1;
+            i = gt + 1;
+        } else {
+            match find_ci_from(b, b"</script", gt + 1) {
+                Some(e) => {
+                    content += e - (gt + 1);
+                    i = e + 9;
+                }
+                None => {
+                    content += b.len() - (gt + 1);
+                    break;
+                }
+            }
+        }
+    }
+    (count, content, external)
+}
+
+fn has_js_mount(body: &str) -> bool {
+    let b = body.as_bytes();
+    ["id=\"root\"", "id='root'", "id=\"app\"", "id='app'", "id=\"__next\"", "id='__next'", "id=\"ember-app\""]
+        .iter()
+        .any(|n| find_ci_from(b, n.as_bytes(), 0).is_some())
+}
+
+/// Mechanical JS-shell signal: real HTML pages whose extracted text is
+/// thin (<400 chars) while scripts dominate are usually SPA shells whose
+/// substance needs JavaScript. Embedded-data rescue already ran by this
+/// point, so a hint here means no embedded data was found either.
+fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
+    if matches!(page.main_tag.as_str(), "embedded-data" | "feed" | "raw-body" | "pasted-text" | "pdf") {
+        return None;
+    }
+    if !res.content_type.to_ascii_lowercase().contains("html") {
+        return None;
+    }
+    let static_chars = page.markdown.chars().count();
+    if static_chars >= 400 {
+        return None;
+    }
+    let (nscripts, script_bytes, external) = script_stats(&res.body);
+    let mount = has_js_mount(&res.body);
+    let js_heavy = script_bytes > 20_000 || (mount && (script_bytes > 2_000 || external > 0));
+    if js_heavy {
+        Some(format!(
+            "possible JS-rendered page: {} static chars vs {} script tags ({}KB inline) — substance may need JavaScript; no embedded data found",
+            static_chars,
+            nscripts,
+            script_bytes / 1024
+        ))
+    } else {
+        None
+    }
+}
+
 fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[String]) -> Result<String, String> {
     let format = params.resolved_format();
     let plain_owned: String;
@@ -1234,38 +1328,48 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
     let mut chunk_used: Option<usize> = None;
 
     // Optional --section slicing happens before every other mode (query /
-    // diff / chunk / budget / tables then operate on the section only).
+    // diff / chunk / budget / tables then operate on the sliced text).
+    // Repeated --section flags slice several headings from ONE fetch
+    // (local slicing — strictly better than refetching per heading).
     let mut section_found = true;
+    let mut sections_found: usize = 0;
     let working_owned: String;
-    let working: &str = match &params.section {
-        Some(sec) => match extract::slice_section(source, sec) {
-            Some(s) => {
-                working_owned = s;
-                &working_owned
+    let working: &str = if params.sections.is_empty() {
+        source
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for sec in &params.sections {
+            match extract::slice_section(source, sec) {
+                Some(s) => parts.push(s),
+                None => missing.push(sec.clone()),
             }
-            None => {
-                section_found = false;
-                let heads: Vec<String> = page
-                    .outline
-                    .iter()
-                    .take(30)
-                    .map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text))
-                    .collect();
-                working_owned = if heads.is_empty() {
-                    format!("section {:?} not found (page has no headings)", sec)
-                } else {
-                    format!("section {:?} not found. Available headings:\n{}", sec, heads.join("\n"))
-                };
-                &working_owned
-            }
-        },
-        None => source,
+        }
+        sections_found = parts.len();
+        section_found = !parts.is_empty();
+        if parts.is_empty() {
+            let heads: Vec<String> = page
+                .outline
+                .iter()
+                .take(30)
+                .map(|o| format!("{} {}", "#".repeat(o.level as usize), o.text))
+                .collect();
+            let names: Vec<String> = missing.iter().map(|x| format!("{:?}", x)).collect();
+            working_owned = if heads.is_empty() {
+                format!("section {} not found (page has no headings)", names.join(", "))
+            } else {
+                format!("section {} not found. Available headings:\n{}", names.join(", "), heads.join("\n"))
+            };
+        } else {
+            working_owned = parts.join("\n");
+        }
+        &working_owned
     };
 
     // Chunk count without building the chunks (built only for chunk/budget).
     let mut total_chunks = extract::count_chunks(working, params.chunk_size);
 
-    if params.section.is_some() && !section_found {
+    if !params.sections.is_empty() && !section_found {
         kind = "section".into();
         content = Some(working.to_string());
     } else if params.links_only || format == "links" {
@@ -1273,7 +1377,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         content = None;
     } else if params.outline_only || format == "outline" {
         kind = "outline".into();
-        if params.section.is_some() {
+        if !params.sections.is_empty() {
             let mut in_fence = false;
             let mut lines: Vec<String> = Vec::new();
             for l in working.lines() {
@@ -1371,7 +1475,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         }
         content = Some(joined);
     } else {
-        if params.section.is_some() {
+        if !params.sections.is_empty() {
             kind = "section".into();
         }
         content = Some(working.to_string());
@@ -1422,7 +1526,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             Vec::new()
         } else { match kind.as_str() {
             "outline" => Vec::new(),
-            "links" if params.section.is_some() => refs_in_text(working, page),
+            "links" if !params.sections.is_empty() => refs_in_text(working, page),
             "find" | "chunk" | "budget" | "section" | "tables" => match &content {
                 Some(c) => refs_in_text(c, page),
                 None => Vec::new(),
@@ -1482,6 +1586,9 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         }
         if controls_empty && !page.controls.is_empty() {
             hints.push(format!("page has {} form controls; fetch without --chunk/--max-tokens/--query/--diff to list C# refs", page.controls.len()));
+        }
+        if let Some(h) = js_shell_hint(page, res) {
+            hints.push(h);
         }
         let min_mode = !params.full_json && (params.min || params.compact || !std::io::stdout().is_terminal());
         if min_mode {
@@ -1543,8 +1650,13 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
             if changed == Some(true) {
                 f.push("\"dc\":1".to_string());
             }
-            if let Some(sec) = &params.section {
-                f.push(format!("\"s\":[{},{}]", json_str(sec), if section_found { 1 } else { 0 }));
+            if !params.sections.is_empty() {
+                if params.sections.len() == 1 {
+                    f.push(format!("\"s\":[{},{}]", json_str(&params.sections[0]), if section_found { 1 } else { 0 }));
+                } else {
+                    let names: Vec<String> = params.sections.iter().map(|s| json_str(s)).collect();
+                    f.push(format!("\"ss\":[[{}],{}]", names.join(","), sections_found));
+                }
             }
             if page.tables > 0 {
                 f.push(format!("\"tb\":{}", page.tables));
@@ -1681,8 +1793,13 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         if let Some(ch) = changed {
             fields.push(format!("\"changed\":{}", ch));
         }
-        if let Some(sec) = &params.section {
-            fields.push(format!("\"section\":{},\"section_found\":{}", json_str(sec), section_found));
+        if !params.sections.is_empty() {
+            if params.sections.len() == 1 {
+                fields.push(format!("\"section\":{},\"section_found\":{}", json_str(&params.sections[0]), section_found));
+            } else {
+                let names: Vec<String> = params.sections.iter().map(|s| json_str(s)).collect();
+                fields.push(format!("\"sections\":[{}],\"sections_found\":{}", names.join(","), sections_found));
+            }
         }
         if !minimal {
             fields.push(format!("\"main\":{}", json_str(&page.main_tag)));
@@ -1741,7 +1858,7 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
     match &content {
         None => {
             // links only (or links within --section)
-            let print_links: Vec<extract::LinkRef> = if params.section.is_some() {
+            let print_links: Vec<extract::LinkRef> = if !params.sections.is_empty() {
                 refs_in_text(working, page)
             } else {
                 page.links.clone()
@@ -1850,13 +1967,50 @@ fn run_repl(cli: &Cli) -> i32 {
         };
         match cmd.as_str() {
             "quit" | "exit" | "q" => break,
-            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | source <words> [--top N] | help | quit"),
+            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading[, heading2]>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | source <words> [--top N]\n          jar [name|none] | login <url> | logout | save-session <name> | help | quit"),
             "open" | "goto" => {
                 if rest.is_empty() {
                     println!("usage: open <url>");
                 } else {
                     fills.clear();
                     open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                }
+            }
+            "jar" => {
+                if rest.is_empty() {
+                    println!("jar: {}", params.jar.as_deref().unwrap_or("default"));
+                } else if rest == "none" || rest == "default" {
+                    params.jar = None;
+                    println!("jar: default");
+                } else {
+                    params.jar = Some(rest.to_string());
+                    println!("jar: {} (cookies persist per host in this jar)", rest);
+                }
+            }
+            "save-session" => {
+                if rest.is_empty() {
+                    println!("usage: save-session <name>  (switches to a named cookie jar; cookies persist automatically)");
+                } else {
+                    params.jar = Some(rest.to_string());
+                    println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
+                }
+            }
+            "login" => {
+                if rest.is_empty() {
+                    println!("usage: login <url>  (opens the page; then fill <C#> <value> + submit <C#>; cookies persist in jar '{}')", params.jar.as_deref().unwrap_or("default"));
+                } else {
+                    fills.clear();
+                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                    println!("login flow: fill <C#> <value> then submit <C#> — session cookies persist in jar '{}'", params.jar.as_deref().unwrap_or("default"));
+                }
+            }
+            "logout" => {
+                let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
+                let label = params.jar.as_deref().unwrap_or("default");
+                if fetch::clear_jar(&dir, params.jar.as_deref()) {
+                    println!("logged out: jar '{}' cleared", label);
+                } else {
+                    println!("jar '{}' was already empty", label);
                 }
             }
             "search" => {
@@ -2073,7 +2227,7 @@ fn run_repl(cli: &Cli) -> i32 {
                     let mut p = params.clone();
                     p.format = "md".into();
                     p.url = res.final_url.clone();
-                    p.section = Some(rest.clone());
+                    p.sections = rest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                     match render_output(&p, res, page, &[]) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
@@ -2226,7 +2380,7 @@ struct CrawlItem {
     title: String,
     est_tokens: usize,
     outline: Vec<extract::OutlineItem>,
-    links: Vec<String>,
+    links: Vec<(String, String)>, // (url, anchor text)
     matches: Option<usize>,
     error: Option<String>,
 }
@@ -2277,14 +2431,14 @@ fn crawl_item(agent: &ureq::Agent, params: &FetchParams, url: &str) -> CrawlItem
                 pg.title = "sitemap".to_string();
                 pg.markdown = format!("sitemap: {} urls", locs.len());
                 pg.plain = pg.markdown.clone();
-                (pg, locs.iter().map(|u| strip_fragment(u)).collect())
+                (pg, locs.iter().map(|u| (strip_fragment(u), String::new())).collect())
             } else if is_probably_html(&res) {
                 let doc = html::parse(&res.body);
                 let main_page = extract::extract(&doc, &res.final_url, &params.extract_opts());
                 // Discovery walks every anchor in the document (nav/header
                 // included) so the site map sees hub pages; the reported
                 // tokens/outline stay main-content only.
-                let links = extract::all_anchor_hrefs(&doc, &res.final_url);
+                let links = extract::all_anchor_links(&doc, &res.final_url);
                 (main_page, links)
             } else {
                 (plain_page(&res.body), Vec::new())
@@ -2786,6 +2940,67 @@ fn run_source(cli: &Cli) -> i32 {
     }
 }
 
+
+/// Wildcard match (`*` any run, `?` single char) over Unicode chars —
+/// used by crawl --filter. Linear-time with backtracking.
+fn glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn crawl_terms(query: &Option<String>) -> Vec<String> {
+    match query {
+        Some(q) => q
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 3)
+            .map(|s| s.to_string())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Priority for crawl frontier ordering (higher = fetched sooner):
+/// same-domain first, query-term hits in URL/anchor text boost, depth
+/// penalty keeps the walk breadth-leaning.
+fn crawl_link_score(url: &str, anchor: &str, seed_origin: &str, depth: usize, terms: &[String]) -> i64 {
+    let mut s: i64 = 0;
+    if origin_of(url) == seed_origin {
+        s += 1000; // domain priority dominates term boosts (+25 each)
+    }
+    if !terms.is_empty() {
+        let hay = format!("{} {}", url.to_ascii_lowercase(), anchor.to_ascii_lowercase());
+        for term in terms {
+            if hay.contains(term.as_str()) {
+                s += 25;
+            }
+        }
+    }
+    s - (depth as i64) * 5
+}
+
 fn run_crawl(cli: &Cli) -> i32 {
     let seed = match cli.positional.first() {
         Some(u) => u.clone(),
@@ -2795,15 +3010,23 @@ fn run_crawl(cli: &Cli) -> i32 {
         }
     };
     let params = cli.params.clone();
-    let seed_origin = origin_of(&seed);
+    let mut stdout = std::io::stdout().lock();
+    crawl_core(&params, &seed, &mut |line: &str| writeln!(stdout, "{}", line).is_ok());
+    0
+}
+
+/// Shared crawl engine (CLI JSONL + serve /crawl). `emit` receives one
+/// JSON line per page and returns false to stop early (broken pipe).
+fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &mut F) {
+    let seed_origin = origin_of(seed);
+    let query_terms = crawl_terms(&params.query);
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(strip_fragment(&seed));
     let mut level: Vec<String> = vec![strip_fragment(&seed)];
     let mut budget: usize = params.max_pages;
 
-    let mut stdout = std::io::stdout().lock();
     let mut broken_pipe = false;
-    for _depth in 0..=params.depth {
+    for depth in 0..=params.depth {
         if level.is_empty() || budget == 0 {
             break;
         }
@@ -2836,7 +3059,7 @@ fn run_crawl(cli: &Cli) -> i32 {
         indexed.sort_by_key(|(idx, _)| *idx);
         let results: Vec<CrawlItem> = indexed.into_iter().map(|(_, item)| item).collect();
 
-        let mut next: Vec<String> = Vec::new();
+        let mut next: Vec<(i64, String)> = Vec::new();
         for item in &results {
             if broken_pipe {
                 break;
@@ -2848,11 +3071,11 @@ fn run_crawl(cli: &Cli) -> i32 {
             };
             match &item.error {
                 Some(e) => {
-                    if writeln!(stdout, "{{\"url\":{},\"error\":{}}}", json_str(&item.url), json_str(e)).is_err() {
+                    if !emit(&format!("{{\"url\":{},\"error\":{}}}", json_str(&item.url), json_str(e))) {
                         broken_pipe = true;
                     }
                 }
-                None => { if writeln!(stdout,
+                None => { if !emit(&format!(
                     "{{\"url\":{},\"final_url\":{},\"status\":{},\"title\":{},\"est_tokens\":{},\"links\":{},\"outline\":[{}]{}}}",
                     json_str(&item.url),
                     json_str(&item.final_url),
@@ -2862,12 +3085,15 @@ fn run_crawl(cli: &Cli) -> i32 {
                     item.links.len(),
                     outline_json.join(","),
                     matches_part
-                ).is_err() { broken_pipe = true; } }
+                )) { broken_pipe = true; } }
             }
-            for l in &item.links {
-                if visited.insert(l.clone()) {
-                    if params.any_host || origin_of(l) == seed_origin {
-                        next.push(l.clone());
+            for (l_url, l_text) in &item.links {
+                if visited.insert(l_url.clone()) {
+                    let host_ok = params.any_host || origin_of(l_url) == seed_origin;
+                    let filter_ok = params.filters.is_empty() || params.filters.iter().any(|f| glob_match(f, l_url));
+                    if host_ok && filter_ok {
+                        let s = crawl_link_score(l_url, l_text, &seed_origin, depth + 1, &query_terms);
+                        next.push((-s, l_url.clone()));
                     }
                 }
             }
@@ -2875,12 +3101,12 @@ fn run_crawl(cli: &Cli) -> i32 {
         if broken_pipe {
             break;
         }
-        level = next;
+        next.sort(); // best score first; URL tiebreak keeps output deterministic
+        level = next.into_iter().map(|(_, u)| u).collect();
         if std::io::stderr().is_terminal() {
-            eprintln!("crawl: depth {} done, {} queued", _depth, level.len());
+            eprintln!("crawl: depth {} done, {} queued", depth, level.len());
         }
     }
-    0
 }
 
 // ---------------------------------------------------------------- bench
@@ -3029,7 +3255,15 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
         p.base = Some(v.clone());
     }
     if let Some(v) = q.get("section") {
-        p.section = Some(v.clone());
+        // Comma-separated list mirrors repeated --section flags.
+        p.sections = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    if let Some(v) = q.get("jar") {
+        if v.is_empty() || v == "default" {
+            p.jar = None;
+        } else {
+            p.jar = Some(v.clone());
+        }
     }
     p.tables_only = query_flag(q, "tables_only");
     if q.contains_key("compact") {
@@ -3314,12 +3548,12 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
             paste_source = Some(body_str.clone());
         } else if trimmed.starts_with('{') {
             // JSON body: pull the known fields out of the flat object.
-            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q", "engine"] {
+            for key in ["url", "format", "query", "section", "click", "submit", "fill", "q", "engine", "jar", "filter"] {
                 if let Some(v) = json_string_value(&body_str, key) {
                     query.entry(key.to_string()).or_insert(v);
                 }
             }
-            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top", "page"] {
+            for key in ["max_tokens", "chunk", "chunk_size", "timeout", "max_bytes", "max", "open", "top", "page", "depth", "max_pages"] {
                 // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
                 if let Some(v) = json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key)) {
                     query.entry(key.to_string()).or_insert(v);
@@ -3441,8 +3675,34 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
             }
         }
+    } else if path == "/crawl" {
+        match params_from_query(&base_params, &query) {
+            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Ok(mut p) => {
+                let url = query.get("url").cloned().unwrap_or_default();
+                if url.is_empty() {
+                    (400, "application/json", "{\"schema\":1,\"error\":\"missing url\"}".to_string())
+                } else {
+                    if let Some(d) = query.get("depth").and_then(|v| v.parse::<usize>().ok()) {
+                        p.depth = d.min(5);
+                    }
+                    if let Some(mp) = query.get("max_pages").and_then(|v| v.parse::<usize>().ok()) {
+                        p.max_pages = mp.clamp(1, 200);
+                    }
+                    if let Some(f) = query.get("filter") {
+                        p.filters = f.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    }
+                    let mut lines: Vec<String> = Vec::new();
+                    crawl_core(&p, &url, &mut |line: &str| {
+                        lines.push(line.to_string());
+                        true
+                    });
+                    (200, "application/x-ndjson", lines.join("\n"))
+                }
+            }
+        }
     } else {
-        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=... /source?q=...\"}".to_string())
+        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=... /source?q=... /crawl?url=...\"}".to_string())
     };
     let _ = stream.write_all(http_response(code, ctype, &resp_body).as_bytes());
     let _ = stream.flush();
@@ -3506,7 +3766,7 @@ Fetch options:
   --max-tokens N                          stop after ~N tokens (chunk-aligned)
   --chunk K --chunk-size 1000             fetch only chunk K of the page
   --query STR                             excerpts around matches only
-  --section HEADING                       only the section under a heading
+  --section HEADING                       section under a heading (repeatable: --section A --section B, one fetch)
   --tables-only                           only table lines
   --diff                                  only lines changed since last fetch
   --outline-only | --links-only           headings, or link table, only
@@ -3517,11 +3777,12 @@ Fetch options:
   --no-links                              drop [L#] refs + link table (pure-text reading)
   --click L3                              follow link ref from this page
   --fill C1=value --submit C2             fill + submit a form
+  --jar NAME                              named cookie session jar (persisted login flows; REPL: jar/login/logout)
   --full                                  render nav/footer too (default: main only)
   --stdin | --clipboard                   read page source from stdin/clipboard instead of fetching
   --no-cache --ignore-robots --timeout S --max-bytes N
   --inline-links / --no-inline-links      full URLs inline vs [L#] refs (default: refs)
-  --depth N --max-pages N                 crawl options (--any-host to leave origin)
+  --depth N --max-pages N                 crawl options (--any-host; --filter GLOB repeatable; frontier = same-domain + --query hits first)
 
 JSON output fields: schema, url, final_url, status, redirects, title,
 est_tokens, full_est_tokens, raw_est_tokens, saved_pct, ms, from_cache,
@@ -3545,7 +3806,7 @@ You are using termagent, a text-only browser made for you. There is NO JavaScrip
 1) Recon cheaply first:  termagent fetch URL --json --outline-only      (headings only, ~100 tokens)
 2) Read in budget:       termagent fetch URL --json --max-tokens 1500  (or --chunk 1,2,3...; see "chunks")
 3) Or jump:              termagent fetch URL --json --query "price"    (excerpts only)
-                          termagent fetch URL --json --section "Bench" (one section only)
+                          termagent fetch URL --json --section "Bench"   (repeat --section A --section B for several headings in ONE fetch; min format "ss":[[names],found])
                           termagent fetch URL --json --tables-only     (data tables only)
 4) Re-check a page:      termagent fetch URL --json --diff             (only changed lines)
 MIN FORMAT is the default whenever output is piped (and via the API): {"v":2,"f":final_url,"c":content,...} — single-letter keys, defaults omitted (st only if !=200; cf only if cached; rd only if >0; ch only if !=1; ft only if !=et; sp only if !=0; ti/de only if nonempty). k=kind code (f full,b budget,c chunk,q find,d diff,s section,t tables,o outline,l links). li=[[id,url]|[id,text,url]] with urls stripped of the shared "lb" prefix (prepend lb unless the url starts with http). co=[[id,kind,name,label,value,checked0/1,options,method,action,form,(enctype when multipart/json)]]. c has tables as TSV (header row first, no separator row). Force the readable schema with --full-json. --no-links removes [L#] markers and the li table for the cheapest pure-text reading. Errors always stay readable {"schema":1,"error":...}. Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
@@ -3554,13 +3815,14 @@ links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdow
 Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET/POST urlencoded, multipart, or JSON enctype). File inputs: --fill C2=@/path/to/file.
            --links-only lists the link table without page text. --full includes nav/footer.
 Structured data: JSON-LD records ship in `structured` (full-json) / `sd` (min) when present; --structured-only dumps them alone, --tables-json emits tables as JSON arrays (also in `tables_data` full-json).
+Sessions: --jar NAME selects a named cookie jar persisted across runs (REPL: jar NAME, login URL, fill+submit, logout, save-session NAME). Suspected JS shells (thin static text + heavy scripts, no embedded data) get a "possible JS-rendered page" hint instead of silent nav-only text.
 Human TUI: termagent view URL   (j/k scroll, Tab+Enter links, / search, o open, q quit)
 Scripted loop: termagent repl URL then: text | md | chunk 2 | find q | section X | tables | click L3 | fill C1 v | submit C2 | back
-Many pages:        termagent crawl URL --depth 1 --max-pages 20   (one compact JSON line per page)
+Many pages:        termagent crawl URL --depth 1 --max-pages 20 [--query TERM] [--filter GLOB]   (one compact JSON line per page incl. outline headings; frontier prioritizes same-domain and query hits)
 Search:            termagent search words here [--max-results 5]   (min-token results; R1 = first hit; --engine bing|marginalia, --page 2 supported; auto falls back ddg-html→lite→bing→marginalia)
                    termagent search words here --open 1           (search + open hit 1 in one call)
 Sourcing agent:    termagent source words here --top 3 --max-tokens 2000  (search + parallel-open top hits + query excerpts, one budget)
-Local API:         termagent serve --port 8787  then GET /fetch?url=...&format=json&max_tokens=1500  (POST form or JSON body)
+Local API:         termagent serve --port 8787 [--serve-token T]  then GET /fetch?url=...&format=json&max_tokens=1500, GET /crawl?url=...&depth=1&max_pages=20&filter=... (POST form or JSON body; token auth recommended before exposing)
 Offline/test:      termagent parse file.html --json        termagent bench URL file.html
 Rules: outputs are deterministic; refs (L#, C#) are stable for the same page+options.
 Respect robots.txt by default (--ignore-robots overrides). Responses are cached with ETag revalidation.
@@ -3867,5 +4129,75 @@ mod tests10 {
         let s = read_decoded_file(p.to_str().unwrap()).unwrap();
         assert!(s.contains("caf\u{e9}"), "got {:?}", s);
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod tests11 {
+    use super::*;
+    #[test]
+    fn glob_match_cases() {
+        assert!(glob_match("*.html", "http://ex.com/a/b.html"));
+        assert!(glob_match("http://ex.com/*rust*", "http://ex.com/rust/book"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(!glob_match("*.html", "http://ex.com/a.htm"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("no-wild", "no-wild"));
+        assert!(!glob_match("no-wild", "no-wildx"));
+    }
+    #[test]
+    fn crawl_score_orders_domain_then_terms() {
+        let terms = crawl_terms(&Some("rust ownership".to_string()));
+        let seed = "https://ex.com";
+        let best = crawl_link_score("https://ex.com/rust-ownership", "Rust ownership guide", seed, 1, &terms);
+        let same = crawl_link_score("https://ex.com/about", "About us", seed, 1, &terms);
+        let cross = crawl_link_score("https://other.com/rust-ownership", "Rust ownership", seed, 1, &terms);
+        assert!(best > same && same > cross, "best={} same={} cross={}", best, same, cross);
+        assert!(crawl_link_score("https://ex.com/a", "", seed, 1, &terms) > crawl_link_score("https://ex.com/a", "", seed, 3, &terms));
+    }
+    #[test]
+    fn script_stats_counts() {
+        let html = "<script src=\"/js/main.js\"></script><script>var x=1;</script><p>hi</p><script>2</script>";
+        let (n, content, ext) = script_stats(html);
+        assert_eq!(n, 3);
+        assert_eq!(ext, 1);
+        assert!(content >= 9, "content={}", content);
+        assert!(has_js_mount("<div id=\"root\"></div>"));
+        assert!(!has_js_mount("<div id=\"content\"></div>"));
+    }
+    #[test]
+    fn js_shell_hint_thresholds() {
+        let page = Page {
+            title: String::new(),
+            description: String::new(),
+            markdown: "tiny".to_string(),
+            plain: "tiny".to_string(),
+            outline: Vec::new(),
+            links: Vec::new(),
+            controls: Vec::new(),
+            main_tag: "body(fallback)".to_string(),
+            dropped_dup_lines: 0,
+            tables: 0,
+            structured: String::new(),
+            tables_data: Vec::new(),
+        };
+        let mk = |body: &str| FetchResult {
+            requested_url: "https://ex.com/".to_string(),
+            final_url: "https://ex.com/".to_string(),
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_string(),
+            body: body.to_string(),
+            body_bytes: body.as_bytes().to_vec(),
+            from_cache: false,
+            elapsed_ms: 0,
+            redirects: 0,
+        };
+        let shell = mk("<html><body><div id=\"root\"></div><script src=\"/static/js/bundle.js\"></script></body></html>");
+        assert!(js_shell_hint(&page, &shell).is_some());
+        let plain_html = mk("<html><body><p>hi</p></body></html>");
+        assert!(js_shell_hint(&page, &plain_html).is_none());
+        let embedded = Page { main_tag: "embedded-data".to_string(), ..page.clone() };
+        assert!(js_shell_hint(&embedded, &shell).is_none());
     }
 }

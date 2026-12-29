@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.1 MB** (3,078,720 bytes, stripped).
+the bottleneck. The release binary is **3.1 MB** (3,127,872 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -107,12 +107,14 @@ Maximum speed on the machine that will run it:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-Prebuilt binaries (Linux x86-64, macOS arm64) are attached to
-[GitHub Releases](../../releases) cut from version tags — no Rust toolchain
-needed. A prebuilt Linux x86-64 binary is also committed at the repo root
-(`./termagent`). From a clone you can also `cargo install --path .`. Or run `./install.sh`
-(or `curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh`)
-to fetch the latest release binary into `~/.local/bin`.
+Prebuilt binaries are attached to [GitHub Releases](../../releases) cut
+from version tags — no Rust toolchain needed: Linux x86-64 (glibc binary,
+plus a **static musl** tarball the installer prefers), macOS arm64, and a
+`SHA256SUMS` file covering every asset. CI also uploads a Linux binary
+artifact on every push/PR. A prebuilt Linux x86-64 binary is committed at
+the repo root (`./termagent`). One-line install (verifies the checksum
+when `SHA256SUMS` is present): `curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh`
+— or run `./install.sh` from a clone — installs into `~/.local/bin`.
 
 No other runtime dependencies. JavaScript is never executed, so there is no
 browser engine to install.
@@ -193,12 +195,23 @@ versioned schema, stable IDs, explicit budgets:
   lines are emitted at most twice.
 * **Slice, don't skim:** `--section HEADING` returns only the section under a
   heading (`section_found:false` + the available headings when it misses);
+  repeat `--section A --section B` to slice several headings from **one**
+  fetch (min format `ss:[[names],foundCount]`);
   `--tables-only` returns only table lines; `--tables-json` returns them as
   typed JSON arrays (`[[[cell, …], …], …]`); `--structured-only` reduces the
   page to its embedded schema.org JSON-LD — typed records (FAQ q/a pairs,
   Article headline/author/body, Product offers/ratings, Event,
   BreadcrumbList) as compact JSON; `--compact` emits single-line JSON
   (fewest possible tokens).
+* **Honest JS-shell signaling:** when extracted static text is thin
+  (<400 chars) but the `<script>` footprint is heavy (inline bytes,
+  external bundles, or an empty `#root`/`#app` mount) and no embedded data
+  was rescued, a `possible JS-rendered page` hint fires — instead of
+  silently returning nav-only text.
+* **Real sessions:** `--jar NAME` selects a named cookie jar persisted
+  across runs (CLI flag, REPL `jar`/`login`/`logout`/`save-session`, serve
+  `jar=` param), unlocking authenticated multi-step flows without the
+  REPL; cookies persist per host even under `--no-cache`.
 * **Paste, don't fetch:** `termagent paste [--clipboard]` (or `fetch --stdin`)
   runs piped HTML/markdown through the identical pipeline — budgets, chunks,
   sections, compact JSON — with zero network. Via the API: `POST /fetch`
@@ -238,7 +251,10 @@ Piped stdin works too (scripted agent sessions).
 ### Crawl a site map cheaply
 
 ```bash
-termagent crawl https://example.com --depth 1 --max-pages 20   # JSONL, parallel, same-host by default
+termagent crawl https://example.com --depth 1 --max-pages 20 --query rust --filter '*rust*'
+# JSONL, parallel, same-host by default; frontier prioritizes same-domain
+# pages and --query hits in URL/anchor text; --filter GLOB (repeatable)
+# restricts discovered URLs; every line carries outline headings
 ```
 
 One compact JSON line per page: title, outline heads, link count, est. tokens.
@@ -258,7 +274,7 @@ curl http://127.0.0.1:8787/health
 
 Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. `GET /search?q=...&max=N&open=R#` runs the search pipeline (opens hit R# when
 given); `GET /source?q=...&top=N&max_tokens=N` runs the full sourcing
-pipeline under one token budget. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** If you must expose it: `--serve-token <t>` requires `Authorization: Bearer <t>` (or `X-Termagent-Token: <t>`) on every request, and link-local addresses (cloud metadata, 169.254.0.0/16) are refused unless `--serve-allow-linklocal` is given. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
+pipeline under one token budget. `GET /crawl?url=…&depth=&max_pages=&query=&filter=GLOB&jar=` returns the crawl JSONL (same rules as the CLI; token auth applies). The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** If you must expose it: `--serve-token <t>` requires `Authorization: Bearer <t>` (or `X-Termagent-Token: <t>`) on every request, and link-local addresses (cloud metadata, 169.254.0.0/16) are refused unless `--serve-allow-linklocal` is given. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
 
 ## Command reference
 

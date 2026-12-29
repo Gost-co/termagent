@@ -18,18 +18,22 @@ pub struct FetchOpts {
     pub ignore_robots: bool,
     pub max_bytes: usize,
     pub block_linklocal: bool,
+    /// Named session jar (None = default per-host jar). Cookies persist
+    /// across processes for multi-step authenticated flows.
+    pub jar: Option<String>,
 }
 
 impl Default for FetchOpts {
     fn default() -> Self {
         FetchOpts {
             timeout_secs: 20,
-            user_agent: "termagent/1.8.1 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
+            user_agent: "termagent/1.9.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
             cache_dir: None,
             no_cache: false,
             ignore_robots: false,
             max_bytes: 8 * 1024 * 1024,
             block_linklocal: false,
+            jar: None,
         }
     }
 }
@@ -79,7 +83,7 @@ pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .redirects(0) // we follow redirects ourselves so final_url is exact
         .max_idle_connections(8)
         .max_idle_connections_per_host(4)
-        .user_agent("termagent/1.8.1 (AI-agent terminal browser; no-js)")
+        .user_agent("termagent/1.9.0 (AI-agent terminal browser; no-js)")
         .build()
 }
 
@@ -161,12 +165,27 @@ fn write_meta(dir: &Path, url: &str, m: &CacheMeta) {
 
 // ------------------------------------------------------------ cookies
 
-fn cookie_file(dir: &Path) -> PathBuf {
-    dir.join("cookies.tsv")
+fn jar_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn load_cookies(dir: &Path, host: &str) -> String {
-    let txt = match std::fs::read_to_string(cookie_file(dir)) {
+fn cookie_file(dir: &Path, jar: Option<&str>) -> PathBuf {
+    match jar {
+        Some(n) if jar_name_valid(n) => dir.join("jars").join(format!("{}.tsv", n)),
+        _ => dir.join("cookies.tsv"),
+    }
+}
+
+/// Delete a jar's cookies (logout). Returns true if a file was removed.
+pub fn clear_jar(dir: &Path, jar: Option<&str>) -> bool {
+    std::fs::remove_file(cookie_file(dir, jar)).is_ok()
+}
+
+fn load_cookies(dir: &Path, host: &str, jar: Option<&str>) -> String {
+    let txt = match std::fs::read_to_string(cookie_file(dir, jar)) {
         Ok(t) => t,
         Err(_) => return String::new(),
     };
@@ -181,12 +200,12 @@ fn load_cookies(dir: &Path, host: &str) -> String {
     pairs.join("; ")
 }
 
-fn store_cookie(dir: &Path, host: &str, header: &str) {
+fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
     let first = header.split(';').next().unwrap_or("").trim();
     if first.is_empty() || !first.contains('=') {
         return;
     }
-    let path = cookie_file(dir);
+    let path = cookie_file(dir, jar);
     let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().map(|s| s.to_string()).collect();
     let name = first.split('=').next().unwrap_or("").to_string();
     lines.retain(|l| {
@@ -197,6 +216,9 @@ fn store_cookie(dir: &Path, host: &str, header: &str) {
     });
     lines.push(format!("{}\t{}", host, first));
     let _ = std::fs::create_dir_all(dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::write(&path, lines.join("\n"));
     restrict_perms(&path);
 }
@@ -384,6 +406,9 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
     if !matches!(parts.scheme.as_str(), "http" | "https") {
         return Err(format!("unsupported scheme '{}' (only http/https)", parts.scheme));
     }
+    // Response-cache dir (off with --no-cache) vs cookie dir: sessions
+    // must survive --no-cache fetches (logged-in flows re-fetch pages).
+    let cookie_dir: Option<PathBuf> = opts.cache_dir.clone();
     let cache_dir: Option<PathBuf> = if opts.no_cache {
         None
     } else {
@@ -437,8 +462,8 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
                 r = r.set("If-Modified-Since", &lm);
             }
         }
-        if let Some(dir) = cache_dir.as_deref() {
-            let cookies = load_cookies(dir, &host);
+        if let Some(dir) = cookie_dir.as_deref() {
+            let cookies = load_cookies(dir, &host, opts.jar.as_deref());
             if !cookies.is_empty() {
                 r = r.set("Cookie", &cookies);
             }
@@ -459,9 +484,9 @@ pub fn fetch(agent: &ureq::Agent, url: &str, opts: &FetchOpts, req: &Request) ->
         };
 
         // cookies (every Set-Cookie header of the response, not just one)
-        if let Some(dir) = cache_dir.as_deref() {
+        if let Some(dir) = cookie_dir.as_deref() {
             for sc in resp.all("Set-Cookie") {
-                store_cookie(dir, &host, sc);
+                store_cookie(dir, &host, sc, opts.jar.as_deref());
             }
         }
 
@@ -640,24 +665,40 @@ mod patchd_tests {
     }
 
     #[test]
+    fn named_jar_isolated_and_sanitized() {
+        let dir = std::env::temp_dir().join(format!("ta-jar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        store_cookie(&dir, "ex.com", "sess=work", Some("work"));
+        assert_eq!(load_cookies(&dir, "ex.com", Some("work")), "sess=work");
+        assert_eq!(load_cookies(&dir, "ex.com", None), "");
+        // traversal / path separators fall back to the default jar
+        assert_eq!(cookie_file(&dir, Some("../evil")), cookie_file(&dir, None));
+        assert_eq!(cookie_file(&dir, Some("a/b")), cookie_file(&dir, None));
+        assert_eq!(cookie_file(&dir, Some("..")), cookie_file(&dir, None));
+        assert!(clear_jar(&dir, Some("work")));
+        assert_eq!(load_cookies(&dir, "ex.com", Some("work")), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn multiple_cookies_stored_per_host() {
         let dir = std::env::temp_dir().join(format!("ta-cookie-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        store_cookie(&dir, "ex.com", "a=1; Path=/; HttpOnly");
-        store_cookie(&dir, "ex.com", "b=2; Path=/");
-        store_cookie(&dir, "other.com", "c=3");
-        let got = load_cookies(&dir, "ex.com");
+        store_cookie(&dir, "ex.com", "a=1; Path=/; HttpOnly", None);
+        store_cookie(&dir, "ex.com", "b=2; Path=/", None);
+        store_cookie(&dir, "other.com", "c=3", None);
+        let got = load_cookies(&dir, "ex.com", None);
         assert!(got.contains("a=1") && got.contains("b=2"), "got: {}", got);
         assert!(!got.contains("c=3"), "host isolation: {}", got);
         // same name replaces instead of duplicating
-        store_cookie(&dir, "ex.com", "a=9; Path=/");
-        let got2 = load_cookies(&dir, "ex.com");
+        store_cookie(&dir, "ex.com", "a=9; Path=/", None);
+        let got2 = load_cookies(&dir, "ex.com", None);
         assert_eq!(got2.matches("a=").count(), 1, "got: {}", got2);
         assert!(got2.contains("a=9"), "got: {}", got2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(cookie_file(&dir)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(cookie_file(&dir, None)).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "cookie file must be owner-only");
         }
         let _ = std::fs::remove_dir_all(&dir);

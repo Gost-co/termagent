@@ -707,12 +707,14 @@ struct FormCtx {
 /// that page extraction deliberately ignores in main-content mode —
 /// resolved against the page base, fragment-stripped and de-duplicated
 /// (first-seen order kept). Used by `crawl` for site discovery.
-pub fn all_anchor_hrefs(doc: &Document, final_url: &str) -> Vec<String> {
+/// Every anchor in the document as (absolute url, anchor text), deduped
+/// by url (first text wins). Used by crawl for link scoring.
+pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)> {
     let base = match &doc.base_href {
         Some(b) => resolve_url(final_url, b),
         None => final_url.to_string(),
     };
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stack: Vec<usize> = vec![0];
     while let Some(id) = stack.pop() {
@@ -728,7 +730,8 @@ pub fn all_anchor_hrefs(doc: &Document, final_url: &str) -> Vec<String> {
                     let abs = resolve_url(&base, href);
                     let abs = abs.split('#').next().unwrap_or(&abs).to_string();
                     if seen.insert(abs.clone()) {
-                        out.push(abs);
+                        let text: String = collapse_ws(&doc.subtree_text(id, 6)).trim().chars().take(80).collect();
+                        out.push((abs, text));
                     }
                 }
             }
@@ -739,6 +742,7 @@ pub fn all_anchor_hrefs(doc: &Document, final_url: &str) -> Vec<String> {
     }
     out
 }
+
 
 fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control> {
     // label-for map

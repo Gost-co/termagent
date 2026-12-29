@@ -23,3 +23,10 @@ jobs:
           ./target/release/termagent --version
           ./target/release/termagent parse examples/testpage.html --json --outline-only >/dev/null
           ./target/release/termagent bench examples/testpage.html
+      - name: Upload CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: termagent-ci-linux-x86_64
+          path: target/release/termagent
+          if-no-files-found: error
+          retention-days: 7

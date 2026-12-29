@@ -13,6 +13,8 @@ termagent fetch URL --json --max-tokens 1500   # 2. read within a token budget
 termagent fetch URL --json --chunk 2           #    or page chunk-by-chunk (1-based; "chunks" field = total)
 termagent fetch URL --json --query "price"     #    or jump to excerpts around a term
 termagent fetch URL --json --section "Bench"   #    or one heading's section (section_found tells you)
+termagent fetch URL --json --section "A" --section "B"  #    several headings, ONE fetch (min "ss":[[names],found])
+termagent fetch URL --json --jar work            #    named cookie session jar (persisted logins; REPL: jar/login/logout/save-session)
 termagent fetch URL --json --tables-only       #    or just the data tables (--tables-json for typed JSON arrays)
 termagent fetch URL --json --structured-only     #    or: only the page's schema.org JSON-LD records
 termagent fetch URL --json --compact           #    single-line JSON: fewest tokens possible
@@ -59,9 +61,9 @@ Other content: PDFs extract as text (mt=pdf); JSON APIs minified one-line; gener
 ## Bigger jobs
 
 ```bash
-termagent crawl URL --depth 1 --max-pages 20   # JSONL site map, parallel (nav links included), same-host (add --any-host)
+termagent crawl URL --depth 1 --max-pages 20 [--query TERM] [--filter GLOB]  # JSONL site map, parallel (nav links included), same-host (add --any-host); frontier prioritizes same-domain + query hits; each line carries outline headings
 termagent crawl URL/sitemap.xml --depth 1 --max-pages 50 --query TERM  # sitemap walk + per-page matches count
-termagent serve --port 8787                    # threaded API: GET/POST /fetch?url=...&format=json&max_tokens=1500 (POST JSON body ok), GET /health
+termagent serve --port 8787 [--serve-token T]  # threaded API: GET/POST /fetch?url=...&format=json&max_tokens=1500&jar=NAME (POST JSON body ok), GET /crawl?url=...&depth=1&max_pages=20&filter=GLOB (NDJSON), GET /health; token auth recommended before exposing
 termagent parse saved.html --json              # offline extraction (--base URL fixes relative links)
 termagent bench URL file.html                  # ms + raw→extracted tokens + saved %
 ```
