@@ -11,6 +11,8 @@ For agents it is a deterministic JSON tool (token budgets, `--section` /
 `--tables-only` slicing, single-line `--compact` JSON, diffs, stable refs);
 for humans the same binary has a full-screen terminal UI (`termagent view`).
 A bounded-parallel crawler and a threaded local HTTP API are built in.
+Pages can also be **pasted** (stdin / file / clipboard / API body) and
+extracted through the same pipeline with no fetch at all.
 
 There is **no Chromium, no WebKit, no Servo, no JavaScript engine, and no
 headless-browser automation** anywhere in this project. The only borrowed
@@ -20,7 +22,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.1.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.2.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -55,12 +57,35 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 |---|---|---|---|
 | `examples/testpage.html` | 533 | 179 | 66% |
 | https://www.rust-lang.org | 4,614 | 756 | 83% |
-| Wikipedia “Rust (programming language)” | 270,927 | 21,310 (full) / **4,053 bytes total** for `--outline-only` | 92% |
+| Wikipedia “Rust (programming language)” | 270,927 | 21,310 (full) / **1,691 bytes total** for `--outline-only` | 92% |
 
 Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **2.7 MB** (2,673,216 bytes, stripped).
+the bottleneck. The release binary is **2.7 MB** (2,742,848 bytes, stripped).
+
+### Token cost vs. raw HTML and plain-text dumps (measured, this sandbox)
+
+Tokens ≈ chars/4 (TermAgent's own estimator). "Dump" = a naive visible-text
+extraction (stdlib HTML parser, script/style removed) — the token profile of
+a `lynx -dump`/`w3m -dump`-style tool, which keeps nav/ads/footer text and
+destroys heading/table/link structure.
+
+| Target | Raw HTML | Full-text dump | TermAgent main content | TermAgent recon response (`--outline-only`, whole JSON) |
+|---|---|---|---|---|
+| `examples/testpage.html` | 533 | 199 | **179** | — |
+| https://example.com | 145 | 43 | **39** | 326 bytes (~82 tok) |
+| https://www.rust-lang.org | 4,614 | 883 | **756** | 957 bytes (~240 tok) |
+| Wikipedia “Rust” (1.09 MB) | 270,927 | 20,411 | 21,310* | **1,691 bytes (~423 tok)** |
+
+\* On this one table-heavy page the structure-preserving markdown is ~5%
+larger than a flat text dump — the dump loses table structure, heading
+levels, and resolvable link refs. The agent win compounds in budgeted modes:
+recon/section/query/chunk responses spend only the tokens the task needs
+(e.g. the whole 1 MB page maps in ~423 tokens; a 500-token budget response
+including its link table is 7,656 bytes). Full rendering engines (Servo,
+Ladybird, Blink…) additionally cost 100 MB–GB binaries and GBs of RAM to
+produce *pixels* an agent cannot read at all.
 
 ---
 
@@ -118,6 +143,10 @@ termagent view ./local/page.html          # local files work too (--base URL fix
 # 7. Offline: parse a saved page / stdin
 termagent parse page.html --json
 termagent bench https://example.com page.html
+
+# 8. Paste: extract HTML/markdown from stdin, a file, or the clipboard (no fetch)
+curl -s https://example.com | termagent paste --json --max-tokens 1500
+termagent paste --clipboard --json --compact
 ```
 
 ## Agent protocol (the important part)
@@ -151,6 +180,11 @@ versioned schema, stable IDs, explicit budgets:
   heading (`section_found:false` + the available headings when it misses);
   `--tables-only` returns only table lines; `--compact` emits single-line
   JSON (fewest possible tokens).
+* **Paste, don't fetch:** `termagent paste [--clipboard]` (or `fetch --stdin`)
+  runs piped HTML/markdown through the identical pipeline — budgets, chunks,
+  sections, compact JSON — with zero network. Via the API: `POST /fetch`
+  with `Content-Type: text/html` and the source as the body. In the REPL,
+  `paste` reads lines until a lone `.`.
 * **Caching:** responses are cached with `ETag`/`Last-Modified` revalidation,
   robots.txt is respected (per-origin, cached), cookies persist per host.
   `--no-cache` disables; cache lives in `$XDG_CACHE_HOME/termagent` or
@@ -190,7 +224,7 @@ curl 'http://127.0.0.1:8787/fetch?url=https%3A%2F%2Fexample.com&format=json&max_
 curl http://127.0.0.1:8787/health
 ```
 
-Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}`. **Keep the default localhost binding.** Exposing `serve` publicly turns it into an open SSRF proxy; if you must expose it, put it behind your own auth/reverse proxy. Cookies are stored as plain text in the cache dir — treat that directory as sensitive on shared machines.
+Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** Exposing `serve` publicly turns it into an open SSRF proxy; if you must expose it, put it behind your own auth/reverse proxy. Cookies are stored as plain text in the cache dir — treat that directory as sensitive on shared machines.
 
 ## Command reference
 
@@ -198,6 +232,7 @@ Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&
 termagent fetch <url> [options]     the browser
 termagent view <url|file.html>      full-screen TUI for humans (markdown fallback when piped)
 termagent parse <file.html|->       same extraction, offline (--base URL for relative links)
+termagent paste [file] [--clipboard]  extract pasted source from stdin/file/clipboard (no fetch)
 termagent repl [url]                interactive session
 termagent crawl <url> --depth N     parallel site map (JSONL)
 termagent bench <url-or-file...>    ms + raw→content tokens + saved %
@@ -209,7 +244,7 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 `--chunk-size T` (default 1000), `--query STR`, `--section HEADING`,
 `--tables-only`, `--compact`, `--diff`, `--outline-only`,
 `--links-only`, `--click L#`, `--fill C#=v` (repeatable), `--submit C#`,
-`--full`, `--inline-links|--no-inline-links` (default: `[L#]` refs),
+`--full`, `--stdin|--clipboard`, `--inline-links|--no-inline-links` (default: `[L#]` refs),
 `--no-images`, `--no-cache`, `--ignore-robots`, `--timeout S` (20),
 `--max-bytes N` (8 MiB), `--fail` (exit 1 on HTTP ≥400), `--cache-dir DIR`,
 `--user-agent UA`, `-o/--output FILE`.
@@ -243,6 +278,10 @@ and megabytes finding out.
 * `robots.txt` uses per-agent group rules (exact `termagent` group beats `*`
   regardless of order; longest prefix wins; Allow wins ties) and is enforced
   for GET and POST alike.
+* Compact/minimal JSON omits redundant fields (`final_url` when equal to
+  `url`, empty `description`, `format`, `bytes`/`ms`, `main`, and `outline[]`
+  when the headings are already in `content`); `controls[]` ships only in
+  full fetches (`controls_in_page` always reports the count).
 * `--full` renders the whole body including nav/footer/aside and landmark
   roles, but still drops scripts and invisible (`hidden`/`display:none`)
   subtrees.
@@ -268,11 +307,11 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 16 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 19 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, chunking, section/table slicing, LCS diff,
                   # parser auto-close + raw-text boundaries, form controls
-                  # (hidden masking, per-form grouping), colspan tables
+                  # (hidden masking, per-form grouping), colspan tables, paste detection
 ```
 
 ## License

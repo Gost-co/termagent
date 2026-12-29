@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::net::TcpStream;
 use util::{est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode, strip_fragment};
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -88,7 +88,7 @@ impl FetchParams {
     fn fetch_opts(&self) -> FetchOpts {
         FetchOpts {
             timeout_secs: self.timeout,
-            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.1.0 (AI-agent terminal browser; no-js)".to_string()),
+            user_agent: self.user_agent.clone().unwrap_or_else(|| "termagent/1.2.0 (AI-agent terminal browser; no-js)".to_string()),
             cache_dir: Some(self.cache_dir.clone().unwrap_or_else(default_cache_dir)),
             no_cache: self.no_cache,
             ignore_robots: self.ignore_robots,
@@ -130,6 +130,8 @@ struct Cli {
     host: String,
     base: Option<String>,
     output: Option<String>,
+    stdin: bool,
+    clipboard: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -142,6 +144,8 @@ fn parse_cli() -> Result<Cli, String> {
         host: "127.0.0.1".to_string(),
         base: None,
         output: None,
+        stdin: false,
+        clipboard: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -180,6 +184,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--no-images" => cli.params.include_images = false,
             "--any-host" => cli.params.any_host = true,
             "--fail" => cli.params.fail_on_http_error = true,
+            "--stdin" => cli.stdin = true,
+            "--clipboard" => cli.clipboard = true,
             "--help" | "-h" => {
                 cli.cmd = "help".into();
             }
@@ -225,7 +231,7 @@ fn parse_cli() -> Result<Cli, String> {
         i += 1;
     }
     // decide command
-    let known = ["fetch", "get", "open", "parse", "repl", "interactive", "crawl", "bench", "serve", "view", "tui", "cheatsheet", "help", "version"];
+    let known = ["fetch", "get", "open", "parse", "paste", "repl", "interactive", "crawl", "bench", "serve", "view", "tui", "cheatsheet", "help", "version"];
     if cli.cmd.is_empty() {
         if let Some(first) = cli.positional.first() {
             if known.contains(&first.as_str()) {
@@ -258,6 +264,15 @@ fn run(cli: Cli) -> i32 {
             0
         }
         "fetch" => {
+            if cli.stdin || cli.clipboard {
+                if let Some(pos) = cli.positional.first() {
+                    if pos != "-" {
+                        eprintln!("error: fetch --stdin/--clipboard takes no URL argument (use --base URL for relative links)\n\n{}", SHORT_HELP);
+                        return 2;
+                    }
+                }
+                return run_paste(&cli);
+            }
             let mut params = cli.params.clone();
             params.url = match cli.positional.first() {
                 Some(u) => u.clone(),
@@ -294,6 +309,7 @@ fn run(cli: Cli) -> i32 {
             }
         }
         "parse" => run_parse(&cli),
+        "paste" => run_paste(&cli),
         "repl" | "interactive" => run_repl(&cli),
         "crawl" => run_crawl(&cli),
         "bench" => run_bench(&cli),
@@ -343,6 +359,124 @@ fn print_error(params: &FetchParams, e: &str) {
     }
 }
 
+fn looks_like_html(source: &str) -> bool {
+    let sample: String = source.chars().take(8192).collect::<String>().to_ascii_lowercase();
+    if sample.contains("<!doctype") || sample.contains("<html") || sample.contains("<body") || sample.contains("<head") {
+        return true;
+    }
+    let b = sample.as_bytes();
+    let mut tags = 0usize;
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'<' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'/' || b[i + 1] == b'!') {
+            tags += 1;
+            if tags >= 3 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
+    let mut out = Vec::new();
+    for line in md.lines() {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+            let text = line[hashes..].trim();
+            if !text.is_empty() {
+                out.push(extract::OutlineItem { level: hashes as u8, text: text.to_string() });
+            }
+        }
+    }
+    out
+}
+
+/// Build a (result, page) pair from pasted/loaded source text: HTML is
+/// parsed + extracted like a fetched page; anything else (markdown/plain
+/// text) passes through as-is with a heading outline.
+fn source_page(source: &str, base_url: &str, params: &FetchParams) -> (FetchResult, Page) {
+    let t0 = std::time::Instant::now();
+    let (page, content_type) = if looks_like_html(source) {
+        let doc = html::parse(source);
+        (extract::extract(&doc, base_url, &params.extract_opts()), "text/html")
+    } else {
+        let md = source.trim_end().to_string();
+        let tables = md.lines().filter(|l| l.trim_start().starts_with('|')).count();
+        (
+            Page {
+                title: String::new(),
+                description: String::new(),
+                plain: md.clone(),
+                markdown: md,
+                outline: markdown_outline(source),
+                links: Vec::new(),
+                controls: Vec::new(),
+                main_tag: "pasted-text".to_string(),
+                dropped_dup_lines: 0,
+                tables,
+            },
+            "text/plain; charset=utf-8",
+        )
+    };
+    let res = FetchResult {
+        requested_url: base_url.to_string(),
+        final_url: base_url.to_string(),
+        status: 200,
+        content_type: content_type.into(),
+        body: source.to_string(),
+        from_cache: false,
+        elapsed_ms: t0.elapsed().as_millis(),
+        redirects: 0,
+    };
+    (res, page)
+}
+
+fn read_clipboard() -> Result<String, String> {
+    let candidates: Vec<Vec<&str>> = vec![
+        vec!["pbpaste"],
+        vec!["wl-paste"],
+        vec!["xclip", "-selection", "clipboard", "-o"],
+        vec!["xsel", "--clipboard", "--output"],
+        vec!["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+    ];
+    for cand in &candidates {
+        if let Ok(out) = std::process::Command::new(cand[0]).args(&cand[1..]).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+            }
+        }
+    }
+    Err("clipboard unavailable: no working pbpaste/wl-paste/xclip/xsel/powershell found (install one, or pipe stdin instead)".to_string())
+}
+
+fn emit_rendered(cli: &Cli, params: &FetchParams, res: &FetchResult, page: &Page) -> i32 {
+    match render_output(params, res, page, &[]) {
+        Ok(out) => {
+            if let Some(f) = &cli.output {
+                if let Err(e) = std::fs::write(f, &out) {
+                    eprintln!("error writing {}: {}", f, e);
+                    return 1;
+                }
+            } else {
+                print!("{}", out);
+                if !out.ends_with('\n') {
+                    println!();
+                }
+            }
+            0
+        }
+        Err(e) => {
+            print_error(params, &e);
+            1
+        }
+    }
+}
+
 fn run_parse(cli: &Cli) -> i32 {
     let mut params = cli.params.clone();
     let path = cli.positional.first().cloned().unwrap_or_else(|| "-".to_string());
@@ -362,34 +496,66 @@ fn run_parse(cli: &Cli) -> i32 {
             }
         }
     };
-    params.url = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
-    let t0 = std::time::Instant::now();
-    let doc = html::parse(&html);
-    let page = extract::extract(&doc, &params.url, &params.extract_opts());
-    let res = FetchResult {
-        requested_url: params.url.clone(),
-        final_url: params.url.clone(),
-        status: 200,
-        content_type: "text/html".into(),
-        body: html,
-        from_cache: false,
-        elapsed_ms: t0.elapsed().as_millis(),
-        redirects: 0,
-    };
-    params.url = if path == "-" { "stdin".to_string() } else { path };
-    match render_output(&params, &res, &page, &[]) {
-        Ok(out) => {
-            print!("{}", out);
-            if !out.ends_with('\n') {
-                println!();
-            }
-            0
-        }
-        Err(e) => {
-            print_error(&params, &e);
-            1
-        }
+    if html.trim().is_empty() {
+        let mut p = params.clone();
+        p.url = if path == "-" { "stdin".to_string() } else { path.clone() };
+        print_error(&p, "empty input");
+        return 1;
     }
+    let base = cli.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+    let (res, page) = source_page(&html, &base, &params);
+    params.url = if path == "-" { "stdin".to_string() } else { path };
+    emit_rendered(cli, &params, &res, &page)
+}
+
+/// `paste`: extract from stdin / a file / the clipboard without fetching.
+/// Same rendering pipeline (budgets, chunks, sections, compact JSON) as
+/// `fetch`, so an agent can pipe page HTML straight in at minimum tokens.
+fn run_paste(cli: &Cli) -> i32 {
+    let mut params = cli.params.clone();
+    let (source, label) = if cli.clipboard {
+        match read_clipboard() {
+            Ok(s) => (s, "clipboard".to_string()),
+            Err(e) => {
+                params.url = "clipboard".to_string();
+                print_error(&params, &e);
+                return 1;
+            }
+        }
+    } else if let Some(path) = cli.positional.first().filter(|x| x.as_str() != "-") {
+        match std::fs::read_to_string(path) {
+            Ok(s) => (s, path.clone()),
+            Err(e) => {
+                params.url = path.clone();
+                print_error(&params, &format!("error reading {}: {}", path, e));
+                return 1;
+            }
+        }
+    } else {
+        let mut s = String::new();
+        match std::io::stdin().read_to_string(&mut s) {
+            Ok(_) => (s, "stdin".to_string()),
+            Err(e) => {
+                params.url = "stdin".to_string();
+                print_error(&params, &format!("error reading stdin: {}", e));
+                return 1;
+            }
+        }
+    };
+    if source.trim().is_empty() {
+        params.url = label;
+        print_error(&params, "paste: empty input (nothing on stdin/clipboard/file)");
+        return 1;
+    }
+    if source.len() > params.max_bytes {
+        params.url = label;
+        print_error(&params, &format!("paste: input is {} bytes, over --max-bytes {}", source.len(), params.max_bytes));
+        return 1;
+    }
+    let base = params.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+    let (res, page) = source_page(&source, &base, &params);
+    params.url = label;
+    emit_rendered(cli, &params, &res, &page)
 }
 
 // ---------------------------------------------------------------- core fetch+render
@@ -796,9 +962,9 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         };
         let links_json: Vec<String> = effective_links
             .iter()
-            .map(|l| format!("{{\"id\":{},\"text\":{},\"url\":{}}}", json_str(&l.id), json_str(&l.text), json_str(&l.url)))
+            .map(|l| format!("{{\"id\":{},\"text\":{},\"url\":{}}}", json_str(&l.id), json_str(if params.compact && l.text == l.url { "" } else { &l.text }), json_str(&l.url)))
             .collect();
-        let controls_empty = matches!(kind.as_str(), "outline" | "links" | "find" | "tables");
+        let controls_empty = kind.as_str() != "full";
         let controls_json: Vec<String> = if controls_empty {
             Vec::new()
         } else {
@@ -837,58 +1003,94 @@ fn render_output(params: &FetchParams, res: &FetchResult, page: &Page, notes: &[
         if total_chunks > 1 && chunk_used.is_none() && params.query.is_none() && !params.diff && !matches!(kind.as_str(), "outline" | "links" | "find" | "tables") {
             hints.push(format!("read in pages: --chunk 1..{} ({} tokens each)", total_chunks, params.chunk_size));
         }
-        if params.max_tokens.is_none() && params.chunk.is_none() && full_est > 4000 {
+        if params.max_tokens.is_none() && params.chunk.is_none() && full_est > 4000 && !matches!(kind.as_str(), "outline" | "links") {
             hints.push("large page: use --max-tokens or --query to spend fewer tokens".to_string());
         }
-        let mut s = String::new();
-        s.push_str("{\n");
-        s.push_str(&format!("\"schema\":{},\"tool\":\"termagent\",\n", SCHEMA));
-        s.push_str(&format!("\"url\":{},\"final_url\":{},\"status\":{},\n", json_str(&params.url), json_str(&res.final_url), res.status));
-        s.push_str(&format!("\"title\":{},\"description\":{},\"content_type\":{},\n", json_str(&page.title), json_str(&page.description), json_str(&res.content_type)));
-        s.push_str(&format!("\"format\":{},\"kind\":{},\n", json_str(&format), json_str(&kind)));
-        s.push_str(&format!(
-            "\"est_tokens\":{},\"full_est_tokens\":{},\"raw_est_tokens\":{},\"saved_pct\":{},\n",
+        if controls_empty && !page.controls.is_empty() {
+            hints.push(format!("page has {} form controls; fetch without --chunk/--max-tokens/--query/--diff to list C# refs", page.controls.len()));
+        }
+        let minimal = params.compact || matches!(kind.as_str(), "outline" | "links");
+        let mut fields: Vec<String> = Vec::new();
+        fields.push(format!("\"schema\":{}", SCHEMA));
+        fields.push("\"tool\":\"termagent\"".to_string());
+        fields.push(format!("\"url\":{}", json_str(&params.url)));
+        if !minimal || res.final_url != params.url {
+            fields.push(format!("\"final_url\":{}", json_str(&res.final_url)));
+        }
+        fields.push(format!("\"status\":{}", res.status));
+        fields.push(format!("\"title\":{}", json_str(&page.title)));
+        if !minimal || !page.description.is_empty() {
+            fields.push(format!("\"description\":{}", json_str(&page.description)));
+        }
+        if !minimal {
+            fields.push(format!("\"content_type\":{}", json_str(&res.content_type)));
+            fields.push(format!("\"format\":{}", json_str(&format)));
+        }
+        fields.push(format!("\"kind\":{}", json_str(&kind)));
+        fields.push(format!(
+            "\"est_tokens\":{},\"full_est_tokens\":{},\"raw_est_tokens\":{},\"saved_pct\":{}",
             est, full_est, raw_est, saved_pct
         ));
-        s.push_str(&format!("\"bytes\":{},\"ms\":{},\"from_cache\":{},\"redirects\":{},\n", res.body.len(), res.elapsed_ms, res.from_cache, res.redirects));
-        s.push_str(&format!(
-            "\"chunks\":{},\"chunk\":{},\"chunk_size\":{},\"truncated\":{},\n",
-            total_chunks,
-            match chunk_used {
-                Some(n) => n.to_string(),
-                None => "null".to_string(),
-            },
-            params.chunk_size,
-            truncated
-        ));
+        if minimal {
+            fields.push(format!("\"from_cache\":{},\"redirects\":{}", res.from_cache, res.redirects));
+        } else {
+            fields.push(format!("\"bytes\":{},\"ms\":{},\"from_cache\":{},\"redirects\":{}", res.body.len(), res.elapsed_ms, res.from_cache, res.redirects));
+        }
+        if !minimal || chunk_used.is_some() {
+            fields.push(format!(
+                "\"chunks\":{},\"chunk\":{},\"chunk_size\":{},\"truncated\":{}",
+                total_chunks,
+                match chunk_used {
+                    Some(n) => n.to_string(),
+                    None => "null".to_string(),
+                },
+                params.chunk_size,
+                truncated
+            ));
+        } else {
+            fields.push(format!("\"chunks\":{},\"truncated\":{}", total_chunks, truncated));
+        }
         if let Some(m) = matches {
-            s.push_str(&format!("\"matches\":{},\n", m));
+            fields.push(format!("\"matches\":{}", m));
         }
         if let Some(ch) = changed {
-            s.push_str(&format!("\"changed\":{},\n", ch));
+            fields.push(format!("\"changed\":{}", ch));
         }
         if let Some(sec) = &params.section {
-            s.push_str(&format!("\"section\":{},\"section_found\":{},\n", json_str(sec), section_found));
+            fields.push(format!("\"section\":{},\"section_found\":{}", json_str(sec), section_found));
         }
-        s.push_str(&format!("\"main\":{},\n", json_str(&page.main_tag)));
-        s.push_str(&format!("\"dropped_dup_lines\":{},\"tables\":{},\n", page.dropped_dup_lines, page.tables));
-        s.push_str(&format!("\"outline\":[{}],\n", outline_json.join(",")));
-        s.push_str(&format!("\"links\":[{}],\n", links_json.join(",")));
-        s.push_str(&format!("\"controls\":[{}],\n", controls_json.join(",")));
-        s.push_str(&format!("\"links_in_page\":{},\"controls_in_page\":{},\n", page.links.len(), page.controls.len()));
+        if !minimal {
+            fields.push(format!("\"main\":{}", json_str(&page.main_tag)));
+        }
+        if !minimal || page.dropped_dup_lines > 0 {
+            fields.push(format!("\"dropped_dup_lines\":{}", page.dropped_dup_lines));
+        }
+        if !minimal || page.tables > 0 {
+            fields.push(format!("\"tables\":{}", page.tables));
+        }
+        // In minimum-token mode the headings are already inside `content`
+        // for these kinds; the separate outline[] would only repeat them.
+        let omit_outline = minimal && matches!(kind.as_str(), "full" | "find" | "chunk" | "budget" | "section" | "tables" | "outline");
+        if !omit_outline {
+            fields.push(format!("\"outline\":[{}]", outline_json.join(",")));
+        }
+        fields.push(format!("\"links\":[{}]", links_json.join(",")));
+        fields.push(format!("\"controls\":[{}]", controls_json.join(",")));
+        fields.push(format!("\"links_in_page\":{},\"controls_in_page\":{}", page.links.len(), page.controls.len()));
         if !notes.is_empty() {
-            s.push_str(&format!("\"interactions\":[{}],\n", notes_json.join(",")));
+            fields.push(format!("\"interactions\":[{}]", notes_json.join(",")));
         }
         if !hints.is_empty() {
             let hj: Vec<String> = hints.iter().map(|h| json_str(h)).collect();
-            s.push_str(&format!("\"hints\":[{}],\n", hj.join(",")));
+            fields.push(format!("\"hints\":[{}]", hj.join(",")));
         }
-        s.push_str(&format!("\"content\":{}\n", content_json));
-        s.push_str("}\n");
-        if params.compact {
-            // Structural newlines only: content is already JSON-escaped, so
-            // removing real '\n' bytes cannot corrupt string values.
-            return Ok(s.replace('\n', ""));
+        fields.push(format!("\"content\":{}", content_json));
+        let mut s = format!("{{\n{}\n}}\n", fields.join(",\n"));
+        if minimal || !std::io::stdout().is_terminal() {
+            // Structural compaction: content is already JSON-escaped, so
+            // removing real '\n' bytes cannot corrupt string values. Piped
+            // (agent) output is always compact; pretty JSON is TTY-only.
+            s = s.replace('\n', "");
         }
         return Ok(s);
     }
@@ -1006,7 +1208,7 @@ fn run_repl(cli: &Cli) -> i32 {
         };
         match cmd.as_str() {
             "quit" | "exit" | "q" => break,
-            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | help | quit"),
+            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | help | quit"),
             "open" | "goto" => {
                 if rest.is_empty() {
                     println!("usage: open <url>");
@@ -1096,6 +1298,60 @@ fn run_repl(cli: &Cli) -> i32 {
                     }
                 } else {
                     println!("nothing open");
+                }
+            }
+            "paste" => {
+                // Read raw lines until a lone "." line (or EOF). Lets an
+                // agent paste HTML/markdown straight into the session.
+                let from_clipboard = rest.contains("clipboard");
+                if interactive && !from_clipboard {
+                    println!("pasting… finish with a lone '.' line");
+                }
+                let mut src = String::new();
+                let mut paste_err: Option<String> = None;
+                if from_clipboard {
+                    match read_clipboard() {
+                        Ok(s) => src = s,
+                        Err(e) => paste_err = Some(e),
+                    }
+                } else {
+                    loop {
+                        let mut l = String::new();
+                        match reader.read_line(&mut l) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if l.trim() == "." {
+                                    break;
+                                }
+                                if src.len() <= params.max_bytes {
+                                    src.push_str(&l);
+                                }
+                                // Over the cap: keep consuming (discarding)
+                                // until the "." terminator so leftover lines
+                                // are never executed as REPL commands.
+                            }
+                            Err(e) => {
+                                paste_err = Some(format!("error reading pasted input: {}", e));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = paste_err {
+                    println!("error: {}", e);
+                } else if src.trim().is_empty() {
+                    println!("error: paste: empty input");
+                } else if src.len() > params.max_bytes {
+                    println!("error: paste: input over --max-bytes {}", params.max_bytes);
+                } else {
+                    let base = params.base.clone().unwrap_or_else(|| current.as_ref().map(|(r, _, _)| r.final_url.clone()).unwrap_or_else(|| "https://local.invalid/".to_string()));
+                    let (res, page) = source_page(&src, &base, &params);
+                    match render_output(&params, &res, &page, &[]) {
+                        Ok(out) => print!("{}", out),
+                        Err(e) => println!("error: {}", e),
+                    }
+                    current = Some((res, page, "paste".to_string()));
+                    fills.clear();
                 }
             }
             "section" => {
@@ -1472,11 +1728,19 @@ fn params_from_query(base: &FetchParams, q: &HashMap<String, String>) -> Result<
     if let Some(v) = q.get("query") {
         p.query = Some(v.clone());
     }
+    if let Some(v) = q.get("base") {
+        p.base = Some(v.clone());
+    }
     if let Some(v) = q.get("section") {
         p.section = Some(v.clone());
     }
     p.tables_only = query_flag(q, "tables_only");
-    p.compact = query_flag(q, "compact");
+    if q.contains_key("compact") {
+        p.compact = query_flag(q, "compact");
+    } else if p.format == "json" {
+        // API JSON defaults to minimum-token compact form.
+        p.compact = true;
+    }
     p.diff = query_flag(q, "diff");
     p.full = query_flag(q, "full");
     p.links_only = query_flag(q, "links_only");
@@ -1663,6 +1927,7 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
     let method = parts[0].to_string();
     let target = parts[1].to_string();
     let mut content_length: usize = 0;
+    let mut content_type_hdr = String::new();
     loop {
         let mut h = String::new();
         match reader.read_line(&mut h) {
@@ -1674,6 +1939,9 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
                 }
                 if let Some(v) = t.strip_prefix("content-length:") {
                     content_length = v.trim().parse().unwrap_or(0);
+                }
+                if let Some(v) = t.strip_prefix("content-type:") {
+                    content_type_hdr = v.trim().to_string();
                 }
             }
             Err(_) => break,
@@ -1694,9 +1962,13 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         None => (target.clone(), String::new()),
     };
     let mut query = parse_query(&qs);
+    let mut paste_source: Option<String> = None;
     if method == "POST" && !body_str.is_empty() {
         let trimmed = body_str.trim_start();
-        if trimmed.starts_with('{') {
+        if trimmed.starts_with('<') || (content_type_hdr.contains("text/html") && looks_like_html(&body_str)) {
+            // Pasted page source (agent paste API): extract like `paste`.
+            paste_source = Some(body_str.clone());
+        } else if trimmed.starts_with('{') {
             // JSON body: pull the known fields out of the flat object.
             for key in ["url", "format", "query", "section", "click", "submit", "fill"] {
                 if let Some(v) = json_string_value(&body_str, key) {
@@ -1730,8 +2002,26 @@ fn handle_client(mut stream: TcpStream, base_params: FetchParams) {
         (
             200,
             "text/plain; charset=utf-8",
-            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, or JSON: {\"url\":\"...\",\"max_tokens\":1500,\"fills\":{\"C1\":\"x\"}})\n".to_string(),
+            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\n".to_string(),
         )
+    } else if path == "/fetch" && paste_source.is_some() {
+        let src = paste_source.as_deref().unwrap_or("");
+        match params_from_query(&base_params, &query) {
+            Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+            Ok(p) => {
+                let base = p.base.clone().unwrap_or_else(|| "https://local.invalid/".to_string());
+                let (res, page) = source_page(src, &base, &p);
+                let mut rp = p.clone();
+                rp.url = "paste".to_string();
+                match render_output(&rp, &res, &page, &[]) {
+                    Ok(out) => {
+                        let ct = if rp.format == "json" { "application/json" } else if rp.format == "text" { "text/plain; charset=utf-8" } else { "text/markdown; charset=utf-8" };
+                        (200, ct, out)
+                    }
+                    Err(e) => (502, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
+                }
+            }
+        }
     } else if path == "/fetch" {
         match params_from_query(&base_params, &query) {
             Err(e) => (400, "application/json", format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e))),
@@ -1798,6 +2088,7 @@ Usage:
   termagent fetch <url> [options]        fetch + extract one page
   termagent view <url>                   full-screen terminal TUI browser
   termagent parse <file.html|->          extract a local file (offline)
+  termagent paste [file.html] [--clipboard]  extract pasted HTML/text from stdin (no fetch)
   termagent repl [url]                   scripted interactive session
   termagent crawl <url> --depth 1        site map as JSONL (parallel)
   termagent bench <url-or-file...>       measure ms + tokens saved
@@ -1817,6 +2108,7 @@ Fetch options:
   --click L3                              follow link ref from this page
   --fill C1=value --submit C2             fill + submit a form
   --full                                  render nav/footer too (default: main only)
+  --stdin | --clipboard                   read page source from stdin/clipboard instead of fetching
   --no-cache --ignore-robots --timeout S --max-bytes N
   --inline-links / --no-inline-links      full URLs inline vs [L#] refs (default: refs)
   --depth N --max-pages N                 crawl options (--any-host to leave origin)
@@ -1846,7 +2138,7 @@ You are using termagent, a text-only browser made for you. There is NO JavaScrip
                           termagent fetch URL --json --section "Bench" (one section only)
                           termagent fetch URL --json --tables-only     (data tables only)
 4) Re-check a page:      termagent fetch URL --json --diff             (only changed lines)
-Add --compact for single-line JSON (fewest possible tokens). JSON fields: title, outline[],
+Add --compact for minimum-token single-line JSON (redundant fields omitted; piped/API JSON is compact by default). Paste instead of fetching: printf '%s' "$HTML" | termagent paste --json --max-tokens 1500  (or termagent fetch --stdin --json; termagent paste --clipboard). JSON fields: title, outline[],
 links[{id,text,url}], controls[{id,kind,name,label,value,...}], content (markdown; links are
 [L#] refs, resolve ids in links[]), est_tokens, saved_pct, redirects.
 Interact:  --click L3  follows a link.  --fill C1=value --submit C2  submits a form (GET or POST).
@@ -1859,3 +2151,35 @@ Offline/test:      termagent parse file.html --json        termagent bench URL f
 Rules: outputs are deterministic; refs (L#, C#) are stable for the same page+options.
 Respect robots.txt by default (--ignore-robots overrides). Responses are cached with ETag revalidation.
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_detects_html_vs_text() {
+        assert!(looks_like_html("<!doctype html><html><body><p>hi</p></body></html>"));
+        assert!(looks_like_html("<div><p>a</p><p>b</p></div>"));
+        assert!(!looks_like_html("# Title\n\nJust some *markdown* text."));
+        assert!(!looks_like_html(""));
+    }
+
+    #[test]
+    fn paste_markdown_source_page() {
+        let params = FetchParams::default();
+        let (res, page) = source_page("# Title\n\nBody text.\n\n## Data\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", "https://local.invalid/", &params);
+        assert_eq!(res.status, 200);
+        assert!(page.markdown.contains("Body text."));
+        assert_eq!(page.outline.len(), 2);
+        assert_eq!(page.outline[0].text, "Title");
+        assert_eq!(page.tables, 3);
+    }
+
+    #[test]
+    fn paste_html_source_page_extracts() {
+        let params = FetchParams::default();
+        let (res, page) = source_page("<html><head><title>T</title></head><body><nav><a href=\"/x\">nav</a></nav><article><h1>Head</h1><p>Real content here.</p></article></body></html>", "https://example.com/", &params);
+        assert_eq!(res.status, 200);
+        assert!(page.markdown.contains("Real content here."));
+    }
+}

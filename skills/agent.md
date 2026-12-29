@@ -15,6 +15,7 @@ termagent fetch URL --json --query "price"     #    or jump to excerpts around a
 termagent fetch URL --json --section "Bench"   #    or one heading's section (section_found tells you)
 termagent fetch URL --json --tables-only       #    or just the data tables
 termagent fetch URL --json --compact           #    single-line JSON: fewest tokens possible
+<page-html> | termagent paste --json --max-tokens 1500   # paste source instead of fetching (also: paste --clipboard; REPL paste; POST /fetch text/html)
 termagent fetch URL --json --diff              # 3. later: only changed lines vs previous fetch
 ```
 
@@ -35,7 +36,7 @@ Errors: `{"schema":1,"error":"..."}` and exit code 1. In recon/chunk/find modes
 Content markdown contains links as `[L3]`; resolve in `links[]` (`{id,text,url}`).
 Form controls are listed in `controls[]` as `C1`, `C2`, … with
 `kind,name,label,value,checked,options,method,action`. Hidden fields show
-`value:"[hidden]"` (submitted for real, never leaked). `--fill C3=false` unchecks.
+`value:"[hidden]"` (submitted for real, never leaked). `--fill C3=false` unchecks. `controls[]` ships only in full fetches; `controls_in_page` always counts them.
 
 ```bash
 termagent fetch URL --json --click L3                              # follow a link
