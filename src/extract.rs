@@ -68,7 +68,11 @@ pub struct ExtractOpts {
 
 impl Default for ExtractOpts {
     fn default() -> Self {
-        ExtractOpts { full: false, inline_links: false, include_images: true }
+        ExtractOpts {
+            full: false,
+            inline_links: false,
+            include_images: true,
+        }
     }
 }
 
@@ -113,14 +117,359 @@ fn is_skip_tag(tag: &str) -> bool {
     // Hard skips: never rendered, even with --full.
     matches!(
         tag,
-        "script" | "style" | "noscript" | "svg" | "head" | "template" | "iframe" | "object" | "embed" | "form"
-            | "select" | "textarea" | "button" | "input" | "link" | "meta" | "title" | "base" | "source"
+        "script"
+            | "style"
+            | "noscript"
+            | "svg"
+            | "head"
+            | "template"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "form"
+            | "select"
+            | "textarea"
+            | "button"
+            | "input"
+            | "link"
+            | "meta"
+            | "title"
+            | "base"
+            | "source"
     )
 }
 
 fn is_soft_skip_tag(tag: &str) -> bool {
     // Page chrome: skipped in main-content mode, rendered with --full.
     matches!(tag, "nav" | "footer" | "aside")
+}
+
+// ---------------------------------------------------------------- hidden-content detection (Stage 1.4)
+//
+// Content is invisible to a user (and must not reach the agent output) when
+// it is hidden with display:none, visibility:hidden, opacity:0, font-size:0
+// or off-screen positioning. This is detected in two places: inline `style`
+// attributes and simple `<style>` rules. Partial opacity (opacity:0.5) and
+// normal font sizes are kept.
+//
+// What cannot be detected: CSS hidden via external stylesheets, JS-applied
+// styles, `<meta http-equiv="refresh">` redirects, SVG/canvas rendering, or
+// content placed in elements the parser treats as raw text. All page text
+// must therefore be treated as untrusted.
+
+/// Extract the first numeric value from a CSS value string, stripping any
+/// unit (`-9999px` -> -9999.0, `0.5` -> 0.5, `12px` -> 12.0). Returns None
+/// when no number is present.
+fn parse_css_number(s: &str) -> Option<f64> {
+    let chars: Vec<char> = s.trim().chars().collect();
+    let mut i = 0;
+    while i < chars.len() && !(chars[i].is_ascii_digit() || chars[i] == '-' || chars[i] == '.') {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let start = i;
+    // Consume the numeric run: digits, dots and an optional leading '-'.
+    // A stray '-' mid-number makes the parse fail, which is fine.
+    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '-' || chars[i] == '.') {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    chars[start..i]
+        .iter()
+        .collect::<String>()
+        .parse::<f64>()
+        .ok()
+}
+
+/// Extract the x argument of a translate()/translateX() transform, e.g.
+/// `translate(-9999px, 0)` -> Some(-9999.0), `translateX(-5000px)` -> Some(-5000.0).
+fn extract_translate_x(s: &str) -> Option<f64> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.find("translate")?;
+    let after = &lower[idx..];
+    let open = after.find('(')?;
+    let close = after[open..].find(')')?;
+    let inner = &after[open + 1..open + close];
+    let first = inner.split(',').next()?;
+    parse_css_number(first)
+}
+
+/// True when a CSS declaration block hides content: display:none,
+/// visibility:hidden, opacity:0, font-size:0, or off-screen positioning
+/// (position:absolute/fixed with a large negative left/top, or a
+/// translate() that moves the element far off-screen). Partial opacity
+/// (opacity:0.5) and non-zero font sizes are NOT hidden.
+fn declarations_hide(decls: &str) -> bool {
+    let parts: Vec<&str> = decls.split(';').collect();
+
+    // Pass 1: order-independent hiding properties.
+    for decl in &parts {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let (prop, val) = match decl.split_once(':') {
+            Some((p, v)) => (p.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
+            None => continue,
+        };
+        match prop.as_str() {
+            "display" => {
+                if val == "none" {
+                    return true;
+                }
+            }
+            "visibility" => {
+                if val == "hidden" {
+                    return true;
+                }
+            }
+            "opacity" => {
+                if parse_css_number(&val) == Some(0.0) {
+                    return true;
+                }
+            }
+            "font-size" => {
+                if parse_css_number(&val) == Some(0.0) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: off-screen positioning. Needs position context, so check
+    // position first, then left/top/transform in a second scan (CSS
+    // declaration order is not guaranteed).
+    let position_abs_fixed = parts.iter().any(|d| {
+        let d = d.trim();
+        match d.split_once(':') {
+            Some((p, v)) => {
+                p.trim().eq_ignore_ascii_case("position")
+                    && (v.trim().eq_ignore_ascii_case("absolute")
+                        || v.trim().eq_ignore_ascii_case("fixed"))
+            }
+            None => false,
+        }
+    });
+    if position_abs_fixed {
+        for decl in &parts {
+            let decl = decl.trim();
+            if decl.is_empty() {
+                continue;
+            }
+            let (prop, val) = match decl.split_once(':') {
+                Some((p, v)) => (p.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
+                None => continue,
+            };
+            match prop.as_str() {
+                "left" | "top" => {
+                    if let Some(n) = parse_css_number(&val) {
+                        if n <= -1000.0 {
+                            return true;
+                        }
+                    }
+                }
+                "transform" => {
+                    if let Some(n) = extract_translate_x(&val) {
+                        if n <= -1000.0 {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Parse simple CSS rules from a `<style>` block: `selector { declarations }`.
+/// Returns (selector, declarations) pairs. Comma selector lists are kept
+/// whole (matched by `selector_matches`). @media/@keyframes blocks are
+/// skipped — their inner rules are not matched here.
+fn parse_style_rules(css: &str) -> Vec<(String, String)> {
+    let mut rules = Vec::new();
+    let bytes = css.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        // Skip whitespace and /* comments */.
+        while i < n {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                match css[i + 2..].find("*/") {
+                    Some(end) => i += 2 + end + 2,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        if i >= n {
+            break;
+        }
+        // Skip at-rules (@media, @keyframes, ...) by matching braces.
+        if bytes[i] == b'@' {
+            while i < n && bytes[i] != b'{' {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let mut depth = 0usize;
+            while i < n {
+                if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Read selector up to '{'.
+        let sel_start = i;
+        while i < n && bytes[i] != b'{' {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let selector = css[sel_start..i].trim().to_string();
+        i += 1; // skip '{'
+                // Read declarations up to the matching '}'.
+        let decl_start = i;
+        let mut depth = 1usize;
+        while i < n && depth > 0 {
+            if bytes[i] == b'{' {
+                depth += 1;
+            } else if bytes[i] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let declarations = css[decl_start..i].to_string();
+        if i < n {
+            i += 1; // skip '}'
+        }
+        if !selector.is_empty() {
+            rules.push((selector, declarations));
+        }
+    }
+    rules
+}
+
+/// Collect (selector, declarations) rules from every `<style>` element in
+/// the document.
+fn collect_style_rules(doc: &Document) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for node in &doc.nodes {
+        if &*node.tag == "style" {
+            // The parser stores a raw-text element's payload in a `#text`
+            // child node (not in the element's own `text`).
+            let mut css = String::new();
+            for &c in &node.children {
+                if &*doc.nodes[c].tag == "#text" {
+                    css.push_str(&doc.nodes[c].text);
+                }
+            }
+            all.extend(parse_style_rules(&css));
+        }
+    }
+    all
+}
+
+/// True when a simple CSS selector matches a node. Supports the universal
+/// selector `*`, tag, `.class`, `#id`, and compound forms (tag.class,
+/// tag#id, .class#id, tag.class#id), plus comma lists. Complex selectors
+/// (descendant/child combinators, pseudo-classes) are not matched and so
+/// do not cause a hide — a conservative limitation.
+fn selector_matches(selector: &str, tag: &str, class: Option<&str>, id: Option<&str>) -> bool {
+    if selector.trim() == "*" {
+        return true;
+    }
+    selector.split(',').any(|sel| {
+        let sel = sel.trim();
+        if sel.is_empty() || sel == "*" {
+            return sel == "*";
+        }
+        let chars: Vec<char> = sel.chars().collect();
+        let mut i = 0usize;
+        let mut tag_done = false;
+        while i < chars.len() {
+            match chars[i] {
+                '.' => {
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
+                        i += 1;
+                    }
+                    let cls: String = chars[start..i].iter().collect();
+                    match class {
+                        Some(c) if c.split_whitespace().any(|x| x == cls) => {}
+                        _ => return false,
+                    }
+                    tag_done = true;
+                }
+                '#' => {
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
+                        i += 1;
+                    }
+                    let idv: String = chars[start..i].iter().collect();
+                    match id {
+                        Some(v) if v == idv => {}
+                        _ => return false,
+                    }
+                    tag_done = true;
+                }
+                _ => {
+                    // Tag name (must come first in a compound selector).
+                    if tag_done {
+                        return false;
+                    }
+                    let start = i;
+                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
+                        i += 1;
+                    }
+                    let tg: String = chars[start..i].iter().collect();
+                    if tg != tag {
+                        return false;
+                    }
+                    tag_done = true;
+                }
+            }
+        }
+        true
+    })
+}
+
+/// True when a node is hidden by a `<style>` rule (a matching selector whose
+/// declarations hide content).
+fn style_rule_hidden(doc: &Document, id: usize, rules: &[(String, String)]) -> bool {
+    let node = &doc.nodes[id];
+    if &*node.tag == "#text" {
+        return false;
+    }
+    let tag = &*node.tag;
+    let class = doc.attr(id, "class");
+    let idattr = doc.attr(id, "id");
+    rules
+        .iter()
+        .any(|(sel, decls)| declarations_hide(decls) && selector_matches(sel, tag, class, idattr))
 }
 
 fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
@@ -137,20 +486,21 @@ fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
                 }
             }
             "role" => {
-                if !full && matches!(v.as_str(), "navigation" | "banner" | "contentinfo" | "complementary" | "search") {
+                if !full
+                    && matches!(
+                        v.as_str(),
+                        "navigation" | "banner" | "contentinfo" | "complementary" | "search"
+                    )
+                {
                     return true;
                 }
             }
             "style" => {
-                // whitespace-insensitive check without building a cleaned copy:
-                // "display:none" / "visibility:hidden" with optional spaces
-                // around ':' and a case-insensitive property name.
-                let lower_needed = contains_ci_ascii(v, "display") || contains_ci_ascii(v, "visibility");
-                if lower_needed {
-                    let cleaned: String = v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-                    if cleaned.contains("display:none") || cleaned.contains("visibility:hidden") {
-                        return true;
-                    }
+                // Stage 1.4: hide display:none, visibility:hidden, opacity:0,
+                // font-size:0 and off-screen positioning. Partial opacity
+                // (opacity:0.5) and normal font sizes are kept.
+                if declarations_hide(v) {
+                    return true;
                 }
             }
             _ => {}
@@ -162,7 +512,18 @@ fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
 fn boilerplate_hint(doc: &Document, id: usize) -> bool {
     for attr in ["class", "id"] {
         if let Some(v) = doc.attr(id, attr) {
-            for hint in ["cookie", "popup", "modal", "newsletter", "signup", "share", "social", "toolbar", "widget", "related"] {
+            for hint in [
+                "cookie",
+                "popup",
+                "modal",
+                "newsletter",
+                "signup",
+                "share",
+                "social",
+                "toolbar",
+                "widget",
+                "related",
+            ] {
                 if contains_ci_ascii(v, hint) {
                     return true;
                 }
@@ -182,15 +543,21 @@ struct Renderer<'a> {
     outline: Vec<OutlineItem>,
     tables: usize,
     tables_data: Vec<Vec<Vec<String>>>,
+    style_rules: Vec<(String, String)>,
 }
 
-impl<'a> Renderer<'a> {
+impl Renderer<'_> {
     fn skip(&self, id: usize) -> bool {
         let node = &self.doc.nodes[id];
         if &*node.tag == "#text" {
             return false;
         }
         if is_skip_tag(&node.tag) {
+            return true;
+        }
+        // Stage 1.4: a matching <style> rule that hides content drops the
+        // subtree, in both main-content and --full modes.
+        if style_rule_hidden(self.doc, id, &self.style_rules) {
             return true;
         }
         if self.opts.full {
@@ -209,8 +576,16 @@ impl<'a> Renderer<'a> {
     }
 
     fn is_image_file_url(url: &str) -> bool {
-        let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-        [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp"].iter().any(|e| path.ends_with(e))
+        let path = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .to_ascii_lowercase();
+        [
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
+        ]
+        .iter()
+        .any(|e| path.ends_with(e))
     }
 
     fn subtree_has_img(doc: &Document, root: usize) -> bool {
@@ -244,7 +619,11 @@ impl<'a> Renderer<'a> {
                 truncate_chars(&t, 120)
             }
         };
-        self.links.push(LinkRef { id: id.clone(), text: shown, url: url.to_string() });
+        self.links.push(LinkRef {
+            id: id.clone(),
+            text: shown,
+            url: url.to_string(),
+        });
         self.link_ids.insert(url.to_string(), id.clone());
         id
     }
@@ -295,13 +674,16 @@ impl<'a> Renderer<'a> {
                     self.render_inline(c, &mut text, depth + 1);
                 }
                 let text = squeeze(&text);
-                if href.is_empty() || href.starts_with('#') || starts_with_ci_ascii(href, "javascript:") {
+                if href.is_empty()
+                    || href.starts_with('#')
+                    || starts_with_ci_ascii(href, "javascript:")
+                {
                     cur.push_str(&text);
                     return;
                 }
                 if starts_with_ci_ascii(href, "mailto:") || starts_with_ci_ascii(href, "tel:") {
                     if text.is_empty() {
-                        cur.push_str(&href);
+                        cur.push_str(href);
                     } else if text.contains('@') || text == href.trim_start_matches("mailto:") {
                         cur.push_str(&text);
                     } else {
@@ -310,7 +692,10 @@ impl<'a> Renderer<'a> {
                     return;
                 }
                 let url = resolve_url(&self.base, href);
-                if Self::is_image_file_url(&url) && Self::subtree_has_img(self.doc, id) && (text.is_empty() || text.chars().count() > 80) {
+                if Self::is_image_file_url(&url)
+                    && Self::subtree_has_img(self.doc, id)
+                    && (text.is_empty() || text.chars().count() > 80)
+                {
                     // Logo/file image anchor with long alt text: keep the
                     // words as prose, keep the file out of the link table.
                     if !text.is_empty() {
@@ -409,7 +794,10 @@ impl<'a> Renderer<'a> {
                 let lvl: u8 = (&*tag)[1..].parse().unwrap_or(1);
                 let t = self.inline_children(id);
                 if !t.is_empty() {
-                    self.outline.push(OutlineItem { level: lvl, text: t.clone() });
+                    self.outline.push(OutlineItem {
+                        level: lvl,
+                        text: t.clone(),
+                    });
                     out.push(format!("{} {}", "#".repeat(lvl as usize), t));
                 }
             }
@@ -475,8 +863,8 @@ impl<'a> Renderer<'a> {
                     out.push(format!("_{}_", t));
                 }
             }
-            "div" | "section" | "article" | "main" | "body" | "html" | "header" | "span" | "fieldset" | "details" | "summary"
-            | "#root" => {
+            "div" | "section" | "article" | "main" | "body" | "html" | "header" | "span"
+            | "fieldset" | "details" | "summary" | "#root" => {
                 for &c in &self.doc.nodes[id].children {
                     self.render(c, out, cur, depth + 1);
                 }
@@ -492,6 +880,14 @@ impl<'a> Renderer<'a> {
     }
 
     fn render_list(&mut self, id: usize, out: &mut Vec<String>, depth: usize, indent: usize) {
+        // Recursion guard: deeply nested lists (ul>ul>ul...) would otherwise
+        // recurse unboundedly (render_list <-> render_list_item mutual
+        // recursion has no iterative flatten). Cap at the same budget the
+        // block renderer uses; deeper items are dropped, matching the
+        // flatten-at-depth behaviour of `render`.
+        if depth > 200 {
+            return;
+        }
         let ordered = &*self.doc.nodes[id].tag == "ol";
         let mut counter: usize = self
             .doc
@@ -501,7 +897,11 @@ impl<'a> Renderer<'a> {
         for &c in &self.doc.nodes[id].children {
             let ctag = self.doc.nodes[c].tag.clone();
             if &*ctag == "li" {
-                let marker = if ordered { format!("{}. ", counter) } else { "- ".to_string() };
+                let marker = if ordered {
+                    format!("{}. ", counter)
+                } else {
+                    "- ".to_string()
+                };
                 counter += 1;
                 self.render_list_item(c, out, depth + 1, marker, indent);
             } else if &*ctag == "ul" || &*ctag == "ol" {
@@ -514,7 +914,14 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn render_list_item(&mut self, id: usize, out: &mut Vec<String>, depth: usize, marker: String, indent: usize) {
+    fn render_list_item(
+        &mut self,
+        id: usize,
+        out: &mut Vec<String>,
+        depth: usize,
+        marker: String,
+        indent: usize,
+    ) {
         let pad = "  ".repeat(indent);
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
@@ -563,7 +970,8 @@ impl<'a> Renderer<'a> {
         // Rowspan carry: column -> (rows remaining after this row, text).
         // Carried cells are re-emitted in each spanned row so TSV/JSON
         // rows stay rectangular.
-        let mut carry: std::collections::HashMap<usize, (usize, String)> = std::collections::HashMap::new();
+        let mut carry: std::collections::HashMap<usize, (usize, String)> =
+            std::collections::HashMap::new();
         for &row in rows.iter() {
             let mut cells: Vec<String> = Vec::new();
             let mut all_th = true;
@@ -686,7 +1094,9 @@ fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usi
             let substantive = st.text_len.saturating_sub(st.link_len);
             if substantive >= 80 {
                 let density = substantive as f64 / (st.text_len as f64 + 1.0);
-                let mut score = substantive as f64 * (0.25 + density) + st.p_count as f64 * 300.0 + st.heading_count as f64 * 150.0;
+                let mut score = substantive as f64 * (0.25 + density)
+                    + st.p_count as f64 * 300.0
+                    + st.heading_count as f64 * 150.0;
                 match &*node.tag {
                     "article" => score += 400.0,
                     "main" => score += 500.0,
@@ -714,9 +1124,22 @@ fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usi
             let idattr = doc.attr(id, "id").unwrap_or("");
             let class = doc.attr(id, "class").unwrap_or("");
             let desc = if idattr.is_empty() {
-                format!("{} {} score={:.0} text={}", n.tag, truncate_chars(&collapse_ws(class), 40), score, stats[id].text_len)
+                format!(
+                    "{} {} score={:.0} text={}",
+                    n.tag,
+                    truncate_chars(&collapse_ws(class), 40),
+                    score,
+                    stats[id].text_len
+                )
             } else {
-                format!("{}#{} {} score={:.0} text={}", n.tag, idattr, truncate_chars(&collapse_ws(class), 40), score, stats[id].text_len)
+                format!(
+                    "{}#{} {} score={:.0} text={}",
+                    n.tag,
+                    idattr,
+                    truncate_chars(&collapse_ws(class), 40),
+                    score,
+                    stats[id].text_len
+                )
             };
             (id, desc.trim().to_string())
         }
@@ -761,7 +1184,11 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
                     let abs = resolve_url(&base, href);
                     let abs = abs.split('#').next().unwrap_or(&abs).to_string();
                     if seen.insert(abs.clone()) {
-                        let text: String = collapse_ws(&doc.subtree_text(id, 6)).trim().chars().take(80).collect();
+                        let text: String = collapse_ws(&doc.subtree_text(id, 6))
+                            .trim()
+                            .chars()
+                            .take(80)
+                            .collect();
                         out.push((abs, text));
                     }
                 }
@@ -773,7 +1200,6 @@ pub fn all_anchor_links(doc: &Document, final_url: &str) -> Vec<(String, String)
     }
     out
 }
-
 
 fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control> {
     // label-for map
@@ -800,7 +1226,12 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
         next_form_index: &mut usize,
         depth: usize,
     ) {
-        if depth > 400 {
+        // Recursion guard: deeply nested markup would otherwise overflow the
+        // stack (the parser allows up to MAX_DEPTH=512 nested elements, and
+        // each `visit` frame is large). Cap at the same 200 budget the
+        // renderers use; controls nested deeper than that are not collected,
+        // which no realistic form requires.
+        if depth > 200 {
             return;
         }
         let node = &doc.nodes[id];
@@ -823,7 +1254,12 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                 .unwrap_or_default();
             let index = *next_form_index;
             *next_form_index += 1;
-            form_ctx = Some(Rc::new(FormCtx { action, method, index, enctype }));
+            form_ctx = Some(Rc::new(FormCtx {
+                action,
+                method,
+                index,
+                enctype,
+            }));
         }
         // NOTE: hidden inputs ARE collected (kind == "hidden"): forms need
         // them for submission (CSRF tokens etc.). Their values are masked
@@ -831,11 +1267,28 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
         macro_rules! make {
             ($kind:expr, $name:expr, $label:expr, $value:expr, $checked:expr, $options:expr) => {{
                 let (action, method, form_index, enctype) = match &form_ctx {
-                    Some(f) => (f.action.clone(), f.method.clone(), Some(f.index), f.enctype.clone()),
+                    Some(f) => (
+                        f.action.clone(),
+                        f.method.clone(),
+                        Some(f.index),
+                        f.enctype.clone(),
+                    ),
                     None => (None, "get".to_string(), None, String::new()),
                 };
                 let cid = format!("C{}", out.len() + 1);
-                out.push(Control { id: cid, kind: $kind, name: $name, label: $label, value: $value, checked: $checked, options: $options, action, method, form_index, enctype });
+                out.push(Control {
+                    id: cid,
+                    kind: $kind,
+                    name: $name,
+                    label: $label,
+                    value: $value,
+                    checked: $checked,
+                    options: $options,
+                    action,
+                    method,
+                    form_index,
+                    enctype,
+                });
             }};
         }
         match tag {
@@ -849,7 +1302,10 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                     doc.attr(id, "aria-label")
                         .or_else(|| for_labels.get(idattr).map(|s| s.as_str()))
                         .or_else(|| doc.attr(id, "placeholder"))
-                        .or_else(|| doc.attr(id, "value").filter(|_| matches!(kind.as_str(), "submit" | "button" | "reset")))
+                        .or_else(|| {
+                            doc.attr(id, "value")
+                                .filter(|_| matches!(kind.as_str(), "submit" | "button" | "reset"))
+                        })
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| name.clone())
                 };
@@ -858,10 +1314,16 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                 make!(kind, name, label, value, checked, Vec::new());
             }
             "button" => {
-                let kind = doc.attr(id, "type").unwrap_or("submit").to_ascii_lowercase();
+                let kind = doc
+                    .attr(id, "type")
+                    .unwrap_or("submit")
+                    .to_ascii_lowercase();
                 let name = doc.attr(id, "name").unwrap_or("").to_string();
                 let text = collapse_ws(&doc.subtree_text(id, 32));
-                let label = doc.attr(id, "aria-label").map(|s| s.to_string()).unwrap_or(text);
+                let label = doc
+                    .attr(id, "aria-label")
+                    .map(|s| s.to_string())
+                    .unwrap_or(text);
                 let value = doc.attr(id, "value").unwrap_or("").to_string();
                 make!(kind, name, label, value, false, Vec::new());
             }
@@ -911,16 +1373,41 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| name.clone());
                 let value = doc.subtree_text(id, 16);
-                make!("textarea".to_string(), name, label, value, false, Vec::new());
+                make!(
+                    "textarea".to_string(),
+                    name,
+                    label,
+                    value,
+                    false,
+                    Vec::new()
+                );
             }
             _ => {}
         }
         for &c in &doc.nodes[id].children {
-            visit(doc, c, form_ctx.clone(), base, for_labels, out, next_form_index, depth + 1);
+            visit(
+                doc,
+                c,
+                form_ctx.clone(),
+                base,
+                for_labels,
+                out,
+                next_form_index,
+                depth + 1,
+            );
         }
     }
 
-    visit(doc, 0, None, base, &for_labels, &mut controls, &mut next_form_index, 0);
+    visit(
+        doc,
+        0,
+        None,
+        base,
+        &for_labels,
+        &mut controls,
+        &mut next_form_index,
+        0,
+    );
     let _ = final_url;
     controls
 }
@@ -928,11 +1415,16 @@ fn collect_controls(doc: &Document, final_url: &str, base: &str) -> Vec<Control>
 // ---------------------------------------------------------------- page assembly
 
 pub fn looks_like_feed(body: &str) -> bool {
-    let head: String = body.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    let head: String = body
+        .chars()
+        .take(4096)
+        .collect::<String>()
+        .to_ascii_lowercase();
     head.contains("<rss")
         || head.contains("<feed")
         || head.contains("<rdf")
-        || (head.contains("<?xml") && (head.contains("<channel") || head.contains("<entry") || head.contains("<item")))
+        || (head.contains("<?xml")
+            && (head.contains("<channel") || head.contains("<entry") || head.contains("<item")))
 }
 
 fn feed_node_text(doc: &Document, id: usize) -> String {
@@ -953,7 +1445,11 @@ fn feed_node_text(doc: &Document, id: usize) -> String {
 }
 
 fn feed_child(doc: &Document, item: usize, tags: &[&str]) -> Option<usize> {
-    doc.nodes[item].children.iter().copied().find(|&c| tags.iter().any(|t| *t == &*doc.nodes[c].tag))
+    doc.nodes[item]
+        .children
+        .iter()
+        .copied()
+        .find(|&c| tags.iter().any(|t| *t == &*doc.nodes[c].tag))
 }
 
 /// RSS/Atom extraction: feed title + up to 50 items (title, link ref,
@@ -986,8 +1482,14 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
     let mut outline: Vec<OutlineItem> = Vec::new();
     let mut md = String::new();
     for item in items.into_iter().take(50) {
-        let title = feed_child(doc, item, &["title"]).map(|c| feed_node_text(doc, c)).unwrap_or_default();
-        let title = if title.is_empty() { "(untitled)".to_string() } else { title };
+        let title = feed_child(doc, item, &["title"])
+            .map(|c| feed_node_text(doc, c))
+            .unwrap_or_default();
+        let title = if title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            title
+        };
         let mut url = String::new();
         if let Some(lc) = feed_child(doc, item, &["link"]) {
             if let Some(h) = doc.attr(lc, "href") {
@@ -1023,7 +1525,11 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
         md.push_str(&format!("## {}", title));
         if !url.is_empty() {
             let id = format!("L{}", links.len() + 1);
-            links.push(LinkRef { id: id.clone(), text: truncate_chars(&title, 120), url });
+            links.push(LinkRef {
+                id: id.clone(),
+                text: truncate_chars(&title, 120),
+                url,
+            });
             md.push_str(&format!(" [{}]", id));
         }
         md.push('\n');
@@ -1032,7 +1538,10 @@ pub fn extract_feed(doc: &Document, final_url: &str) -> Page {
             md.push('\n');
         }
         md.push('\n');
-        outline.push(OutlineItem { level: 2, text: title });
+        outline.push(OutlineItem {
+            level: 2,
+            text: title,
+        });
     }
     let markdown = md.trim_end().to_string();
     Page {
@@ -1250,7 +1759,12 @@ fn flight_strings(s: &str) -> Vec<String> {
     out
 }
 
-fn add_embedded_para(raw: &str, paras: &mut Vec<String>, seen: &mut HashSet<String>, total: &mut usize) {
+fn add_embedded_para(
+    raw: &str,
+    paras: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    total: &mut usize,
+) {
     for part in raw.split("\n\n") {
         let p = collapse_ws(part).trim().to_string();
         if p.chars().count() < 40 || seen.contains(&p) {
@@ -1310,14 +1824,17 @@ fn j_parse_string(c: &[char], i: &mut usize) -> Option<String> {
                         let hex: String = c.get(*i..*i + 4)?.iter().collect();
                         let mut code = u32::from_str_radix(&hex, 16).ok()?;
                         *i += 4;
-                        if (0xD800..0xDC00).contains(&code) {
-                            if c.get(*i) == Some(&'\\') && c.get(*i + 1) == Some(&'u') {
-                                if let Some(hex2) = c.get(*i + 2..*i + 6).map(|h| h.iter().collect::<String>()) {
-                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
-                                        if (0xDC00..0xE000).contains(&low) {
-                                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                            *i += 6;
-                                        }
+                        if (0xD800..0xDC00).contains(&code)
+                            && c.get(*i) == Some(&'\\')
+                            && c.get(*i + 1) == Some(&'u')
+                        {
+                            if let Some(hex2) =
+                                c.get(*i + 2..*i + 6).map(|h| h.iter().collect::<String>())
+                            {
+                                if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                    if (0xDC00..0xE000).contains(&low) {
+                                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        *i += 6;
                                     }
                                 }
                             }
@@ -1498,7 +2015,14 @@ fn jaddr(v: &JVal) -> Option<String> {
         JVal::Str(s) => Some(s.clone()),
         JVal::Obj(_) => {
             let mut parts: Vec<String> = Vec::new();
-            for k in ["name", "streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry"] {
+            for k in [
+                "name",
+                "streetAddress",
+                "addressLocality",
+                "addressRegion",
+                "postalCode",
+                "addressCountry",
+            ] {
                 if let Some(s) = jget(v, k).and_then(jstr) {
                     if !s.is_empty() {
                         parts.push(s.to_string());
@@ -1554,13 +2078,18 @@ fn jgeneric(v: &JVal, fields: &mut Vec<(String, JVal)>) {
                 continue;
             }
             match val {
-                JVal::Str(_) | JVal::Num(_) | JVal::Bool(_) => fields.push((k.clone(), val.clone())),
+                JVal::Str(_) | JVal::Num(_) | JVal::Bool(_) => {
+                    fields.push((k.clone(), val.clone()))
+                }
                 JVal::Obj(_) => {
                     if let Some(n) = jname(val) {
                         fields.push((k.clone(), JVal::Str(n)));
                     }
                 }
-                JVal::Arr(a) if a.len() <= 8 && a.iter().all(|x| matches!(x, JVal::Str(_) | JVal::Num(_))) => {
+                JVal::Arr(a)
+                    if a.len() <= 8
+                        && a.iter().all(|x| matches!(x, JVal::Str(_) | JVal::Num(_))) =>
+                {
                     fields.push((k.clone(), val.clone()));
                 }
                 _ => {}
@@ -1615,7 +2144,13 @@ fn structured_record(v: &JVal) -> Option<JVal> {
                     other => jpush_name(&mut fields, "author", other),
                 }
             }
-            for k in ["datePublished", "dateModified", "description", "url", "inLanguage"] {
+            for k in [
+                "datePublished",
+                "dateModified",
+                "description",
+                "url",
+                "inLanguage",
+            ] {
                 if let Some(val) = jget(v, k) {
                     jpush_str(&mut fields, k, val);
                 }
@@ -1624,7 +2159,10 @@ fn structured_record(v: &JVal) -> Option<JVal> {
                 jpush_name(&mut fields, "publisher", pubv);
             }
             if let Some(body) = jget(v, "articleBody").and_then(jstr) {
-                fields.push(("articleBody".to_string(), JVal::Str(truncate_chars(body, 1500))));
+                fields.push((
+                    "articleBody".to_string(),
+                    JVal::Str(truncate_chars(body, 1500)),
+                ));
             }
         }
         "Product" => {
@@ -1703,11 +2241,16 @@ fn structured_record(v: &JVal) -> Option<JVal> {
                 for it in list {
                     let mut rec: Vec<(String, JVal)> = Vec::new();
                     let item = jget(it, "item");
-                    let name = jget(it, "name").and_then(jstr).map(|s| s.to_string()).or_else(|| item.and_then(jname));
+                    let name = jget(it, "name")
+                        .and_then(jstr)
+                        .map(|s| s.to_string())
+                        .or_else(|| item.and_then(jname));
                     if let Some(n) = name {
                         rec.push(("name".to_string(), JVal::Str(n)));
                     }
-                    let url = item.and_then(jstr).or_else(|| jget(it, "item").and_then(|x| jget(x, "url")).and_then(jstr));
+                    let url = item
+                        .and_then(jstr)
+                        .or_else(|| jget(it, "item").and_then(|x| jget(x, "url")).and_then(jstr));
                     if let Some(u) = url {
                         rec.push(("url".to_string(), JVal::Str(u.to_string())));
                     }
@@ -1794,7 +2337,12 @@ pub fn extract_structured(doc: &Document) -> String {
 /// framework hydration payloads). This rescues SSR/hydrated "JS shells"
 /// whose visible DOM is nearly empty — the majority of JS-rendered pages an
 /// agent meets — without executing any JavaScript.
-fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &str) -> Option<Page> {
+fn extract_embedded(
+    doc: &Document,
+    final_url: &str,
+    title: &str,
+    description: &str,
+) -> Option<Page> {
     let mut paras: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut total = 0usize;
@@ -1811,11 +2359,18 @@ fn extract_embedded(doc: &Document, final_url: &str, title: &str, description: &
                 continue;
             }
             let is_flight = t.contains("__next_f.push");
-            let raw_values: Vec<String> = if is_flight { Vec::new() } else { json_string_values(&t) };
+            let raw_values: Vec<String> = if is_flight {
+                Vec::new()
+            } else {
+                json_string_values(&t)
+            };
             for v in raw_values {
                 if looks_like_prose(&v) {
                     add_embedded_para(&v, &mut paras, &mut seen, &mut total);
-                } else if (v.starts_with("http://") || v.starts_with("https://")) && v.chars().count() < 300 && seen_urls.insert(v.clone()) {
+                } else if (v.starts_with("http://") || v.starts_with("https://"))
+                    && v.chars().count() < 300
+                    && seen_urls.insert(v.clone())
+                {
                     urls.push(v);
                     if urls.len() >= 40 {
                         break;
@@ -1903,7 +2458,21 @@ fn expand_main_roots(doc: &Document, main_id: usize, body: usize) -> Vec<usize> 
             } else {
                 1
             }
-        } else if matches!(tag, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote" | "pre" | "dl" | "figure") {
+        } else if matches!(
+            tag,
+            "p" | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ul"
+                | "ol"
+                | "blockquote"
+                | "pre"
+                | "dl"
+                | "figure"
+        ) {
             1
         } else {
             2
@@ -1946,6 +2515,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     let stats = compute_stats(doc);
     let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full);
 
+    let style_rules = collect_style_rules(doc);
     let mut r = Renderer {
         doc,
         base: base.clone(),
@@ -1956,6 +2526,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         outline: Vec::new(),
         tables: 0,
         tables_data: Vec::new(),
+        style_rules,
     };
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -1975,7 +2546,10 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
             kept.push(line);
             continue;
         }
-        let dedupeable = !seen_in_fence && !line.starts_with('#') && !line.contains('|') && line.trim().len() >= 8;
+        let dedupeable = !seen_in_fence
+            && !line.starts_with('#')
+            && !line.contains('|')
+            && line.trim().len() >= 8;
         if dedupeable {
             let e = counts.entry(line.clone()).or_insert(0);
             *e += 1;
@@ -2057,7 +2631,9 @@ pub fn strip_markdown(md: &str) -> String {
             s = s[digits + 2..].to_string();
         }
         if s.starts_with('|') {
-            s = s.trim_matches(|c| c == '|' || c == ' ').replace(" | ", "  ");
+            s = s
+                .trim_matches(|c| c == '|' || c == ' ')
+                .replace(" | ", "  ");
         }
         s = remove_link_refs(&s).replace('`', "");
         let s = s.trim_end().to_string();
@@ -2177,7 +2753,11 @@ fn split_long_line(line: &str, budget_tokens: usize) -> Vec<String> {
             }
             let cut: String = rest.chars().take(max_chars).collect();
             pieces.push(cut);
-            let cut_end = rest.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(rest.len());
+            let cut_end = rest
+                .char_indices()
+                .nth(max_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
             rest = &rest[cut_end..];
             rest_chars -= max_chars;
         }
@@ -2246,13 +2826,20 @@ pub fn diff_texts(old: &str, new: &str) -> String {
         pre += 1;
     }
     let mut suf = 0;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    {
         suf += 1;
     }
     let a_mid = &a[pre..a.len() - suf];
     let b_mid = &b[pre..b.len() - suf];
     let mut out = String::new();
-    out.push_str(&format!("@@ -{},{} +{},{} @@\n", pre + 1, a_mid.len(), pre + 1, b_mid.len()));
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        pre + 1,
+        a_mid.len(),
+        pre + 1,
+        b_mid.len()
+    ));
     let product = a_mid.len().saturating_mul(b_mid.len());
     if product <= 2_000_000 && !a_mid.is_empty() && !b_mid.is_empty() {
         // LCS lengths
@@ -2298,7 +2885,10 @@ pub fn diff_texts(old: &str, new: &str) -> String {
             out.push_str(&format!("+{}\n", l));
         }
     }
-    out.push_str(&format!("({} unchanged context lines omitted)\n", pre + suf));
+    out.push_str(&format!(
+        "({} unchanged context lines omitted)\n",
+        pre + suf
+    ));
     out
 }
 
@@ -2397,7 +2987,11 @@ fn emit_excerpt_blocks(lines: &[&str], matches: &[(usize, bool)], cap: usize) ->
 /// both query terms and page words, so consistency matters more than
 /// linguistic perfection.
 fn stem_word(w: &str) -> String {
-    let mut s: String = w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let mut s: String = w
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
     if let Some(x) = s.strip_suffix("'s") {
         s = x.to_string();
     }
@@ -2419,7 +3013,13 @@ fn stem_word(w: &str) -> String {
     } else if s.len() > 4 && s.ends_with("ed") {
         s.truncate(s.len() - 2);
         s = dedouble(&s);
-    } else if s.len() > 4 && (s.ends_with("ches") || s.ends_with("shes") || s.ends_with("sses") || s.ends_with("xes") || s.ends_with("zes")) {
+    } else if s.len() > 4
+        && (s.ends_with("ches")
+            || s.ends_with("shes")
+            || s.ends_with("sses")
+            || s.ends_with("xes")
+            || s.ends_with("zes"))
+    {
         s.truncate(s.len() - 2);
     } else if s.len() > 3 && s.ends_with('s') && !s.ends_with("ss") {
         s.truncate(s.len() - 1);
@@ -2488,9 +3088,19 @@ pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
     }
     let scores: Vec<(usize, usize)> = lines.iter().map(|l| line_term_score(l, &terms)).collect();
     let full = terms.len();
-    let mut cands: Vec<usize> = scores.iter().enumerate().filter(|(_, s)| s.0 >= full).map(|(i, _)| i).collect();
+    let mut cands: Vec<usize> = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.0 >= full)
+        .map(|(i, _)| i)
+        .collect();
     if cands.is_empty() && full >= 2 {
-        cands = scores.iter().enumerate().filter(|(_, s)| s.0 >= full - 1).map(|(i, _)| i).collect();
+        cands = scores
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.0 >= full - 1)
+            .map(|(i, _)| i)
+            .collect();
     }
     if cands.is_empty() {
         return (String::new(), 0);
@@ -2502,7 +3112,11 @@ pub fn find_excerpts(text: &str, query: &str) -> (String, usize) {
     cands.sort_by(|&a, &b| {
         let rank = |i: usize| {
             let (d, o) = scores[i];
-            let bonus = if lines[i].trim_start().starts_with('#') { 3 } else { 0 };
+            let bonus = if lines[i].trim_start().starts_with('#') {
+                3
+            } else {
+                0
+            };
             (d, o + bonus)
         };
         rank(b).cmp(&rank(a)).then(a.cmp(&b))
@@ -2546,7 +3160,11 @@ mod integration_tests {
         );
         let page = extract(&doc, "https://ex.com/dir/", &ExtractOpts::default());
         assert_eq!(page.title, "T & C");
-        assert!(page.markdown.contains("- one"), "markdown: {}", page.markdown);
+        assert!(
+            page.markdown.contains("- one"),
+            "markdown: {}",
+            page.markdown
+        );
         assert!(page.markdown.contains("- two"));
         assert!(page.markdown.contains("second para"));
         assert!(page.markdown.contains("[L1]"));
@@ -2572,7 +3190,10 @@ mod integration_tests {
         assert_eq!(page.controls[1].value, "b");
         assert!(page.controls[2].checked);
         assert_eq!(page.controls[3].method, "post");
-        assert_eq!(page.controls[0].action.as_deref(), Some("https://ex.com/go"));
+        assert_eq!(
+            page.controls[0].action.as_deref(),
+            Some("https://ex.com/go")
+        );
     }
 
     #[test]
@@ -2611,9 +3232,163 @@ mod integration_tests {
 
     #[test]
     fn colspan_repeats_cell() {
-        let doc = html::parse("<body><table><tr><td colspan='2'>wide</td><td>x</td></tr></table></body>");
+        let doc =
+            html::parse("<body><table><tr><td colspan='2'>wide</td><td>x</td></tr></table></body>");
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
-        assert!(page.markdown.contains("| wide | wide | x |"), "md: {}", page.markdown);
+        assert!(
+            page.markdown.contains("| wide | wide | x |"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_inline_opacity_zero_removed() {
+        let doc = html::parse(
+            "<body><main><p>visible text</p><p style='opacity:0'>secret hidden</p></main></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("secret hidden"),
+            "opacity:0 must be removed: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_inline_opacity_partial_kept() {
+        // opacity:0.5 is semi-transparent but still visible — must be kept.
+        let doc =
+            html::parse("<body><main><p style='opacity:0.5'>faded but visible</p></main></body>");
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("faded but visible"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_inline_font_size_zero_removed() {
+        let doc = html::parse(
+            "<body><main><p>normal</p><p style='font-size:0'>tiny secret</p></main></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("normal"), "md: {}", page.markdown);
+        assert!(
+            !page.markdown.contains("tiny secret"),
+            "font-size:0 must be removed: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_inline_offscreen_removed() {
+        let doc = html::parse(
+            "<body><main><p>visible</p><p style='position:absolute; left:-9999px'>offscreen secret</p></main></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page.markdown.contains("visible"), "md: {}", page.markdown);
+        assert!(
+            !page.markdown.contains("offscreen secret"),
+            "off-screen must be removed: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_inline_display_none_still_removed() {
+        let doc = html::parse(
+            "<body><main><p>visible</p><p style='display:none'>display none secret</p></main></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("display none secret"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_style_rule_class_removed() {
+        let doc = html::parse(
+            "<html><head><style>.secret { opacity:0 }</style></head><body><main>\
+             <p>visible text</p><p class='secret'>style-hidden secret</p></main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("style-hidden secret"),
+            "style rule must remove: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_style_rule_id_removed() {
+        let doc = html::parse(
+            "<html><head><style>#hideme { display:none }</style></head><body><main>\
+             <p>visible</p><p id='hideme'>id hidden secret</p></main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("id hidden secret"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_style_rule_tag_removed() {
+        let doc = html::parse(
+            "<html><head><style>p.gone { font-size:0 }</style></head><body><main>\
+             <p>visible</p><p class='gone'>tag hidden secret</p></main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("tag hidden secret"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_style_rule_partial_opacity_kept() {
+        // A style rule with partial opacity must NOT hide the content.
+        let doc = html::parse(
+            "<html><head><style>.faded { opacity:0.4 }</style></head><body><main>\
+             <p class='faded'>faded but visible</p></main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("faded but visible"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_style_rule_unmatched_selector_kept() {
+        // A rule that does not match this node must not hide it.
+        let doc = html::parse(
+            "<html><head><style>.other { display:none }</style></head><body><main>\
+             <p>visible text</p></main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
     }
 }
 
@@ -2629,14 +3404,22 @@ mod tests2 {
         let page = extract_feed(&doc, "https://ex.com/feed.xml");
         assert_eq!(page.title, "Example Feed");
         assert!(page.markdown.contains("First Post"), "md={}", page.markdown);
-        assert!(page.markdown.contains("Summary two"), "md={}", page.markdown);
+        assert!(
+            page.markdown.contains("Summary two"),
+            "md={}",
+            page.markdown
+        );
         assert_eq!(page.links.len(), 2);
         assert_eq!(page.links[0].url, "https://ex.com/1");
     }
 
     #[test]
     fn deep_nesting_flattens() {
-        let xml = format!("{}<p>deep text</p>{}", "<div>".repeat(2000), "</div>".repeat(2000));
+        let xml = format!(
+            "{}<p>deep text</p>{}",
+            "<div>".repeat(2000),
+            "</div>".repeat(2000)
+        );
         let doc = crate::html::parse(&xml);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(page.markdown.contains("deep text"), "md={}", page.markdown);
@@ -2662,7 +3445,11 @@ mod tests3 {
         let html = r#"<html><head><title>App</title></head><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"post":{"content":"React apps ship their initial state inline so the first paint has text before hydration runs at all here."}}}}</script></body></html>"#;
         let doc = crate::html::parse(html);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
-        assert!(page.markdown.contains("React apps ship"), "md={}", page.markdown);
+        assert!(
+            page.markdown.contains("React apps ship"),
+            "md={}",
+            page.markdown
+        );
         assert_eq!(page.main_tag, "embedded-data");
     }
 
@@ -2671,7 +3458,11 @@ mod tests3 {
         let html = "<html><head><title>Shop</title></head><body><div id=\"app\"></div><noscript><p>Enable JavaScript to view this content properly. Our full catalogue of garden tools and seasonal offers is listed in the printed brochure available at every storefront counter.</p></noscript></body></html>";
         let doc = crate::html::parse(html);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
-        assert!(page.markdown.contains("full catalogue of garden tools"), "md={}", page.markdown);
+        assert!(
+            page.markdown.contains("full catalogue of garden tools"),
+            "md={}",
+            page.markdown
+        );
     }
 
     #[test]
@@ -2695,7 +3486,11 @@ mod tests4 {
         let html = "<!doctype html><html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents. You may use it as:</p><ul><li>A domain name or URL</li><li>An email address</li><li>As a nameserver name</li></ul><p>No permission is required to use this domain in example code. Permitted uses:</p><ul><li>Domain names in documentation and code</li></ul><p><a href=\"https://www.iana.org/domains/example\">More information...</a></p></div></body></html>";
         let doc = crate::html::parse(html);
         let page = extract(&doc, "https://example.com/", &ExtractOpts::default());
-        assert!(page.markdown.contains("More information... [L1]"), "md={}", page.markdown);
+        assert!(
+            page.markdown.contains("More information... [L1]"),
+            "md={}",
+            page.markdown
+        );
         assert_eq!(page.links.len(), 1);
         assert_eq!(page.links[0].url, "https://www.iana.org/domains/example");
     }
@@ -2706,9 +3501,21 @@ mod tests4 {
         let html = format!("<html>\n<head><title>T</title></head>\n<body>\n<p>Intro paragraph before the article that matters.</p>\n<article><h1>Head</h1>\n<p>{0}{0}{0}</p>\n<p>{0}{0}</p>\n</article>\n<p><a href=\"https://www.iana.org/domains/example\">More information...</a></p>\n<div class=\"sidebar\">SIDEBARNOISELINK <a href=\"https://sidebar.example/x\">side</a></div>\n</body></html>", para);
         let doc = crate::html::parse(&html);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
-        assert!(page.markdown.contains("Intro paragraph before"), "md={}", page.markdown);
-        assert!(page.markdown.contains("More information..."), "md={}", page.markdown);
-        assert!(!page.markdown.contains("SIDEBARNOISELINK"), "md={}", page.markdown);
+        assert!(
+            page.markdown.contains("Intro paragraph before"),
+            "md={}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("More information..."),
+            "md={}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("SIDEBARNOISELINK"),
+            "md={}",
+            page.markdown
+        );
     }
 
     #[test]
@@ -2718,10 +3525,21 @@ mod tests4 {
         let doc = crate::html::parse(&html);
         let page = extract(&doc, "https://ex.com/wiki/", &ExtractOpts::default());
         for l in &page.links {
-            assert!(!l.url.ends_with("Logo.svg"), "logo leaked into links: {:?}", l.url);
+            assert!(
+                !l.url.ends_with("Logo.svg"),
+                "logo leaked into links: {:?}",
+                l.url
+            );
         }
-        assert!(page.links.iter().any(|l| l.url.contains("chart.png")), "short-alt image link should stay: {:?}", page.links);
-        assert!(page.links.iter().any(|l| l.url.contains("ex.com/real")), "real link missing");
+        assert!(
+            page.links.iter().any(|l| l.url.contains("chart.png")),
+            "short-alt image link should stay: {:?}",
+            page.links
+        );
+        assert!(
+            page.links.iter().any(|l| l.url.contains("ex.com/real")),
+            "real link missing"
+        );
     }
 
     #[test]
@@ -2760,7 +3578,11 @@ mod tests5 {
         html.push_str("\\\"}\"])</script></body></html>");
         let doc = html::parse(&html);
         let page = extract(&doc, "https://app.example/", &ExtractOpts::default());
-        assert_eq!(page.main_tag, "embedded-data", "markdown: {}", page.markdown);
+        assert_eq!(
+            page.main_tag, "embedded-data",
+            "markdown: {}",
+            page.markdown
+        );
         assert!(page.markdown.contains(prose), "markdown: {}", page.markdown);
     }
 }
@@ -2780,7 +3602,9 @@ mod tests6 {
         let v2 = json_string_values("\"bad \\é😀 escape\"");
         assert_eq!(v2.len(), 1);
         // flight scanner shares the pattern
-        let f = flight_strings("self.__next_f.push([1,\"1:{\\\"t\\\":\\\"\\u你好世界你好 tail text here\\\"}\"])");
+        let f = flight_strings(
+            "self.__next_f.push([1,\"1:{\\\"t\\\":\\\"\\u你好世界你好 tail text here\\\"}\"])",
+        );
         assert!(f.iter().any(|x| x.contains("tail text here")), "f={:?}", f);
     }
 }
@@ -2793,8 +3617,17 @@ mod tests7 {
     #[test]
     fn json_parser_basics() {
         let v = parse_json(r#"{"a":[1,2.5,"x\ny",true,null],"b":{"c":"é😀"}}"#).expect("parse");
-        assert_eq!(jget(&v, "a").and_then(|x| match x { JVal::Arr(a) => a.get(2).and_then(jstr), _ => None }), Some("x\ny"));
-        assert_eq!(jget(&v, "b").and_then(|b| jget(b, "c")).and_then(jstr), Some("é😀"));
+        assert_eq!(
+            jget(&v, "a").and_then(|x| match x {
+                JVal::Arr(a) => a.get(2).and_then(jstr),
+                _ => None,
+            }),
+            Some("x\ny")
+        );
+        assert_eq!(
+            jget(&v, "b").and_then(|b| jget(b, "c")).and_then(jstr),
+            Some("é😀")
+        );
         let mut s = String::new();
         jval_write(&v, &mut s);
         assert!(s.contains("\"a\":[1,2.5,"), "roundtrip: {}", s);
@@ -2832,8 +3665,14 @@ mod tests7 {
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert_eq!(page.tables, 1);
         assert_eq!(page.tables_data.len(), 1);
-        assert_eq!(page.tables_data[0][0], vec!["Name".to_string(), "Age".to_string()]);
-        assert_eq!(page.tables_data[0][2], vec!["Bo".to_string(), "7".to_string()]);
+        assert_eq!(
+            page.tables_data[0][0],
+            vec!["Name".to_string(), "Age".to_string()]
+        );
+        assert_eq!(
+            page.tables_data[0][2],
+            vec!["Bo".to_string(), "7".to_string()]
+        );
     }
 }
 
