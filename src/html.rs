@@ -175,6 +175,25 @@ fn auto_closes(open: &str, new_tag: &str) -> bool {
 const MAX_DEPTH: usize = 512;
 const MAX_NODES: usize = 2_000_000;
 
+/// Return the length of the comment close, relative to the bytes after
+/// `<!--`. HTML treats `<!-->` and `<!--->` as abrupt empty comments, and
+/// `--!>` as a parse-error comment close just like `-->`.
+fn comment_close_len(after_open: &str) -> Option<usize> {
+    if after_open.starts_with('>') {
+        return Some(1);
+    }
+    if after_open.starts_with("->") {
+        return Some(2);
+    }
+    let normal = after_open.find("-->").map(|p| p + 3);
+    let bang = after_open.find("--!>").map(|p| p + 4);
+    match (normal, bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 pub fn parse(html: &str) -> Document {
     // NUL bytes (binary garbage in pasted input) are not text; drop them
     // rather than emitting thousands of junk tokens downstream.
@@ -211,8 +230,8 @@ pub fn parse(html: &str) -> Document {
             // ---- comments, doctype, CDATA, processing instructions
             if next == b'!' {
                 if html[i..].starts_with("<!--") {
-                    match html[i + 4..].find("-->") {
-                        Some(p) => i += 4 + p + 3,
+                    match comment_close_len(&html[i + 4..]) {
+                        Some(p) => i += 4 + p,
                         None => break,
                     }
                 } else if html[i..].starts_with("<![CDATA[") {

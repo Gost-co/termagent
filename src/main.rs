@@ -4173,6 +4173,20 @@ mod tests10 {
         let doc = crate::html::parse("<p>a\0b\0c</p>");
         assert_eq!(doc.subtree_text(0, 8), "abc");
     }
+
+    #[test]
+    fn html_comment_abrupt_closes_do_not_hide_following_text() {
+        for comment in ["<!-->", "<!--->", "<!-- x --!>"] {
+            let doc = crate::html::parse(&format!("<body>{}<p>visible</p></body>", comment));
+            assert!(
+                doc.subtree_text(0, 20).contains("visible"),
+                "comment {} swallowed following text: {:?}",
+                comment,
+                doc.subtree_text(0, 20)
+            );
+        }
+    }
+
     #[test]
     fn serve_error_codes() {
         assert_eq!(serve_error_code("invalid URL: x"), 400);
