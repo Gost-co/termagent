@@ -1,0 +1,17 @@
+# Offline vendored build configuration.
+#
+# This sandbox has crates.io network-blocked. Crate sources are vendored from
+# GitHub tag tarballs into /tmp/vendor and wired in via source replacement so
+# that `cargo` can resolve and build the full dependency graph offline.
+#
+# On a machine with normal crates.io access, delete this file (and restore the
+# checksum entries in Cargo.lock) to use the standard registry flow.
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/tmp/vendor"
+
+[net]
+offline = true

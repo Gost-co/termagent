@@ -201,16 +201,114 @@ pub fn clear_jar(dir: &Path, jar: Option<&str>) -> bool {
     std::fs::remove_file(cookie_file(dir, jar)).is_ok()
 }
 
-fn load_cookies(dir: &Path, host: &str, jar: Option<&str>) -> String {
+/// A single stored cookie with its RFC 6265 attributes that affect sending.
+#[derive(Debug, Clone)]
+struct StoredCookie {
+    host: String,
+    name: String,
+    value: String,
+    /// `Secure` attribute: only send over HTTPS.
+    secure: bool,
+    /// `Path` attribute: only send to matching request paths.
+    path: String,
+}
+
+/// Parse a `Set-Cookie` header into name/value plus the attributes we track.
+/// Only the attributes that change whether/where a cookie is sent are
+/// captured; HttpOnly, SameSite, Max-Age, Expires affect other layers.
+fn parse_set_cookie(header: &str) -> Option<(String, String, bool, String)> {
+    let parts: Vec<&str> = header.split(';').collect();
+    let first = parts[0].trim();
+    if first.is_empty() || !first.contains('=') {
+        return None;
+    }
+    let (name, value) = match first.split_once('=') {
+        Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
+        None => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let mut secure = false;
+    let mut cookie_path = "/".to_string();
+    for attr in &parts[1..] {
+        let attr = attr.trim();
+        let (k, v) = match attr.split_once('=') {
+            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim()),
+            None => (attr.to_ascii_lowercase(), ""),
+        };
+        match k.as_str() {
+            "secure" => secure = true,
+            "path" if !v.is_empty() => cookie_path = v.to_string(),
+            _ => {}
+        }
+    }
+    Some((name, value, secure, cookie_path))
+}
+
+/// Path-match per RFC 6265 §5.1.4: a request path matches a cookie path when
+/// the cookie path is a prefix of the request path, and either the cookie
+/// path ends in `/` or the next character in the request path is also `/`.
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    if let Some(rest) = request_path.strip_prefix(cookie_path) {
+        // Identical paths match (rest is empty); otherwise the cookie-path
+        // must end in '/' or the next request character must be '/'.
+        return rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+/// Load cookies for a host that match the given scheme and request path.
+/// `scheme` is `"https"` or `"http"`; `Secure` cookies are only returned for
+/// HTTPS. Returns the Cookie header value (`name=value; ...`).
+fn load_cookies(
+    dir: &Path,
+    host: &str,
+    scheme: &str,
+    request_path: &str,
+    jar: Option<&str>,
+) -> String {
     let txt = match std::fs::read_to_string(cookie_file(dir, jar)) {
         Ok(t) => t,
         Err(_) => return String::new(),
     };
+    let is_https = scheme.eq_ignore_ascii_case("https");
     let mut pairs: Vec<String> = Vec::new();
     for line in txt.lines() {
-        if let Some((h, rest)) = line.split_once('\t') {
-            if h == host || host.ends_with(&format!(".{}", h)) {
-                pairs.push(rest.to_string());
+        if line.is_empty() {
+            continue;
+        }
+        // New format: host\tname\tvalue\tsecure\tpath
+        // Old format (pre-stage2): host\tname=value  — treated as non-secure, path "/".
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (chost, cname, cvalue, csecure, cpath) = if fields.len() >= 5 {
+            (
+                fields[0],
+                fields[1],
+                fields[2],
+                fields[3] == "1",
+                fields[4].to_string(),
+            )
+        } else if fields.len() == 2 {
+            // Legacy: host\tname=value
+            let (n, v) = match fields[1].split_once('=') {
+                Some((n, v)) => (n, v),
+                None => continue,
+            };
+            (fields[0], n, v, false, "/".to_string())
+        } else {
+            continue;
+        };
+        if chost == host || host.ends_with(&format!(".{}", chost)) {
+            // Secure cookies must not cross to plain HTTP.
+            if csecure && !is_https {
+                continue;
+            }
+            if path_matches(&cpath, request_path) {
+                pairs.push(format!("{}={}", cname, cvalue));
             }
         }
     }
@@ -218,30 +316,57 @@ fn load_cookies(dir: &Path, host: &str, jar: Option<&str>) -> String {
 }
 
 fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
-    let first = header.split(';').next().unwrap_or("").trim();
-    if first.is_empty() || !first.contains('=') {
-        return;
-    }
-    let path = cookie_file(dir, jar);
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+    let (name, value, secure, path) = match parse_set_cookie(header) {
+        Some(v) => v,
+        None => return,
+    };
+    let path_file = cookie_file(dir, jar);
+    let mut cookies: Vec<StoredCookie> = std::fs::read_to_string(&path_file)
         .unwrap_or_default()
         .lines()
-        .map(|s| s.to_string())
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 5 {
+                Some(StoredCookie {
+                    host: f[0].to_string(),
+                    name: f[1].to_string(),
+                    value: f[2].to_string(),
+                    secure: f[3] == "1",
+                    path: f[4].to_string(),
+                })
+            } else if f.len() == 2 {
+                // Legacy line — drop it (will be replaced by the new entry).
+                None
+            } else {
+                None
+            }
+        })
         .collect();
-    let name = first.split('=').next().unwrap_or("").to_string();
-    lines.retain(|l| {
-        let mut it = l.split('\t');
-        let h = it.next().unwrap_or("");
-        let kv = it.next().unwrap_or("");
-        !(h == host && kv.split('=').next() == Some(name.as_str()))
+    // Replace any existing cookie with the same host+name.
+    cookies.retain(|c| !(c.host == host && c.name == name));
+    cookies.push(StoredCookie {
+        host: host.to_string(),
+        name,
+        value,
+        secure,
+        path,
     });
-    lines.push(format!("{}\t{}", host, first));
+    let out: String = cookies
+        .iter()
+        .map(|c| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                c.host, c.name, c.value, c.secure as u8, c.path
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let _ = std::fs::create_dir_all(dir);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, lines.join("\n"));
-    restrict_perms(&path);
+    let _ = std::fs::write(&path_file, out);
+    restrict_perms(&path_file);
 }
 
 /// Cookie files hold session credentials: owner-only (0600) on Unix, so
@@ -634,7 +759,13 @@ pub fn fetch(
             }
         }
         if let Some(dir) = cookie_dir.as_deref() {
-            let cookies = load_cookies(dir, &host, opts.jar.as_deref());
+            // Parse scheme + path from the current (possibly redirected) URL
+            // so Secure cookies are not sent over HTTP and Path matching works.
+            let (scheme, req_path) = match parse_url(&current_url) {
+                Some(p) => (p.scheme.clone(), p.path.clone()),
+                None => ("https".to_string(), "/".to_string()),
+            };
+            let cookies = load_cookies(dir, &host, &scheme, &req_path, opts.jar.as_deref());
             if !cookies.is_empty() {
                 r = r.set("Cookie", &cookies);
             }
@@ -715,6 +846,27 @@ pub fn fetch(
                 }
                 redirects += 1;
                 let next = resolve_url(&current_url, &loc);
+                // Validate the redirect target's scheme: a malicious Location
+                // header could point to a non-http(s) scheme (file://, ftp://,
+                // gopher://, etc.). The initial URL is checked before the loop,
+                // but every redirect hop must be re-checked too — otherwise a
+                // compromised or misconfigured server could bounce a request to
+                // a local file or other unsupported protocol.
+                let next_parts = match parse_url(&next) {
+                    Some(p) => p,
+                    None => {
+                        return Err(format!(
+                            "blocked: redirect target is not a valid URL: {}",
+                            next
+                        ))
+                    }
+                };
+                if !matches!(next_parts.scheme.as_str(), "http" | "https") {
+                    return Err(format!(
+                        "blocked: redirect to unsupported scheme '{}' (only http/https allowed)",
+                        next_parts.scheme
+                    ));
+                }
                 // 303 always switches to GET; 301/302 switch POST->GET (form flows)
                 if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                     method = "GET".to_string();
@@ -964,14 +1116,17 @@ mod patchd_tests {
         let dir = std::env::temp_dir().join(format!("ta-jar-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         store_cookie(&dir, "ex.com", "sess=work", Some("work"));
-        assert_eq!(load_cookies(&dir, "ex.com", Some("work")), "sess=work");
-        assert_eq!(load_cookies(&dir, "ex.com", None), "");
+        assert_eq!(
+            load_cookies(&dir, "ex.com", "https", "/", Some("work")),
+            "sess=work"
+        );
+        assert_eq!(load_cookies(&dir, "ex.com", "https", "/", None), "");
         // traversal / path separators fall back to the default jar
         assert_eq!(cookie_file(&dir, Some("../evil")), cookie_file(&dir, None));
         assert_eq!(cookie_file(&dir, Some("a/b")), cookie_file(&dir, None));
         assert_eq!(cookie_file(&dir, Some("..")), cookie_file(&dir, None));
         assert!(clear_jar(&dir, Some("work")));
-        assert_eq!(load_cookies(&dir, "ex.com", Some("work")), "");
+        assert_eq!(load_cookies(&dir, "ex.com", "https", "/", Some("work")), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -982,12 +1137,12 @@ mod patchd_tests {
         store_cookie(&dir, "ex.com", "a=1; Path=/; HttpOnly", None);
         store_cookie(&dir, "ex.com", "b=2; Path=/", None);
         store_cookie(&dir, "other.com", "c=3", None);
-        let got = load_cookies(&dir, "ex.com", None);
+        let got = load_cookies(&dir, "ex.com", "https", "/", None);
         assert!(got.contains("a=1") && got.contains("b=2"), "got: {}", got);
         assert!(!got.contains("c=3"), "host isolation: {}", got);
         // same name replaces instead of duplicating
         store_cookie(&dir, "ex.com", "a=9; Path=/", None);
-        let got2 = load_cookies(&dir, "ex.com", None);
+        let got2 = load_cookies(&dir, "ex.com", "https", "/", None);
         assert_eq!(got2.matches("a=").count(), 1, "got: {}", got2);
         assert!(got2.contains("a=9"), "got: {}", got2);
         #[cfg(unix)]
@@ -1000,5 +1155,83 @@ mod patchd_tests {
             assert_eq!(mode & 0o777, 0o600, "cookie file must be owner-only");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_cookie_not_sent_over_http() {
+        let dir = std::env::temp_dir().join(format!("ta-secure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        store_cookie(&dir, "ex.com", "sess=secret; Secure", None);
+        // Over HTTPS the Secure cookie IS sent.
+        assert_eq!(
+            load_cookies(&dir, "ex.com", "https", "/", None),
+            "sess=secret"
+        );
+        // Over plain HTTP it must NOT be sent (cookie leakage prevention).
+        assert_eq!(load_cookies(&dir, "ex.com", "http", "/", None), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_matching_enforced() {
+        let dir = std::env::temp_dir().join(format!("ta-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Cookie scoped to /admin/
+        store_cookie(&dir, "ex.com", "admin=1; Path=/admin/", None);
+        // Matching request path: sent.
+        assert_eq!(
+            load_cookies(&dir, "ex.com", "https", "/admin/users", None),
+            "admin=1"
+        );
+        // "/admin" is shorter than the cookie path "/admin/" — not a prefix,
+        // so the cookie is NOT sent (RFC 6265 strict path matching).
+        assert_eq!(load_cookies(&dir, "ex.com", "https", "/admin", None), "");
+        // Non-matching path: NOT sent.
+        assert_eq!(load_cookies(&dir, "ex.com", "https", "/public", None), "");
+        assert_eq!(load_cookies(&dir, "ex.com", "https", "/", None), "");
+        // Default path "/" matches everything.
+        store_cookie(&dir, "ex.com", "all=1; Path=/", None);
+        assert!(load_cookies(&dir, "ex.com", "https", "/anything", None).contains("all=1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_match_prefix_boundary() {
+        // RFC 6265 §5.1.4: cookie-path must be a prefix of request-path, and
+        // either the cookie-path ends in '/' or the next request char is '/'.
+        // Identical paths match.
+        assert!(path_matches("/foo", "/foo"));
+        // "/foo" is a prefix of "/foo/" and the next char is '/' -> match.
+        assert!(path_matches("/foo", "/foo/"));
+        // "/foo" is a prefix of "/foobar" but next char is 'b' and cookie
+        // doesn't end in '/' -> NO match (path-boundary rule).
+        assert!(!path_matches("/foo", "/foobar"));
+        // Cookie path ending in '/' matches any deeper path.
+        assert!(path_matches("/foo/", "/foo/bar"));
+        // "/foo/" is NOT a prefix of "/foobar" -> no match.
+        assert!(!path_matches("/foo/", "/foobar"));
+        // "/" matches everything.
+        assert!(path_matches("/", "/anything"));
+        // Unrelated paths don't match.
+        assert!(!path_matches("/admin", "/public"));
+    }
+
+    #[test]
+    fn parse_set_cookie_attributes() {
+        // Secure + Path extracted correctly.
+        let (name, value, secure, path) =
+            parse_set_cookie("sid=abc; Secure; Path=/app; HttpOnly").unwrap();
+        assert_eq!(name, "sid");
+        assert_eq!(value, "abc");
+        assert!(secure);
+        assert_eq!(path, "/app");
+        // No Secure attribute -> not secure.
+        let (_, _, secure2, path2) = parse_set_cookie("x=1; Path=/").unwrap();
+        assert!(!secure2);
+        assert_eq!(path2, "/");
+        // Default path when absent.
+        let (_, _, secure3, path3) = parse_set_cookie("y=2").unwrap();
+        assert!(!secure3);
+        assert_eq!(path3, "/");
     }
 }

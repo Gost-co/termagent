@@ -217,26 +217,10 @@ fn declarations_hide(decls: &str) -> bool {
             None => continue,
         };
         match prop.as_str() {
-            "display" => {
-                if val == "none" {
-                    return true;
-                }
-            }
-            "visibility" => {
-                if val == "hidden" {
-                    return true;
-                }
-            }
-            "opacity" => {
-                if parse_css_number(&val) == Some(0.0) {
-                    return true;
-                }
-            }
-            "font-size" => {
-                if parse_css_number(&val) == Some(0.0) {
-                    return true;
-                }
-            }
+            "display" if val == "none" => return true,
+            "visibility" if val == "hidden" => return true,
+            "opacity" if parse_css_number(&val) == Some(0.0) => return true,
+            "font-size" if parse_css_number(&val) == Some(0.0) => return true,
             _ => {}
         }
     }
@@ -480,11 +464,7 @@ fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
     for (k, v) in &doc.nodes[id].attrs {
         match k.as_str() {
             "hidden" => return true,
-            "aria-hidden" => {
-                if v == "true" {
-                    return true;
-                }
-            }
+            "aria-hidden" if v == "true" => return true,
             "role" => {
                 if !full
                     && matches!(
@@ -495,14 +475,7 @@ fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
                     return true;
                 }
             }
-            "style" => {
-                // Stage 1.4: hide display:none, visibility:hidden, opacity:0,
-                // font-size:0 and off-screen positioning. Partial opacity
-                // (opacity:0.5) and normal font sizes are kept.
-                if declarations_hide(v) {
-                    return true;
-                }
-            }
+            "style" if declarations_hide(v) => return true,
             _ => {}
         }
     }
@@ -842,6 +815,27 @@ impl Renderer<'_> {
                 Self::flush(cur, out);
                 self.render_table(id, out);
             }
+            "dl" => {
+                Self::flush(cur, out);
+                for &c in &self.doc.nodes[id].children {
+                    self.render(c, out, cur, depth + 1);
+                }
+                Self::flush(cur, out);
+            }
+            "dt" => {
+                Self::flush(cur, out);
+                let t = self.inline_children(id);
+                if !t.is_empty() {
+                    out.push(format!("**{}**", t));
+                }
+            }
+            "dd" => {
+                Self::flush(cur, out);
+                let t = self.inline_children(id);
+                if !t.is_empty() {
+                    out.push(format!("  {}", t));
+                }
+            }
             "hr" => {
                 Self::flush(cur, out);
                 out.push("---".to_string());
@@ -894,11 +888,36 @@ impl Renderer<'_> {
             .attr(id, "start")
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(1);
+        // <ol type="a|A|i|I"> controls the marker; default (or "1") is
+        // decimal. Case matters: "a"/"i" are lowercase, "A"/"I" uppercase.
+        // Without this, list numbering renders as 1.2.3. always.
+        let otype = self.doc.attr(id, "type").unwrap_or("1").trim().to_string();
+        let lower = otype.to_ascii_lowercase();
         for &c in &self.doc.nodes[id].children {
             let ctag = self.doc.nodes[c].tag.clone();
             if &*ctag == "li" {
                 let marker = if ordered {
-                    format!("{}. ", counter)
+                    match lower.as_str() {
+                        "a" => {
+                            let s = to_alpha(counter);
+                            if otype == "A" {
+                                format!("{}. ", s.to_uppercase())
+                            } else {
+                                format!("{}. ", s)
+                            }
+                        }
+                        "i" => match to_roman(counter) {
+                            Some(r) => {
+                                if otype == "I" {
+                                    format!("{}. ", r.to_uppercase())
+                                } else {
+                                    format!("{}. ", r.to_lowercase())
+                                }
+                            }
+                            None => format!("{}. ", counter),
+                        },
+                        _ => format!("{}. ", counter),
+                    }
                 } else {
                     "- ".to_string()
                 };
@@ -1040,6 +1059,64 @@ fn doc_colspan(doc: &Document, cell: usize) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 20))
         .unwrap_or(1)
+}
+
+/// 1 -> "a", 26 -> "z", 27 -> "aa", 52 -> "az". Capped at a sane width so
+/// pathological values don't produce huge strings; beyond the cap, falls
+/// back to the decimal form.
+fn to_alpha(n: usize) -> String {
+    if n == 0 {
+        return "a".to_string();
+    }
+    // 1-based bijective base-26 (like spreadsheet columns).
+    let mut buf = [0u8; 8];
+    let mut x = n;
+    let mut i = 0;
+    while x > 0 && i < buf.len() {
+        x -= 1;
+        buf[i] = b'a' + (x % 26) as u8;
+        x /= 26;
+        i += 1;
+    }
+    if i > buf.len() {
+        return n.to_string();
+    }
+    let mut out = String::with_capacity(i);
+    for k in (0..i).rev() {
+        out.push(buf[k] as char);
+    }
+    out
+}
+
+/// 1 -> "I", 4 -> "IV", 3999 -> "MMMCMXCIX". Returns None past 3999.
+fn to_roman(n: usize) -> Option<String> {
+    const VAL: [(usize, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    if n == 0 || n > 3999 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut x = n;
+    for (v, sym) in VAL {
+        while x >= v {
+            out.push_str(sym);
+            x -= v;
+        }
+    }
+    Some(out)
 }
 
 fn squeeze(s: &str) -> String {
@@ -2472,6 +2549,7 @@ fn expand_main_roots(doc: &Document, main_id: usize, body: usize) -> Vec<usize> 
                 | "pre"
                 | "dl"
                 | "figure"
+                | "table"
         ) {
             1
         } else {
@@ -3389,6 +3467,105 @@ mod integration_tests {
             "md: {}",
             page.markdown
         );
+    }
+
+    #[test]
+    fn definition_list_rendered_with_structure() {
+        let doc = html::parse(
+            "<body><article><dl>\
+             <dt>Term One</dt><dd>Definition for term one.</dd>\
+             <dt>Term Two</dt><dd>Definition for term two.</dd>\
+             </dl></article></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        // Terms must be bolded and definitions indented — not concatenated
+        // into a single inline blob (the old behavior for <dl>/<dt>/<dd>).
+        assert!(
+            page.markdown.contains("**Term One**"),
+            "term not bolded: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("  Definition for term one."),
+            "definition not indented: {}",
+            page.markdown
+        );
+        assert!(page.markdown.contains("**Term Two**"));
+        assert!(page.markdown.contains("  Definition for term two."));
+    }
+
+    #[test]
+    fn ordered_list_type_markers() {
+        // <ol type="a"> and <ol type="i"> must render lowercase/uppercase
+        // letters and roman numerals, not always 1. 2. 3.
+        let doc = html::parse(
+            "<body><article>\
+             <ol type='a'><li>alpha item</li><li>beta item</li></ol>\
+             <ol type='A'><li>Upper alpha</li><li>Upper beta</li></ol>\
+             <ol type='i'><li>first</li><li>second</li><li>third</li><li>fourth</li></ol>\
+             <ol type='I'><li>Upper first</li></ol>\
+             <ol><li>decimal one</li><li>decimal two</li></ol>\
+             </article></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("a. alpha item"),
+            "letter list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("b. beta item"),
+            "letter list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("A. Upper alpha"),
+            "uppercase letter list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("i. first"),
+            "roman list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("iv. fourth"),
+            "roman list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("I. Upper first"),
+            "uppercase roman list: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("1. decimal one"),
+            "decimal list: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn adjacent_table_included_in_main_content() {
+        // A table sitting next to the <article> (same parent) must be included
+        // in main-content extraction, not silently dropped by the expansion
+        // boundary.
+        let doc = html::parse(
+            "<body><div><article><p>Article body text here.</p></article>\
+             <table><tr><th>H</th></tr><tr><td>V</td></tr></table></div></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("| H |"),
+            "table header missing: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("| V |"),
+            "table cell missing: {}",
+            page.markdown
+        );
+        assert!(page.markdown.contains("Article body text here."));
     }
 }
 

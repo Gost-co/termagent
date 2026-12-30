@@ -1153,7 +1153,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
         msg.push(0);
     }
     msg.extend_from_slice(&bitlen.to_le_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.chunks(64) {
         let mut m = [0u32; 16];
         for (i, v) in m.iter_mut().enumerate() {
             *v = u32::from_le_bytes([
@@ -1330,13 +1330,13 @@ impl Aes128 {
 }
 
 fn aes128_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
-    if data.is_empty() || data.len() % 16 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
         return None;
     }
     let aes = Aes128::new(key);
     let mut out: Vec<u8> = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.chunks(16) {
         let mut block: [u8; 16] = chunk.try_into().ok()?;
         let ct = block;
         aes.decrypt_block(&mut block);
@@ -1685,7 +1685,7 @@ fn try_open_encrypted(bytes: &[u8]) -> Option<Vec<u8>> {
         let enc = &body[ds..data_end];
         let okey = object_key(&filekey, num, gen, info.stm_aes);
         let dec: Vec<u8> = if info.stm_aes {
-            if enc.len() < 32 || enc.len() % 16 != 0 {
+            if enc.len() < 32 || !enc.len().is_multiple_of(16) {
                 continue;
             }
             let iv: [u8; 16] = match enc[..16].try_into() {
