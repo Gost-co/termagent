@@ -3,6 +3,16 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Label for the verification check runs
+        required: false
+        default: dispatch
+
+permissions:
+  contents: read
+  checks: write
 
 jobs:
   build:
@@ -13,9 +23,9 @@ jobs:
         with:
           components: clippy
       - name: Build (release)
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Test (release)
-        run: cargo test --release
+        run: cargo test --release --locked
       - name: Clippy (warnings allowed)
         run: cargo clippy --release --all-targets
       - name: Smoke test
@@ -30,3 +40,90 @@ jobs:
           path: target/release/termagent
           if-no-files-found: error
           retention-days: 7
+
+  verify:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Capture exact verification output
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          CARGO_TERM_COLOR: never
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          commands = [
+              ["cargo", "test"],
+              ["cargo", "clippy", "--all-targets", "--all-features", "--", "-D", "warnings"],
+              ["cargo", "fmt", "--check"],
+              ["cargo", "build", "--release"],
+          ]
+          tag = os.environ.get("TAG", "dispatch")
+          sha = os.environ["GITHUB_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+
+          def create_check(name, title, text):
+              # GitHub limits each check-run output text field to 65,535 chars.
+              chunks = [text[i:i + 50000] for i in range(0, len(text), 50000)] or [""]
+              for index, chunk in enumerate(chunks):
+                  suffix = "" if len(chunks) == 1 else " (part %d/%d)" % (index + 1, len(chunks))
+                  body = json.dumps({
+                      "name": name + suffix,
+                      "head_sha": sha,
+                      "status": "completed",
+                      "conclusion": "neutral",
+                      "output": {
+                          "title": title + suffix,
+                          "summary": "Exact command output; command and exit-code markers are included.",
+                          "text": chunk,
+                      },
+                  }).encode()
+                  request = urllib.request.Request(
+                      "https://api.github.com/repos/" + repo + "/check-runs",
+                      data=body,
+                      headers={
+                          "Authorization": "Bearer " + token,
+                          "Accept": "application/vnd.github+json",
+                          "Content-Type": "application/json",
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(request) as response:
+                      print("check-run:", json.load(response)["id"])
+
+          for number, command in enumerate(commands, 1):
+              result = subprocess.run(
+                  command,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+              )
+              text = "$ " + " ".join(command) + "\n" + result.stdout
+              text += "\n[exit code: %d]\n" % result.returncode
+              create_check("verification-%s-%d" % (tag, number), "Verification %d: %s" % (number, " ".join(command)), text)
+
+          with open("Cargo.lock", encoding="utf-8") as lock_file:
+              lock_text = lock_file.read()
+          create_check(
+              "verification-%s-lock" % tag,
+              "Verification: regenerated Cargo.lock",
+              lock_text,
+          )
+
+          size = os.path.getsize("target/release/termagent")
+          create_check(
+              "verification-%s-size" % tag,
+              "Verification: release binary size",
+              "RELEASE_BINARY_SIZE_BYTES: %d\n" % size,
+          )
+          PY
