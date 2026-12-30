@@ -253,6 +253,28 @@ pipeline under one token budget. `GET /crawl?url=…&depth=&max_pages=&query=&fi
 (`/dev/urandom`) and printed to stderr; if no OS randomness is available the
 server refuses to start rather than fall back to a predictable token. The token is compared **case-sensitively**. The server rejects requests with an unexpected `Host` header (Host-header injection / DNS-rebinding at the HTTP layer) and cross-site `Origin` headers. Serve mode refuses to fetch any host that resolves to a non-public address — loopback, private, link-local (cloud metadata, 169.254.0.0/16), unique-local IPv6 and unspecified — including IPv4-mapped IPv6, and re-checks on every redirect; `--serve-allow-private` opts back in. The serve API never reads local files: `@`-prefixed `fill` values (the CLI file-upload shorthand) are rejected on every route. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
 
+### MCP server (Claude Desktop, Cursor, Cline, …)
+
+`termagent mcp` speaks the Model Context Protocol over stdio (JSON-RPC 2.0,
+newline-delimited; protocol versions `2025-06-18`, `2025-03-26`,
+`2024-11-05`, auto-negotiated). Point any MCP client at it:
+
+```json
+{"mcpServers": {"termagent": {"command": "termagent", "args": ["mcp"]}}}
+```
+
+Tools: **fetch** (URL or pasted `html`; `max_tokens`, `section`, `query`,
+`chunk`, `outline_only`, `links_only`, `tables_only`, `no_links`,
+`click`/`submit`/`fills`, `jar`, `diff`, `no_cache`), **search**
+(`--open`-style `open=N`), **source** (search + open top hits under one
+budget), **crawl**, **links**, **batch_fetch** (up to 10 URLs in parallel).
+Arguments go through the same validation/clamping matrix as `serve`, and
+`@`-prefixed fill values (local file uploads) are refused. A `resources`
+entry (`termagent://guide`) carries a short usage cheat-sheet; two `prompts`
+(`research`, `summarize_url`) are offered. The server is user-launched, so
+the serve-mode SSRF guard is off by default; pass `--block-private` to
+enable it (non-public hosts refused). Full flag details live in `termagent help`.
+
 ## Command reference
 
 ```
