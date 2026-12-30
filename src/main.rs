@@ -535,6 +535,46 @@ fn print_error(params: &FetchParams, e: &str) {
     }
 }
 
+/// Recognize a syntactically complete HTML tag at `start`. In particular,
+/// `< b` is text, while `<p>` and `</p>` are tags. Quotes are skipped so a
+/// `>` inside an attribute does not end the tag early.
+fn html_tag_at(bytes: &[u8], start: usize) -> bool {
+    let mut i = start + 1;
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'/' {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+    {
+        i += 1;
+    }
+    if i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !matches!(bytes[i], b'>' | b'/')
+    {
+        return false;
+    }
+    let mut quote = None;
+    while i < bytes.len() {
+        match quote {
+            Some(q) if bytes[i] == q => quote = None,
+            Some(_) => {}
+            None if matches!(bytes[i], b'\"' | b'\'') => quote = Some(bytes[i]),
+            None if bytes[i] == b'>' => return true,
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn looks_like_html(source: &str) -> bool {
     let sample: String = source
         .chars()
@@ -548,16 +588,20 @@ pub(crate) fn looks_like_html(source: &str) -> bool {
     {
         return true;
     }
-    let b = sample.as_bytes();
+    // Scan the complete source, not just the first 8 KiB: a fragment may
+    // begin with a very large <style> element. A tag at the start identifies
+    // a small fragment; elsewhere, require a second tag to avoid turning
+    // ordinary prose containing a single angle-bracketed word into HTML.
+    let b = source.as_bytes();
+    let leading = source.len() - source.trim_start().len();
     let mut tags = 0usize;
     let mut i = 0usize;
     while i + 1 < b.len() {
-        if b[i] == b'<' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'/' || b[i + 1] == b'!')
-        {
-            tags += 1;
-            if tags >= 3 {
+        if b[i] == b'<' && html_tag_at(b, i) {
+            if i == leading || tags >= 1 {
                 return true;
             }
+            tags += 1;
         }
         i += 1;
     }
@@ -3672,6 +3716,32 @@ mod tests {
         assert!(looks_like_html("<div><p>a</p><p>b</p></div>"));
         assert!(!looks_like_html("# Title\n\nJust some *markdown* text."));
         assert!(!looks_like_html(""));
+    }
+
+    #[test]
+    fn html_detection_handles_fragments_and_style_prefix() {
+        assert!(looks_like_html("<p>Hello</p>"));
+        assert!(looks_like_html("<span>Hello</span>"));
+        let style_prefixed = format!("<style>{}</style><p>Hello</p>", "x".repeat(20_000));
+        assert!(looks_like_html(&style_prefixed));
+        assert!(!looks_like_html("a < b"));
+    }
+
+    #[test]
+    fn paste_markdown_small_fragment_is_extracted() {
+        let params = FetchParams {
+            format: "md".into(),
+            ..Default::default()
+        };
+        let (_, page) = source_page(
+            "<p>Hello <strong>world</strong></p>",
+            "https://local.invalid/",
+            &params,
+            "paste",
+        );
+        assert!(page.markdown.contains("Hello"), "md={}", page.markdown);
+        assert!(page.markdown.contains("world"), "md={}", page.markdown);
+        assert!(!page.markdown.contains("<p>"), "md={}", page.markdown);
     }
 
     #[test]
