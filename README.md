@@ -26,7 +26,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 1.7.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 1.11.0 · JSON schema: `1` · License: MIT
 
 ---
 
@@ -59,14 +59,14 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 
 | Target | Raw HTML est. tokens | Returned | Saving |
 |---|---|---|---|
-| `examples/testpage.html` | 533 | 179 | 66% |
+| `examples/testpage.html` | 582 | 190 | 67% |
 | https://www.rust-lang.org | 4,614 | 756 | 83% |
 | Wikipedia “Rust (programming language)” | 270,927 | 21,310 (full) / **377 tokens total** for `--outline-only` | 92% |
 
-Local parse + extract of the test page: **~2 ms** (`termagent bench`). An
+Local parse + extract of the test page: **~0.5 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.6 MB** (3,643,968 bytes, stripped).
+the bottleneck. The release binary is **3.6 MB** (3,560,960 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -82,7 +82,7 @@ free extractor but emits plain text with **no links and no structure** (that
 link-stripping is its main saving), takes ~420 ms on the Wikipedia page, and
 needs a ~120 MB Python install. TermAgent MIN+`--no-links` lands within 15%
 of Trafilatura's token count while keeping headings/tables, and does the
-extraction in tens of ms inside a 2.9 MB binary. With links enabled (MIN
+extraction in tens of ms inside a 3.6 MB binary. With links enabled (MIN
 default), link URLs are prefix-compressed (`lb`) and refs stay clickable.
 Full rendering engines (Servo, Ladybird, Blink…) additionally cost 100 MB–GB
 binaries and GBs of RAM to produce *pixels* an agent cannot read at all.
@@ -303,6 +303,43 @@ Fetch flags: `--json|--md|--text`, `--max-tokens N|--budget N`, `--chunk K`,
 Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 `--max-results N`, `--open N`; source flag: `--top N`.
 
+## Unreleased changes (Phase 2 hardening)
+
+Security/correctness pass over the fetch, budget, extraction, serve, and
+REPL paths (138 tests green):
+
+- **SSRF guard**: full non-public range table (CGNAT, documentation,
+  benchmarking, Teredo, 6to4/NAT64/v4-mapped embedded-address checks,
+  `inet_aton` numeric forms like `2130706433`/`0x7f000001`, IPv6 zone
+  ids), and DNS pinning — with `--serve-allow-private` off (the default
+  in `serve`), resolved addresses are validated inside the resolver, so
+  a rebinding hostname cannot reach a private address.
+- **Cookies**: RFC 6265 `Domain` validation (a host can no longer plant
+  cookies for foreign domains), host-only vs domain cookies, `Max-Age`
+  expiry/deletion, 512-cookie cap, atomic `0600` jar writes.
+- **`--max-tokens` is now enforced token-accurately** for every content
+  kind (was: a character cut overshooting ~4× on CJK, the first chunk
+  exempt from the budget, and the budget silently ignored with
+  `--query`/`--section`). Markdown/text headers, the links appendix,
+  and the truncation footer count against the budget; JSON content is
+  measured on its escaped form.
+- **Stacked `Content-Encoding`** (`gzip, deflate`) decodes in reverse
+  application order; unknown codings and truncated streams fail closed
+  and are never cached. robots.txt cache entries expire after 24 h and
+  reads are capped at 64 KiB.
+- **Hidden-content detection**: `!important` no longer evades
+  `display:none` matching; bare off-screen offsets and `translateY`
+  count as hidden; `<style>` selectors now support descendant/child
+  combinators, attribute selectors, and pseudo-class stripping (style
+  rules are pre-filtered to hiding rules only).
+- **`serve` JSON bodies** are read by top-level member lookup, so a
+  `"key"` pattern inside a string value or nested object can no longer
+  shadow the real parameter.
+- **REPL input** is read with a hard byte cap (over-long lines are
+  truncated and drained, never buffered whole or executed piecemeal).
+- Cache keys are 128-bit (FNV-1a ‖ FNV-1): existing on-disk cache files
+  are orphaned on upgrade (one-time miss, by design).
+
 ## v1.11.0 changes
 
 Four-loop debug/hardening pass (each loop: hunt → fix → test → resolve;
@@ -442,7 +479,7 @@ errors always use readable `{"schema":1,"error":…}`.
 | Full engines (Blink/WebKit/Gecko; experimental Servo, Ladybird/LibWeb) | Complete rendering + JS | 100 MB–GB binaries, GBs of RAM (Servo: ~175 MB stripped binary in a cited headless setup; Ladybird: ~2.8 GB across ~25 processes for five tabs in cited tests) |
 | Classic terminal browsers (Lynx, w3m, ELinks, Links, Chawan) | Human-oriented text browsing / dump modes | No agent protocol: no token budgets, stable refs, diffs, or JSON API |
 | Remote/embedded-browser TUIs (Browsh, Brow6el) | Real Firefox/Chromium rendering in a terminal | A full browser process per page; pixels and screenshots, not tokens |
-| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **2.9 MB binary, ms-scale extraction, no JS by design** |
+| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **3.6 MB binary, ms-scale extraction, no JS by design** |
 
 TermAgent deliberately does *not* render the visual web. It extracts the
 *readable* web — the static substance agents actually consume — orders of
@@ -522,14 +559,20 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 46 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 138 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
-                  # specificity, chunking, section/table slicing, LCS diff,
-                  # parser auto-close + raw-text boundaries, form controls
+                  # specificity, SSRF range/aton/DNS-pinning rules, cookie
+                  # Domain/host-only/Max-Age rules, stacked Content-Encoding
+                  # (incl. truncation fail-closed), token-budget accuracy
+                  # (CJK/escape overshoot), CSS hidden-content detection
+                  # (inline + style rules, combinators/attribute selectors),
+                  # chunking, section/table slicing, LCS diff, parser
+                  # auto-close + raw-text boundaries, form controls
                   # (hidden masking, per-form grouping), colspan tables, paste detection,
                   # min wire format, TSV conversion, dominant link prefix, search parsing,
                   # source budget allocation/windowing, PDF extraction,
-                  # embedded-state mining, multipart bodies, calibrated estimator
+                  # embedded-state mining, multipart bodies, calibrated estimator,
+                  # serve auth/Host/Origin/@fill rules, REPL capped line reads
 ```
 
 ## License
