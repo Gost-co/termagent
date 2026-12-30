@@ -317,8 +317,31 @@ impl Renderer<'_> {
         cur.clear();
     }
 
+    /// Emit all remaining text without recursive renderer frames. The depth
+    /// guard remains a stack-safety bound; it must not discard the document's
+    /// deepest content.
+    fn flatten_text(&self, id: usize, cur: &mut String) {
+        let mut stack = vec![id];
+        let mut guard = 0usize;
+        while let Some(nid) = stack.pop() {
+            let node = &self.doc.nodes[nid];
+            if &*node.tag == "#text" {
+                Self::push_text(cur, &node.text);
+            } else if !self.skip(nid) {
+                for &c in node.children.iter().rev() {
+                    stack.push(c);
+                }
+            }
+            guard += 1;
+            if guard > 200_000 {
+                break;
+            }
+        }
+    }
+
     fn render_inline(&mut self, id: usize, cur: &mut String, depth: usize) {
         if depth > 200 {
+            self.flatten_text(id, cur);
             return;
         }
         let node = &self.doc.nodes[id];
@@ -424,24 +447,7 @@ impl Renderer<'_> {
 
     fn render(&mut self, id: usize, out: &mut Vec<String>, cur: &mut String, depth: usize) {
         if depth > 200 {
-            // Pathologically deep nesting: flatten the remaining text
-            // iteratively instead of dropping it (recursion guard).
-            let mut stack: Vec<usize> = vec![id];
-            let mut guard = 0usize;
-            while let Some(nid) = stack.pop() {
-                let node = &self.doc.nodes[nid];
-                if &*node.tag == "#text" {
-                    Self::push_text(cur, &node.text);
-                } else if !self.skip(nid) {
-                    for &c in node.children.iter().rev() {
-                        stack.push(c);
-                    }
-                }
-                guard += 1;
-                if guard > 200_000 {
-                    break;
-                }
-            }
+            self.flatten_text(id, cur);
             return;
         }
         let node = &self.doc.nodes[id];
@@ -566,12 +572,12 @@ impl Renderer<'_> {
     }
 
     fn render_list(&mut self, id: usize, out: &mut Vec<String>, depth: usize, indent: usize) {
-        // Recursion guard: deeply nested lists (ul>ul>ul...) would otherwise
-        // recurse unboundedly (render_list <-> render_list_item mutual
-        // recursion has no iterative flatten). Cap at the same budget the
-        // block renderer uses; deeper items are dropped, matching the
-        // flatten-at-depth behaviour of `render`.
+        // Keep the recursion budget, but flatten the remaining subtree so
+        // deeply nested list items do not lose their inner text.
         if depth > 200 {
+            let mut cur = String::new();
+            self.flatten_text(id, &mut cur);
+            Self::flush(&mut cur, out);
             return;
         }
         let ordered = &*self.doc.nodes[id].tag == "ol";
@@ -3652,6 +3658,38 @@ mod tests2 {
         let doc = crate::html::parse(&xml);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(page.markdown.contains("deep text"), "md={}", page.markdown);
+    }
+
+    #[test]
+    fn deep_nested_tables_keep_inner_text() {
+        let html = format!(
+            "<body><article>{}deep table text{}</article></body>",
+            "<table><tr><td>".repeat(70),
+            "</td></tr></table>".repeat(70)
+        );
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("deep table text"),
+            "md={}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn deep_nested_lists_keep_inner_text() {
+        let html = format!(
+            "<body><article>{}deep list text{}</article></body>",
+            "<ul><li>".repeat(200),
+            "</li></ul>".repeat(200)
+        );
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("deep list text"),
+            "md={}",
+            page.markdown
+        );
     }
 }
 
