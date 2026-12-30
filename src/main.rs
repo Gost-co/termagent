@@ -4171,11 +4171,69 @@ fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
 }
 
 fn json_value_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{}\"", key);
-    let start = body.find(&pat)?;
-    let rest = &body[start + pat.len()..];
-    let colon = rest.find(':')?;
-    Some(rest[colon + 1..].trim_start())
+    let b = body.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if b.get(i) != Some(&b'{') {
+        // Not a JSON object: legacy substring fallback (tolerates bodies
+        // that are fragments or arrays).
+        let pat = format!("\"{}\"", key);
+        let s = body.find(&pat)?;
+        let rest = &body[s + pat.len()..];
+        let colon = rest.find(':')?;
+        return Some(rest[colon + 1..].trim_start());
+    }
+    // Scan the outermost object member-by-member, respecting string
+    // escapes and nesting, so `"key"` appearing inside a string value or
+    // a nested object cannot shadow the real top-level member.
+    i += 1;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'}' {
+            return None;
+        }
+        let (k, n) = parse_json_string_at(&body[i..])?;
+        i += n;
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        let vstart = i;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        while i < b.len() {
+            match b[i] {
+                b'\\' if in_str => {
+                    i += 2;
+                    continue;
+                }
+                b'"' => in_str = !in_str,
+                b'{' | b'[' if !in_str => depth += 1,
+                b'}' | b']' if !in_str => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if !in_str && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if k == key {
+            return Some(body[vstart..i.min(b.len())].trim());
+        }
+    }
 }
 
 fn json_string_value(body: &str, key: &str) -> Option<String> {
@@ -5467,6 +5525,52 @@ mod tests9 {
 #[cfg(test)]
 mod tests10 {
     use super::*;
+    #[test]
+    fn serve_json_top_level_lookup_ignores_nested_and_strings() {
+        // nested object must not shadow the top-level member
+        assert_eq!(
+            json_string_value(r#"{"a":{"url":"inner"},"url":"outer"}"#, "url").as_deref(),
+            Some("outer")
+        );
+        // "url" appearing inside a string value must not shadow either
+        assert_eq!(
+            json_string_value(r#"{"note":"see \"url\" here","url":"real"}"#, "url").as_deref(),
+            Some("real")
+        );
+        // braces/commas inside strings don't end the value scan
+        assert_eq!(
+            json_string_value(r#"{"x":"} , { brace","url":"ok"}"#, "url").as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            json_number_value(r#"{"url":"u1","n":42}"#, "n").as_deref(),
+            Some("42")
+        );
+        assert_eq!(
+            json_bool_value(r#"{"url":"u1","full":true}"#, "full").as_deref(),
+            Some("true")
+        );
+        assert_eq!(json_string_value(r#"{"a":1}"#, "missing"), None);
+        // fills object with escaped quote inside a value
+        let pairs = json_object_pairs(
+            r#"{"fills":{"C1":"v1","C2":"v \"quoted\""},"url":"x"}"#,
+            "fills",
+        )
+        .unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("C1".to_string(), "v1".to_string()),
+                ("C2".to_string(), "v \"quoted\"".to_string())
+            ]
+        );
+        // non-object body keeps the legacy substring fallback
+        assert_eq!(
+            json_string_value(r#"[{"url":"arr"}]"#, "url").as_deref(),
+            Some("arr")
+        );
+    }
+
     #[test]
     fn repl_line_reader_caps_and_drains() {
         let mut r: &[u8] = b"short line\nabcdefghij\nnext\n";
