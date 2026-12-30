@@ -497,7 +497,23 @@ pub fn parse(html: &str) -> Document {
         i = j;
     }
 
-    if let Some(t) = doc.find_first("title") {
+    // An SVG <title> labels the graphic; it is not the HTML document's
+    // title. Walk in document order and ignore titles below an <svg>
+    // ancestor, while retaining the first ordinary HTML title.
+    let mut title = None;
+    let mut stack = vec![(0usize, false)];
+    while let Some((id, inside_svg)) = stack.pop() {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if tag == "title" && !inside_svg && title.is_none() {
+            title = Some(id);
+        }
+        let child_inside_svg = inside_svg || tag == "svg";
+        for &c in node.children.iter().rev() {
+            stack.push((c, child_inside_svg));
+        }
+    }
+    if let Some(t) = title {
         doc.title = crate::util::collapse_ws(&doc.subtree_text(t, 8));
     }
     doc

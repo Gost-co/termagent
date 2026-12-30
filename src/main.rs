@@ -4245,6 +4245,14 @@ mod tests10 {
     }
 
     #[test]
+    fn svg_titles_are_not_document_titles() {
+        let doc = crate::html::parse(
+            "<html><body><svg><title>Icon label</title></svg><title>Actual page title</title><p>Body</p></body></html>",
+        );
+        assert_eq!(doc.title, "Actual page title");
+    }
+
+    #[test]
     fn html_comment_abrupt_closes_do_not_hide_following_text() {
         for comment in ["<!-->", "<!--->", "<!-- x --!>"] {
             let doc = crate::html::parse(&format!("<body>{}<p>visible</p></body>", comment));
