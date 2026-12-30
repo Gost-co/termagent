@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Read, Write};
 
 pub fn run(params: &FetchParams) -> i32 {
     let agent = crate::fetch::make_agent(params.timeout);
-    match run_with_agent(&agent, params, &params.url) {
+    match run_with_agent(&agent, params, &params.url, &[]) {
         Some(_) => 0,
         None => 1,
     }
@@ -25,6 +25,7 @@ pub fn run_with_agent(
     agent: &ureq::Agent,
     params: &FetchParams,
     start_url: &str,
+    secrets: &[String],
 ) -> Option<(FetchResult, Page, String)> {
     // The TUI highlights [L#] refs, so links must be in ref form here.
     let mut owned_params = params.clone();
@@ -35,13 +36,15 @@ pub fn run_with_agent(
         // Piped/agent context: plain markdown, identical to `fetch --md`.
         return match load_any(agent, start_url, &owned_params, &Request::get()) {
             Ok((res, page, key)) => {
-                if let Ok(out) = crate::render_output(&owned_params, &res, &page, &[]) {
+                if let Ok(out) =
+                    crate::render_output_with_secrets(&owned_params, &res, &page, &[], secrets)
+                {
                     print!("{}", out);
                 }
                 Some((res, page, key))
             }
             Err(e) => {
-                eprintln!("error: {}", e);
+                eprintln!("error: {}", crate::redact_sensitive_text(&e, secrets));
                 None
             }
         };
@@ -55,6 +58,7 @@ pub fn run_with_agent(
     let mut tui = Tui {
         agent,
         params: &owned_params,
+        secrets,
         history: Vec::new(),
         hist_pos: 0,
         current: None,
@@ -435,6 +439,7 @@ enum Mode {
 struct Tui<'a> {
     agent: &'a ureq::Agent,
     params: &'a FetchParams,
+    secrets: &'a [String],
     history: Vec<String>,
     hist_pos: usize,
     current: Option<(FetchResult, Page, String)>,
@@ -494,7 +499,7 @@ impl Tui<'_> {
         if force || w != self.width {
             if let Some(cur) = self.current.as_ref() {
                 self.width = w;
-                let md = cur.1.markdown.clone();
+                let md = crate::redact_sensitive_text(&cur.1.markdown, self.secrets);
                 self.lines = wrap_markdown(&md, w);
             }
         }
@@ -715,6 +720,7 @@ impl Tui<'_> {
             }
             None => "termagent".to_string(),
         };
+        let header_text = crate::redact_sensitive_text(&header_text, self.secrets);
         frame.push_str(&format!("\x1b[1;1H\x1b[7m{}\x1b[0m", {
             let t = truncate_disp(&header_text, w);
             format!("{:<width$}", t, width = w)
@@ -759,6 +765,7 @@ impl Tui<'_> {
                 }
             }
         };
+        let footer_text = crate::redact_sensitive_text(&footer_text, self.secrets);
         frame.push_str(&format!(
             "\x1b[{};1H\x1b[2K\x1b[2m{}\x1b[0m",
             h,

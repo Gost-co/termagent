@@ -5,8 +5,9 @@
 //! exhaust memory.
 
 use super::{
-    build_form_submission, build_sources, fetch_page, gather_sources, read_clipboard,
-    read_decoded_file, render_output, search_results, source_page, Cli, FetchParams,
+    build_form_submission, build_sources, control_value_is_masked, fetch_page, gather_sources,
+    read_clipboard, read_decoded_file, redact_sensitive_text, render_output_with_secrets,
+    search_results, sensitive_submission_values, source_page, Cli, FetchParams,
 };
 use crate::html;
 use crate::tui;
@@ -79,10 +80,15 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
     let mut hist_pos: usize = 0; // index of current in history (len = past end)
     let mut current: Option<(FetchResult, Page, String)> = None; // res, page, url
     let mut fills: HashMap<String, String> = HashMap::new();
+    // A later reload can reflect a submitted password into the response
+    // body even when the immediate POST response did not contain it. Keep
+    // these values for the rest of the session so every render redacts them.
+    let mut submitted_secrets: Vec<String> = Vec::new();
 
     let open = |agent: &ureq::Agent,
                 url: &str,
                 p: &FetchParams,
+                secrets: &[String],
                 current: &mut Option<(FetchResult, Page, String)>,
                 history: &mut Vec<String>,
                 hist_pos: &mut usize,
@@ -90,7 +96,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
         match fetch_page(agent, url, p, &Request::get()) {
             Ok((res, page)) => {
                 let render_p = p.clone();
-                match render_output(&render_p, &res, &page, &[]) {
+                match render_output_with_secrets(&render_p, &res, &page, &[], secrets) {
                     Ok(out) => {
                         print!("{}", out);
                         if !out.ends_with('\n') {
@@ -103,10 +109,10 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                         }
                         *current = Some((res, page, url.to_string()));
                     }
-                    Err(e) => println!("error: {}", e),
+                    Err(e) => println!("error: {}", redact_sensitive_text(&e, secrets)),
                 }
             }
-            Err(e) => println!("error: {}", e),
+            Err(e) => println!("error: {}", redact_sensitive_text(&e, secrets)),
         }
     };
 
@@ -115,6 +121,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
             &agent,
             u,
             &params,
+            &submitted_secrets,
             &mut current,
             &mut history,
             &mut hist_pos,
@@ -126,7 +133,8 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
         if interactive {
             let label = match &current {
                 Some((_, pg, _)) => {
-                    let tt = pg.title.trim();
+                    let tt = redact_sensitive_text(pg.title.trim(), &submitted_secrets);
+                    let tt = tt.trim();
                     if tt.is_empty() {
                         "termagent".to_string()
                     } else {
@@ -158,7 +166,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     println!("usage: open <url>");
                 } else {
                     fills.clear();
-                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                    open(&agent, &rest, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, true);
                 }
             }
             "jar" => {
@@ -168,16 +176,26 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     params.jar = None;
                     println!("jar: default");
                 } else {
-                    params.jar = Some(rest.to_string());
-                    println!("jar: {} (cookies persist per host in this jar)", rest);
+                    match fetch::validate_jar_name(&rest) {
+                        Ok(()) => {
+                            params.jar = Some(rest.to_string());
+                            println!("jar: {} (cookies persist per host in this jar)", rest);
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
                 }
             }
             "save-session" => {
                 if rest.is_empty() {
                     println!("usage: save-session <name>  (switches to a named cookie jar; cookies persist automatically)");
                 } else {
-                    params.jar = Some(rest.to_string());
-                    println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
+                    match fetch::validate_jar_name(&rest) {
+                        Ok(()) => {
+                            params.jar = Some(rest.to_string());
+                            println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
                 }
             }
             "login" => {
@@ -185,17 +203,17 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     println!("usage: login <url>  (opens the page; then fill <C#> <value> + submit <C#>; cookies persist in jar '{}')", params.jar.as_deref().unwrap_or("default"));
                 } else {
                     fills.clear();
-                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
+                    open(&agent, &rest, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, true);
                     println!("login flow: fill <C#> <value> then submit <C#> — session cookies persist in jar '{}'", params.jar.as_deref().unwrap_or("default"));
                 }
             }
             "logout" => {
                 let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
                 let label = params.jar.as_deref().unwrap_or("default");
-                if fetch::clear_jar(&dir, params.jar.as_deref()) {
-                    println!("logged out: jar '{}' cleared", label);
-                } else {
-                    println!("jar '{}' was already empty", label);
+                match fetch::clear_jar(&dir, params.jar.as_deref()) {
+                    Ok(true) => println!("logged out: jar '{}' cleared", label),
+                    Ok(false) => println!("jar '{}' was already empty", label),
+                    Err(e) => println!("error: {}", e),
                 }
             }
             "search" => {
@@ -232,7 +250,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                                 if n >= 1 && n <= results.len() {
                                     let u = results[n - 1].url.clone();
                                     fills.clear();
-                                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, true);
+                                    open(&agent, &u, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, true);
                                 } else {
                                     println!("no result R{}", n);
                                 }
@@ -273,7 +291,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
             "reload" => {
                 if let Some((_, _, u)) = current.clone() {
                     let u = u.clone();
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                    open(&agent, &u, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, false);
                 } else {
                     println!("nothing open");
                 }
@@ -282,7 +300,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                 if hist_pos > 1 {
                     hist_pos -= 1;
                     let u = history[hist_pos - 1].clone();
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                    open(&agent, &u, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, false);
                 } else {
                     println!("no back entry");
                 }
@@ -291,7 +309,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                 if hist_pos < history.len() {
                     let u = history[hist_pos].clone();
                     hist_pos += 1;
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
+                    open(&agent, &u, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, false);
                 } else {
                     println!("no forward entry");
                 }
@@ -301,7 +319,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     let mut p = params.clone();
                     p.format = if cmd == "text" { "text".into() } else if cmd == "json" { "json".into() } else if cmd == "outline" { "outline".into() } else if cmd == "links" { "links".into() } else { "md".into() };
                     p.url = res.final_url.clone();
-                    match render_output(&p, res, page, &[]) {
+                    match render_output_with_secrets(&p, res, page, &[], &submitted_secrets) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
                     }
@@ -312,7 +330,23 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
             "controls" => {
                 if let Some((_, page, _)) = &current {
                     for c in &page.controls {
-                        println!("{} [{}] name={} label={:?} value={:?} {}", c.id, c.kind, c.name, c.label, if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() }, if c.checked { "checked" } else { "" });
+                        let id = redact_sensitive_text(&c.id, &submitted_secrets);
+                        let name = redact_sensitive_text(&c.name, &submitted_secrets);
+                        let label = redact_sensitive_text(&c.label, &submitted_secrets);
+                        let value = if control_value_is_masked(c) {
+                            "[hidden]".to_string()
+                        } else {
+                            redact_sensitive_text(&c.value, &submitted_secrets)
+                        };
+                        println!(
+                            "{} [{}] name={} label={:?} value={:?} {}",
+                            id,
+                            c.kind,
+                            name,
+                            label,
+                            value,
+                            if c.checked { "checked" } else { "" }
+                        );
                     }
                     if page.controls.is_empty() {
                         println!("(no controls)");
@@ -330,7 +364,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     if p.chunk.is_none() {
                         println!("usage: chunk <n>");
                     } else {
-                        match render_output(&p, res, page, &[]) {
+                        match render_output_with_secrets(&p, res, page, &[], &submitted_secrets) {
                             Ok(out) => print!("{}", out),
                             Err(e) => println!("error: {}", e),
                         }
@@ -345,7 +379,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     p.format = "md".into();
                     p.url = res.final_url.clone();
                     p.query = Some(rest.clone());
-                    match render_output(&p, res, page, &[]) {
+                    match render_output_with_secrets(&p, res, page, &[], &submitted_secrets) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
                     }
@@ -401,7 +435,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                 } else {
                     let base = params.base.clone().unwrap_or_else(|| current.as_ref().map(|(r, _, _)| r.final_url.clone()).unwrap_or_else(|| "https://local.invalid/".to_string()));
                     let (res, page) = source_page(&src, &base, &params, "paste");
-                    match render_output(&params, &res, &page, &[]) {
+                    match render_output_with_secrets(&params, &res, &page, &[], &submitted_secrets) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
                     }
@@ -415,7 +449,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     p.format = "md".into();
                     p.url = res.final_url.clone();
                     p.sections = rest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                    match render_output(&p, res, page, &[]) {
+                    match render_output_with_secrets(&p, res, page, &[], &submitted_secrets) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
                     }
@@ -429,7 +463,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     p.format = "md".into();
                     p.url = res.final_url.clone();
                     p.tables_only = true;
-                    match render_output(&p, res, page, &[]) {
+                    match render_output_with_secrets(&p, res, page, &[], &submitted_secrets) {
                         Ok(out) => print!("{}", out),
                         Err(e) => println!("error: {}", e),
                     }
@@ -448,7 +482,9 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                 };
                 match start_opt {
                     Some(start) => {
-                        if let Some((r2, p2, url2)) = tui::run_with_agent(&agent, &params, &start) {
+                        if let Some((r2, p2, url2)) =
+                            tui::run_with_agent(&agent, &params, &start, &submitted_secrets)
+                        {
                             history.truncate(hist_pos);
                             history.push(url2.clone());
                             hist_pos = history.len();
@@ -466,7 +502,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                 if let Some((_, page, _)) = &current {
                     if let Some(link) = page.links.iter().find(|l| l.id == rest.trim()).cloned() {
                         fills.clear();
-                        open(&agent, &link.url, &params, &mut current, &mut history, &mut hist_pos, true);
+                        open(&agent, &link.url, &params, &submitted_secrets, &mut current, &mut history, &mut hist_pos, true);
                     } else {
                         println!("unknown link ref {}", rest);
                     }
@@ -496,25 +532,39 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
             }
             "submit" => {
                 if let Some((res, page, u)) = current.clone() {
+                    for secret in sensitive_submission_values(&page, &fills) {
+                        if !submitted_secrets.contains(&secret) {
+                            submitted_secrets.push(secret);
+                        }
+                    }
                     match build_form_submission(&page, &res.final_url, rest.trim(), &fills) {
                         Ok((url2, req2)) => {
                             let _ = u;
                             match fetch_page(&agent, &url2, &params, &req2) {
                                 Ok((r2, p2)) => {
                                     let rp = params.clone();
-                                    match render_output(&rp, &r2, &p2, &[format!("submitted {}", rest.trim())]) {
+                                    match render_output_with_secrets(&rp, &r2, &p2, &[format!("submitted {}", rest.trim())], &submitted_secrets) {
                                         Ok(out) => print!("{}", out),
-                                        Err(e) => println!("error: {}", e),
+                                        Err(e) => println!(
+                                            "error: {}",
+                                            redact_sensitive_text(&e, &submitted_secrets)
+                                        ),
                                     }
                                     history.truncate(hist_pos);
                                     history.push(url2.clone());
                                     hist_pos = history.len();
                                     current = Some((r2, p2, url2));
                                 }
-                                Err(e) => println!("error: {}", e),
+                                Err(e) => println!(
+                                    "error: {}",
+                                    redact_sensitive_text(&e, &submitted_secrets)
+                                ),
                             }
                         }
-                        Err(e) => println!("error: {}", e),
+                        Err(e) => println!(
+                            "error: {}",
+                            redact_sensitive_text(&e, &submitted_secrets)
+                        ),
                     }
                 } else {
                     println!("nothing open");
@@ -541,7 +591,7 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     elapsed_ms: 0,
                     redirects: 0,
                 };
-                match render_output(&params, &res, &page, &[]) {
+                match render_output_with_secrets(&params, &res, &page, &[], &submitted_secrets) {
                     Ok(out) => print!("{}", out),
                     Err(e) => println!("error: {}", e),
                 }

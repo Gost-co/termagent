@@ -319,131 +319,277 @@ pub(crate) fn collect_style_rules(doc: &Document) -> Vec<String> {
     all
 }
 
-/// True when a simple CSS selector matches a node. Supports the universal
-/// selector `*`, tag, `.class`, `#id`, attribute-presence/equals,
-/// descendant/child combinators (`div .hidden`, `div > .x`), and compound
-/// forms (tag.class, tag#id, .class#id, tag.class#id), plus comma lists.
-/// Pseudo-classes/elements are stripped (so `:hover` rules still match
-/// their base — conservative for hiding). `ancestors` are node ids from
-/// the nearest parent outward, used for combinator matching.
-fn selector_matches(doc: &Document, id: usize, selector: &str, ancestors: &[usize]) -> bool {
-    if selector.trim() == "*" {
-        return true;
+/// Split a selector list only at top-level commas. Commas in attribute
+/// values, functional pseudo-classes, strings, and escaped identifiers do
+/// not separate alternatives.
+fn split_selector_list(sel: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut bracket = 0usize;
+    let mut paren = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in sel.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            ',' if bracket == 0 && paren == 0 => {
+                parts.push(&sel[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
-    selector.split(',').any(|sel| {
-        let parts = split_selector_parts(sel);
-        if parts.is_empty() {
-            return false;
-        }
-        if !compound_matches(doc, id, parts.last().unwrap()) {
-            return false;
-        }
-        // Walk leftwards: each earlier compound must match some ancestor
-        // above the previously matched one (descendant semantics; `>` is
-        // treated the same — a slight over-match, safe for hiding).
-        let mut ai = 0usize;
-        for part in parts[..parts.len() - 1].iter().rev() {
-            let mut found = false;
-            while ai < ancestors.len() {
-                let aid = ancestors[ai];
-                ai += 1;
-                if compound_matches(doc, aid, part) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return false;
-            }
-        }
-        true
-    })
+    parts.push(&sel[start..]);
+    parts
 }
 
-/// Split one comma-alternative into compound parts on combinators that
-/// are outside `[...]` attribute brackets. Pseudo-classes (`:hover`,
-/// `::before`, `:not(...)`) are dropped from their compound.
-fn split_selector_parts(sel: &str) -> Vec<String> {
-    let sel = sel.trim();
-    let mut parts: Vec<String> = Vec::new();
+/// Parse the small, statically matchable selector subset used for hiding.
+/// Each part stores the combinator between it and the preceding part. An
+/// unsupported construct returns `None` for this alternative only: pseudo
+/// classes/elements (including `:not`) and sibling combinators are skipped
+/// rather than being broadened into a different selector.
+fn parse_selector_parts(sel: &str) -> Option<Vec<(String, Option<char>)>> {
+    let mut parts = Vec::new();
     let mut cur = String::new();
-    let mut bracket = 0i32;
-    for c in sel.chars() {
+    let mut pending = None;
+    let mut bracket = 0usize;
+    let mut paren = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for c in sel.trim().chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
         match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                cur.push(c);
+            }
             '[' => {
                 bracket += 1;
                 cur.push(c);
             }
             ']' => {
+                if bracket == 0 {
+                    return None;
+                }
                 bracket -= 1;
                 cur.push(c);
             }
-            ' ' | '\t' | '>' | '+' | '~' if bracket <= 0 => {
+            '(' => {
+                paren += 1;
+                cur.push(c);
+            }
+            ')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+                cur.push(c);
+            }
+            ':' if bracket == 0 => return None,
+            '+' | '~' if bracket == 0 && paren == 0 => return None,
+            '>' if bracket == 0 && paren == 0 => {
                 if !cur.is_empty() {
-                    parts.push(strip_pseudo(&cur));
-                    cur.clear();
+                    parts.push((std::mem::take(&mut cur), pending));
+                } else if parts.is_empty() || pending == Some('>') {
+                    return None;
+                }
+                pending = Some('>');
+            }
+            ',' if bracket == 0 && paren == 0 => return None,
+            c if c.is_whitespace() && bracket == 0 && paren == 0 => {
+                if !cur.is_empty() {
+                    parts.push((std::mem::take(&mut cur), pending));
+                    pending = Some(' ');
                 }
             }
             _ => cur.push(c),
         }
     }
-    if !cur.is_empty() {
-        parts.push(strip_pseudo(&cur));
+    if escaped || quote.is_some() || bracket != 0 || paren != 0 {
+        return None;
     }
-    parts
+    if !cur.is_empty() {
+        parts.push((cur, pending));
+    } else if pending.is_some() {
+        return None;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
 }
 
-fn strip_pseudo(compound: &str) -> String {
-    // Drop `:pseudo` / `::pseudo` / `:not(...)` (balanced parens) outside
-    // attribute brackets.
-    let mut out = String::with_capacity(compound.len());
-    let mut bracket = 0i32;
-    let mut chars = compound.chars().peekable();
+/// Match the left-hand side of a selector right-to-left. `ancestors` is
+/// nearest-parent first; child combinators consume exactly one ancestor,
+/// while descendant combinators may consume any following ancestor.
+fn match_selector_ancestors(
+    doc: &Document,
+    parts: &[(String, Option<char>)],
+    index: usize,
+    ancestors: &[usize],
+    ai: usize,
+) -> bool {
+    if index == 0 {
+        return true;
+    }
+    let combinator = match parts[index].1 {
+        Some(c) => c,
+        None => return false,
+    };
+    let previous = &parts[index - 1].0;
+    match combinator {
+        '>' => {
+            if ai >= ancestors.len() || !compound_matches(doc, ancestors[ai], previous) {
+                return false;
+            }
+            match_selector_ancestors(doc, parts, index - 1, ancestors, ai + 1)
+        }
+        ' ' => {
+            for k in ai..ancestors.len() {
+                if compound_matches(doc, ancestors[k], previous)
+                    && match_selector_ancestors(doc, parts, index - 1, ancestors, k + 1)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// True when a statically matchable CSS selector matches a node. Each
+/// comma-list alternative is validated independently, so an unsupported
+/// alternative cannot suppress a valid alternative in the same rule.
+fn selector_matches(doc: &Document, id: usize, selector: &str, ancestors: &[usize]) -> bool {
+    split_selector_list(selector).into_iter().any(|sel| {
+        let parts = match parse_selector_parts(sel) {
+            Some(parts) => parts,
+            None => return false,
+        };
+        let last = match parts.last() {
+            Some((compound, _)) => compound,
+            None => return false,
+        };
+        if !compound_matches(doc, id, last) {
+            return false;
+        }
+        match_selector_ancestors(doc, &parts, parts.len() - 1, ancestors, 0)
+    })
+}
+
+/// Decode the simple backslash escapes used in CSS identifiers. In
+/// particular, `\\:` is part of a class name, not the start of a pseudo.
+fn css_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '[' => {
-                bracket += 1;
-                out.push(c);
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
             }
-            ']' => {
-                bracket -= 1;
-                out.push(c);
-            }
-            ':' if bracket <= 0 => {
-                while chars.peek() == Some(&':') {
-                    chars.next();
-                }
-                while let Some(&p) = chars.peek() {
-                    if p.is_ascii_alphanumeric() || p == '-' || p == '_' {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if chars.peek() == Some(&'(') {
-                    let mut depth = 0i32;
-                    for p in chars.by_ref() {
-                        if p == '(' {
-                            depth += 1;
-                        } else if p == ')' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => out.push(c),
+        } else {
+            out.push(c);
         }
     }
     out
 }
 
+/// Find the end of a tag/class/id identifier, without treating an escaped
+/// delimiter as a selector delimiter.
+fn identifier_end(compound: &str, mut i: usize) -> usize {
+    let bytes = compound.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'.' | b'#' | b'[' | b':' => break,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Find a closing attribute bracket while respecting quoted values and
+/// backslash escapes.
+fn attribute_close(compound: &str, start: usize) -> Option<usize> {
+    let bytes = compound.as_bytes();
+    let mut i = start + 1;
+    let mut quote = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b']' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// True when one compound selector (no combinators) matches the node.
-/// Supports tag, `*`, `.class`, `#id`, `[attr]`, `[attr=value]` (quoted or
-/// bare value). Tag/class/id/attr-name matching follows CSS-in-HTML rules
-/// (tag case-insensitive; class/id case-sensitive; attr value exact).
+/// Supports tag, `*`, `.class`, `#id`, attribute presence/equality and the
+/// standard attribute list/prefix/suffix/substring operators. Tag matching
+/// is case-insensitive; class/id and attribute values remain case-sensitive.
 fn compound_matches(doc: &Document, id: usize, compound: &str) -> bool {
     let node = &doc.nodes[id];
     let tag = &*node.tag;
@@ -458,12 +604,13 @@ fn compound_matches(doc: &Document, id: usize, compound: &str) -> bool {
             b'.' => {
                 i += 1;
                 let start = i;
-                while i < b.len() && !matches!(b[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
+                i = identifier_end(compound, i);
+                let cls = css_unescape(&compound[start..i]);
+                if cls.is_empty() {
+                    return false;
                 }
-                let cls = &compound[start..i];
                 match doc.attr(id, "class") {
-                    Some(c) if c.split_whitespace().any(|x| x == cls) => {}
+                    Some(c) if c.split_whitespace().any(|x| x == cls.as_str()) => {}
                     _ => return false,
                 }
                 tag_done = true;
@@ -471,44 +618,72 @@ fn compound_matches(doc: &Document, id: usize, compound: &str) -> bool {
             b'#' => {
                 i += 1;
                 let start = i;
-                while i < b.len() && !matches!(b[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
+                i = identifier_end(compound, i);
+                let idv = css_unescape(&compound[start..i]);
+                if idv.is_empty() {
+                    return false;
                 }
-                let idv = &compound[start..i];
                 match doc.attr(id, "id") {
-                    Some(v) if v == idv => {}
+                    Some(v) if v == idv.as_str() => {}
                     _ => return false,
                 }
                 tag_done = true;
             }
             b'[' => {
-                // [attr], [attr=value], [attr="value"], [attr='value']
-                let close = match compound[i..].find(']') {
-                    Some(p) => i + p,
+                let close = match attribute_close(compound, i) {
+                    Some(close) => close,
                     None => return false,
                 };
                 let inner = compound[i + 1..close].trim();
-                match inner.split_once('=') {
-                    Some((name, val)) => {
-                        let name = name.trim().to_ascii_lowercase();
-                        let mut val = val.trim();
-                        if val.len() >= 2
-                            && ((val.starts_with('"') && val.ends_with('"'))
-                                || (val.starts_with('\'') && val.ends_with('\'')))
-                        {
-                            val = &val[1..val.len() - 1];
+                let (name, operator, value) = match inner.find('=') {
+                    Some(eq) => {
+                        let mut name = inner[..eq].trim();
+                        let mut operator = "=";
+                        for (suffix, op) in [
+                            ("~", "~="),
+                            ("|", "|="),
+                            ("^", "^="),
+                            ("$", "$="),
+                            ("*", "*="),
+                        ] {
+                            if let Some(prefix) = name.strip_suffix(suffix) {
+                                name = prefix;
+                                operator = op;
+                                break;
+                            }
                         }
-                        match doc.attr(id, &name) {
-                            Some(v) if v == val => {}
-                            _ => return false,
-                        }
+                        (name, operator, inner[eq + 1..].trim())
                     }
-                    None => {
-                        let name = inner.trim().to_ascii_lowercase();
-                        if doc.attr(id, &name).is_none() {
-                            return false;
-                        }
+                    None => (inner, "", ""),
+                };
+                let name = css_unescape(name).to_ascii_lowercase();
+                let mut value = value.trim();
+                if value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')))
+                {
+                    value = &value[1..value.len() - 1];
+                }
+                let value = css_unescape(value);
+                let actual = doc.attr(id, &name);
+                let matched = match (actual, operator) {
+                    (None, _) => false,
+                    (Some(_), "") => true,
+                    (Some(actual), "=") => actual == value.as_str(),
+                    (Some(actual), "~=") => actual.split_whitespace().any(|x| x == value.as_str()),
+                    (Some(actual), "|=") => {
+                        actual == value.as_str()
+                            || actual
+                                .strip_prefix(value.as_str())
+                                .is_some_and(|rest| rest.starts_with('-'))
                     }
+                    (Some(actual), "^=") => !value.is_empty() && actual.starts_with(value.as_str()),
+                    (Some(actual), "$=") => !value.is_empty() && actual.ends_with(value.as_str()),
+                    (Some(actual), "*=") => !value.is_empty() && actual.contains(value.as_str()),
+                    _ => false,
+                };
+                if !matched {
+                    return false;
                 }
                 i = close + 1;
                 tag_done = true;
@@ -522,10 +697,8 @@ fn compound_matches(doc: &Document, id: usize, compound: &str) -> bool {
                     return false;
                 }
                 let start = i;
-                while i < b.len() && !matches!(b[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
-                }
-                let tg = compound[start..i].to_ascii_lowercase();
+                i = identifier_end(compound, i);
+                let tg = css_unescape(&compound[start..i]).to_ascii_lowercase();
                 if tg != tag {
                     return false;
                 }

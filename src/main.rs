@@ -352,7 +352,11 @@ fn parse_cli() -> Result<Cli, String> {
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
             "--serve-allow-private" | "--serve-allow-linklocal" => cli.serve_allow_private = true,
-            "--jar" => cli.params.jar = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--jar" => {
+                let name = take_val(&mut i, &inline_val, &flag)?;
+                fetch::validate_jar_name(&name).map_err(|e| format!("bad --jar: {}", e))?;
+                cli.params.jar = Some(name);
+            }
             "--filter" => cli
                 .params
                 .filters
@@ -531,6 +535,41 @@ fn print_error(params: &FetchParams, e: &str) {
     }
 }
 
+/// Recognize a syntactically complete HTML tag at `start`. In particular,
+/// `< b` is text, while `<p>` and `</p>` are tags. Quotes are skipped so a
+/// `>` inside an attribute does not end the tag early.
+fn html_tag_at(bytes: &[u8], start: usize) -> bool {
+    let mut i = start + 1;
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'/' {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+        i += 1;
+    }
+    if i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        return false;
+    }
+    let mut quote = None;
+    while i < bytes.len() {
+        match quote {
+            Some(q) if bytes[i] == q => quote = None,
+            Some(_) => {}
+            None if matches!(bytes[i], b'\"' | b'\'') => quote = Some(bytes[i]),
+            None if bytes[i] == b'>' => return true,
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn looks_like_html(source: &str) -> bool {
     let sample: String = source
         .chars()
@@ -544,16 +583,20 @@ pub(crate) fn looks_like_html(source: &str) -> bool {
     {
         return true;
     }
-    let b = sample.as_bytes();
+    // Scan the complete source, not just the first 8 KiB: a fragment may
+    // begin with a very large <style> element. A tag at the start identifies
+    // a small fragment; elsewhere, require a second tag to avoid turning
+    // ordinary prose containing a single angle-bracketed word into HTML.
+    let b = source.as_bytes();
+    let leading = source.len() - source.trim_start().len();
     let mut tags = 0usize;
     let mut i = 0usize;
     while i + 1 < b.len() {
-        if b[i] == b'<' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'/' || b[i + 1] == b'!')
-        {
-            tags += 1;
-            if tags >= 3 {
+        if b[i] == b'<' && html_tag_at(b, i) {
+            if i == leading || tags >= 1 {
                 return true;
             }
+            tags += 1;
         }
         i += 1;
     }
@@ -1141,6 +1184,24 @@ fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
     out
 }
 
+pub(crate) fn sensitive_submission_values(
+    page: &Page,
+    fills: &HashMap<String, String>,
+) -> Vec<String> {
+    page.controls
+        .iter()
+        .filter(|control| control_value_is_masked(control))
+        .filter_map(|control| {
+            let value = fills.get(&control.id).unwrap_or(&control.value);
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.clone())
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn build_form_submission(
     page: &Page,
     page_url: &str,
@@ -1304,6 +1365,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     }
     let agent = fetch::make_agent(params.timeout);
     let mut notes: Vec<String> = Vec::new();
+    let mut secrets: Vec<String> = Vec::new();
     let mut working_url = params.url.clone();
     let mut request = Request::get();
 
@@ -1311,6 +1373,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
         let (res1, page1) = fetch_page(&agent, &params.url, params, &Request::get())?;
         if let Some(submit_id) = &params.submit {
             let fills: HashMap<String, String> = params.fills.iter().cloned().collect();
+            secrets = sensitive_submission_values(&page1, &fills);
             let (url2, req2) = build_form_submission(&page1, &res1.final_url, submit_id, &fills)?;
             notes.push(format!("submitted {} -> {}", submit_id, url2));
             working_url = url2;
@@ -1333,7 +1396,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     }
 
     let (res, page) = fetch_page(&agent, &working_url, params, &request)?;
-    render_output(params, &res, &page, &notes)
+    render_output_with_secrets(params, &res, &page, &notes, &secrets)
 }
 
 /// Remove "[L#]" link markers (and one preceding space) from text.
@@ -1616,7 +1679,97 @@ fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
     }
 }
 
+pub(crate) fn control_value_is_masked(control: &extract::Control) -> bool {
+    matches!(control.kind.as_str(), "hidden" | "password")
+}
+
+pub(crate) fn redact_sensitive_text(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.is_empty() || secret == "[hidden]" {
+            continue;
+        }
+        // Forms use '+' for spaces, while URLs commonly use %20. Include
+        // both encodings, plus the literal value for interaction notes.
+        let mut needles = vec![
+            secret.clone(),
+            pct_encode(secret, true),
+            pct_encode(secret, false),
+        ];
+        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        needles.dedup();
+        for needle in needles {
+            out = out.replace(&needle, "[hidden]");
+        }
+    }
+    out
+}
+
+/// Render with sensitive form values removed from display data only. The
+/// caller's page and result are deliberately left intact for submissions,
+/// relative-link resolution, and subsequent requests.
+pub(crate) fn render_output_with_secrets(
+    params: &FetchParams,
+    res: &FetchResult,
+    page: &Page,
+    notes: &[String],
+    extra_secrets: &[String],
+) -> Result<String, String> {
+    let mut secrets = extra_secrets.to_vec();
+    for control in &page.controls {
+        if !control_value_is_masked(control) {
+            continue;
+        }
+        let value = params
+            .fills
+            .iter()
+            .find(|(id, _)| id == &control.id)
+            .map(|(_, value)| value)
+            .unwrap_or(&control.value);
+        if !value.is_empty() {
+            secrets.push(value.clone());
+        }
+    }
+    secrets.retain(|secret| !secret.is_empty());
+
+    let mut display_params = params.clone();
+    let mut display_res = res.clone();
+    let mut display_page = page.clone();
+    display_params.url = redact_sensitive_text(&display_params.url, &secrets);
+    display_res.requested_url = redact_sensitive_text(&display_res.requested_url, &secrets);
+    display_res.final_url = redact_sensitive_text(&display_res.final_url, &secrets);
+    let display_notes: Vec<String> = notes
+        .iter()
+        .map(|note| redact_sensitive_text(note, &secrets))
+        .collect();
+    for control in &mut display_page.controls {
+        if control_value_is_masked(control) {
+            control.value = "[hidden]".to_string();
+        }
+        if let Some(action) = &mut control.action {
+            *action = redact_sensitive_text(action, &secrets);
+        }
+    }
+    let rendered =
+        render_output_inner(&display_params, &display_res, &display_page, &display_notes)
+            .map_err(|e| redact_sensitive_text(&e, &secrets))?;
+    // Extraction can reflect a submitted value into ordinary page text (or
+    // into a link/table/JSON field), not just into a control value. Redact
+    // the completed display as a final boundary while leaving `page` and
+    // `res` untouched for subsequent submissions and navigation.
+    Ok(redact_sensitive_text(&rendered, &secrets))
+}
+
 pub(crate) fn render_output(
+    params: &FetchParams,
+    res: &FetchResult,
+    page: &Page,
+    notes: &[String],
+) -> Result<String, String> {
+    render_output_with_secrets(params, res, page, notes, &[])
+}
+
+fn render_output_inner(
     params: &FetchParams,
     res: &FetchResult,
     page: &Page,
@@ -1953,7 +2106,7 @@ pub(crate) fn render_output(
                     let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
                     // Hidden control values (e.g. CSRF tokens) stay in the
                     // Page for submission building but are never printed.
-                    let shown_value = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
+                    let shown_value = if control_value_is_masked(c) { "[hidden]" } else { c.value.as_str() };
                     let base = format!(
                         "{{\"id\":{},\"kind\":{},\"name\":{},\"label\":{},\"value\":{},\"checked\":{},\"options\":[{}],\"method\":{},\"action\":{},\"form\":{}}}",
                         json_str(&c.id),
@@ -2131,7 +2284,7 @@ pub(crate) fn render_output(
                     .iter()
                     .map(|c| {
                         let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
-                        let shown = if c.kind == "hidden" {
+                        let shown = if control_value_is_masked(c) {
                             "[hidden]"
                         } else {
                             c.value.as_str()
@@ -3561,6 +3714,32 @@ mod tests {
     }
 
     #[test]
+    fn html_detection_handles_fragments_and_style_prefix() {
+        assert!(looks_like_html("<p>Hello</p>"));
+        assert!(looks_like_html("<span>Hello</span>"));
+        let style_prefixed = format!("<style>{}</style><p>Hello</p>", "x".repeat(20_000));
+        assert!(looks_like_html(&style_prefixed));
+        assert!(!looks_like_html("a < b"));
+    }
+
+    #[test]
+    fn paste_markdown_small_fragment_is_extracted() {
+        let params = FetchParams {
+            format: "md".into(),
+            ..Default::default()
+        };
+        let (_, page) = source_page(
+            "<p>Hello <strong>world</strong></p>",
+            "https://local.invalid/",
+            &params,
+            "paste",
+        );
+        assert!(page.markdown.contains("Hello"), "md={}", page.markdown);
+        assert!(page.markdown.contains("world"), "md={}", page.markdown);
+        assert!(!page.markdown.contains("<p>"), "md={}", page.markdown);
+    }
+
+    #[test]
     fn paste_markdown_source_page() {
         let params = FetchParams::default();
         let (res, page) = source_page(
@@ -3832,6 +4011,27 @@ mod tests5 {
     }
 
     #[test]
+    fn password_values_are_masked_but_submission_keeps_them() {
+        let html = "<form action='/login' method='post'><input type='password' name='pw' value='s3cr3t'><input type='submit' value='Log in'></form>";
+        let params = FetchParams {
+            format: "json".into(),
+            full_json: true,
+            ..Default::default()
+        };
+        let (mut res, page) = source_page(html, "https://ex.com/", &params, "https://ex.com/");
+        res.final_url = "https://ex.com/login?pw=s3cr3t".to_string();
+        let notes = vec!["submitted C2 -> https://ex.com/login?pw=s3cr3t".to_string()];
+        let out = render_output(&params, &res, &page, &notes).unwrap();
+        assert!(!out.contains("s3cr3t"), "password leaked: {}", out);
+        assert!(out.contains("[hidden]"), "missing mask: {}", out);
+
+        let fills = HashMap::new();
+        let (_, request) = build_form_submission(&page, "https://ex.com/", "C2", &fills).unwrap();
+        let body = String::from_utf8(request.body.unwrap()).unwrap();
+        assert!(body.contains("pw=s3cr3t"), "submission changed: {}", body);
+    }
+
+    #[test]
     fn est_tokens_calibration_shape() {
         assert_eq!(est_tokens(""), 0);
         let ascii = est_tokens("hello world this is a plain english sentence for testing");
@@ -4038,6 +4238,28 @@ mod tests10 {
         let doc = crate::html::parse("<p>a\0b\0c</p>");
         assert_eq!(doc.subtree_text(0, 8), "abc");
     }
+
+    #[test]
+    fn svg_titles_are_not_document_titles() {
+        let doc = crate::html::parse(
+            "<html><body><svg><title>Icon label</title></svg><title>Actual page title</title><p>Body</p></body></html>",
+        );
+        assert_eq!(doc.title, "Actual page title");
+    }
+
+    #[test]
+    fn html_comment_abrupt_closes_do_not_hide_following_text() {
+        for comment in ["<!-->", "<!--->", "<!-- x --!>"] {
+            let doc = crate::html::parse(&format!("<body>{}<p>visible</p></body>", comment));
+            assert!(
+                doc.subtree_text(0, 20).contains("visible"),
+                "comment {} swallowed following text: {:?}",
+                comment,
+                doc.subtree_text(0, 20)
+            );
+        }
+    }
+
     #[test]
     fn serve_error_codes() {
         assert_eq!(serve_error_code("invalid URL: x"), 400);
@@ -4424,6 +4646,20 @@ mod stage1_security {
     }
 
     #[test]
+    fn serve_invalid_jar_names_rejected() {
+        let base = FetchParams::default();
+        for name in ["my work", "a@b.com", "../x"] {
+            let mut q = HashMap::new();
+            q.insert("jar".to_string(), name.to_string());
+            assert!(
+                params_from_query(&base, &q).is_err(),
+                "invalid jar {:?} must be rejected",
+                name
+            );
+        }
+    }
+
+    #[test]
     fn serve_fill_normal_value_allowed() {
         // A normal (non-@) fill value is still accepted.
         let base = FetchParams::default();
@@ -4458,10 +4694,13 @@ mod serve_live_tests {
     /// template is replaced with the actual bound port (as a Host header
     /// would need). `half_close` shuts down the write side after sending
     /// (for short-body tests).
-    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+    fn serve_roundtrip_raw<F>(make_raw: F, token: &str, half_close: bool) -> String
+    where
+        F: FnOnce(u16) -> Vec<u8>,
+    {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let raw = template.replace("{PORT}", &port.to_string());
+        let raw = make_raw(port);
         let params = FetchParams {
             serve_token: Some(token.to_string()),
             block_non_public: true,
@@ -4473,7 +4712,7 @@ mod serve_live_tests {
             handle_client(stream, params, &host, port);
         });
         let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.write_all(raw.as_bytes()).unwrap();
+        client.write_all(&raw).unwrap();
         if half_close {
             let _ = client.shutdown(std::net::Shutdown::Write);
         }
@@ -4481,6 +4720,15 @@ mod serve_live_tests {
         let _ = client.read_to_string(&mut resp);
         let _ = server.join();
         resp
+    }
+
+    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+        let template = template.to_string();
+        serve_roundtrip_raw(
+            move |port| template.replace("{PORT}", &port.to_string()).into_bytes(),
+            token,
+            half_close,
+        )
     }
 
     fn health_req(extra_headers: &str) -> String {
@@ -4619,6 +4867,139 @@ mod serve_live_tests {
         assert!(r.starts_with("HTTP/1.1 400"), "forged key: {r:.120}");
         assert!(r.contains("missing url"), "resp: {r:.160}");
         assert!(!r.contains("127.0.0.1:9"), "forged target leaked: {r:.160}");
+    }
+
+    #[test]
+    fn serve_rejects_malformed_headers_and_transfer_encodings() {
+        let tok = "tok123";
+        let invalid_utf8 = serve_roundtrip_raw(
+            |port| {
+                let mut raw = format!(
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bad: ",
+                    port
+                )
+                .into_bytes();
+                raw.push(0xff);
+                raw.extend_from_slice(b"\r\n\r\n");
+                raw
+            },
+            tok,
+            false,
+        );
+        assert!(
+            invalid_utf8.starts_with("HTTP/1.1 400"),
+            "invalid UTF-8 header: {invalid_utf8:.100}"
+        );
+
+        // The request line is a separate UTF-8 boundary from the headers.
+        // A lossy decode here could turn the invalid target into a routable
+        // request instead of rejecting the malformed HTTP request.
+        let invalid_request_line = serve_roundtrip_raw(
+            |port| {
+                let mut raw = b"GET /health".to_vec();
+                raw.push(0xff);
+                raw.extend_from_slice(
+                    format!(
+                        " HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+                        port, tok
+                    )
+                    .as_bytes(),
+                );
+                raw
+            },
+            tok,
+            false,
+        );
+        assert!(
+            invalid_request_line.starts_with("HTTP/1.1 400"),
+            "invalid UTF-8 request line: {invalid_request_line:.100}"
+        );
+
+        let malformed = serve_roundtrip(&health_req("NotAHeader\r\n"), tok, false);
+        assert!(
+            malformed.starts_with("HTTP/1.1 400"),
+            "header without colon: {malformed:.100}"
+        );
+
+        let non_chunked = serve_roundtrip(&health_req("Transfer-Encoding: gzip\r\n"), tok, false);
+        assert!(
+            non_chunked.starts_with("HTTP/1.1 501"),
+            "non-identity transfer encoding: {non_chunked:.100}"
+        );
+
+        let duplicate_host = serve_roundtrip(
+            &health_req(&format!(
+                "Host: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\n"
+            )),
+            tok,
+            false,
+        );
+        assert!(
+            duplicate_host.starts_with("HTTP/1.1 400"),
+            "duplicate Host: {duplicate_host:.100}"
+        );
+    }
+
+    #[test]
+    fn serve_rejects_invalid_crawl_numbers() {
+        let tok = "tok123";
+        for parameter in ["depth=nope", "max_pages=nope"] {
+            let request = format!(
+                "GET /crawl?url=http%3A%2F%2F127.0.0.1%3A9%2F&{} HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\n\r\n",
+                parameter
+            );
+            let response = serve_roundtrip(&request, tok, false);
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "{} must be rejected: {response:.120}",
+                parameter
+            );
+        }
+    }
+
+    #[test]
+    fn serve_header_deadline_is_total_not_per_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let params = FetchParams {
+            serve_token: Some("tok123".to_string()),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, params, "127.0.0.1", port);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = client.try_clone().unwrap();
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            client
+                .write_all(
+                    format!(
+                        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok123\r\nX-Slow: ",
+                        port
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        let _ = reader.read_to_string(&mut response);
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "header drip should hit a total deadline, got: {:?}",
+            response
+        );
+        let _ = writer.join();
+        let _ = server.join();
     }
 
     #[test]

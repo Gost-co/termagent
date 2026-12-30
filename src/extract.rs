@@ -317,8 +317,31 @@ impl Renderer<'_> {
         cur.clear();
     }
 
+    /// Emit all remaining text without recursive renderer frames. The depth
+    /// guard remains a stack-safety bound; it must not discard the document's
+    /// deepest content.
+    fn flatten_text(&self, id: usize, cur: &mut String) {
+        let mut stack = vec![id];
+        let mut guard = 0usize;
+        while let Some(nid) = stack.pop() {
+            let node = &self.doc.nodes[nid];
+            if &*node.tag == "#text" {
+                Self::push_text(cur, &node.text);
+            } else if !self.skip(nid) {
+                for &c in node.children.iter().rev() {
+                    stack.push(c);
+                }
+            }
+            guard += 1;
+            if guard > 200_000 {
+                break;
+            }
+        }
+    }
+
     fn render_inline(&mut self, id: usize, cur: &mut String, depth: usize) {
         if depth > 200 {
+            self.flatten_text(id, cur);
             return;
         }
         let node = &self.doc.nodes[id];
@@ -424,24 +447,7 @@ impl Renderer<'_> {
 
     fn render(&mut self, id: usize, out: &mut Vec<String>, cur: &mut String, depth: usize) {
         if depth > 200 {
-            // Pathologically deep nesting: flatten the remaining text
-            // iteratively instead of dropping it (recursion guard).
-            let mut stack: Vec<usize> = vec![id];
-            let mut guard = 0usize;
-            while let Some(nid) = stack.pop() {
-                let node = &self.doc.nodes[nid];
-                if &*node.tag == "#text" {
-                    Self::push_text(cur, &node.text);
-                } else if !self.skip(nid) {
-                    for &c in node.children.iter().rev() {
-                        stack.push(c);
-                    }
-                }
-                guard += 1;
-                if guard > 200_000 {
-                    break;
-                }
-            }
+            self.flatten_text(id, cur);
             return;
         }
         let node = &self.doc.nodes[id];
@@ -566,12 +572,12 @@ impl Renderer<'_> {
     }
 
     fn render_list(&mut self, id: usize, out: &mut Vec<String>, depth: usize, indent: usize) {
-        // Recursion guard: deeply nested lists (ul>ul>ul...) would otherwise
-        // recurse unboundedly (render_list <-> render_list_item mutual
-        // recursion has no iterative flatten). Cap at the same budget the
-        // block renderer uses; deeper items are dropped, matching the
-        // flatten-at-depth behaviour of `render`.
+        // Keep the recursion budget, but flatten the remaining subtree so
+        // deeply nested list items do not lose their inner text.
         if depth > 200 {
+            let mut cur = String::new();
+            self.flatten_text(id, &mut cur);
+            Self::flush(&mut cur, out);
             return;
         }
         let ordered = &*self.doc.nodes[id].tag == "ol";
@@ -3386,6 +3392,122 @@ mod integration_tests {
         );
     }
 
+    fn render_styled_for_css_test(style: &str, body: &str) -> String {
+        let source = format!(
+            "<html><head><style>{}</style></head><body><main>{}</main></body></html>",
+            style, body
+        );
+        let doc = html::parse(&source);
+        extract(&doc, "https://ex.com/", &ExtractOpts::default()).markdown
+    }
+
+    #[test]
+    fn hidden_style_rules_do_not_broaden_selectors() {
+        for (style, body, visible) in [
+            (
+                "a::after{display:none}",
+                "<a href='/x'>link text</a>",
+                "link text",
+            ),
+            (
+                "a:hover{display:none}",
+                "<a href='/x'>link text</a>",
+                "link text",
+            ),
+            (
+                "p:nth-child(5){display:none}",
+                "<p>paragraph one</p><p>paragraph two</p>",
+                "paragraph one",
+            ),
+            (
+                ".menu:not(.open){display:none}",
+                "<div class='menu open'>menu open text</div>",
+                "menu open text",
+            ),
+            (
+                ".clearfix::after{display:none}",
+                "<div class='clearfix'>clearfix text</div>",
+                "clearfix text",
+            ),
+            (
+                "a:hover::after{display:none}",
+                "<a href='/x'>link text</a>",
+                "link text",
+            ),
+            (
+                ".tab-panel:not(:first-child){display:none}",
+                "<div class='tab-panel'>tab text</div>",
+                "tab text",
+            ),
+            (
+                "p:nth-child(2n+1){display:none}",
+                "<p>odd paragraph</p>",
+                "odd paragraph",
+            ),
+        ] {
+            let md = render_styled_for_css_test(style, body);
+            assert!(
+                md.contains(visible),
+                "{} must remain visible; md: {}",
+                style,
+                md
+            );
+        }
+
+        let md = render_styled_for_css_test(
+            "p + p{display:none} p ~ p{visibility:hidden}",
+            "<p>sibling one</p><p>sibling two</p>",
+        );
+        assert!(md.contains("sibling one"), "md: {}", md);
+        assert!(md.contains("sibling two"), "md: {}", md);
+
+        let md = render_styled_for_css_test(
+            "a:hover, .gone{display:none}",
+            "<a href='/x'>comma link</a><p class='gone'>comma hidden</p>",
+        );
+        assert!(md.contains("comma link"), "md: {}", md);
+        assert!(!md.contains("comma hidden"), "md: {}", md);
+    }
+
+    #[test]
+    fn hidden_style_rules_parse_attributes_and_escaped_colons() {
+        let md = render_styled_for_css_test(
+            "[class~=x]{display:none}",
+            "<p class='foo x'>attribute secret</p><p>attribute visible</p>",
+        );
+        assert!(!md.contains("attribute secret"), "md: {}", md);
+        assert!(md.contains("attribute visible"), "md: {}", md);
+
+        let md = render_styled_for_css_test(
+            ".sm\\:hidden{display:none}",
+            "<p class='sm:hidden'>escaped secret</p><p>escaped visible</p>",
+        );
+        assert!(!md.contains("escaped secret"), "md: {}", md);
+        assert!(md.contains("escaped visible"), "md: {}", md);
+    }
+
+    #[test]
+    fn hidden_style_rules_still_hide_unconditional_content() {
+        let md = render_styled_for_css_test(
+            ".display{display:none} .visibility{visibility:hidden} .opacity{opacity:0} .offscreen{left:-9999px}",
+            "<p>still visible</p><p class='display'>display secret</p><p class='visibility'>visibility secret</p><p class='opacity'>opacity secret</p><p class='offscreen'>offscreen secret</p>",
+        );
+        assert!(md.contains("still visible"), "md: {}", md);
+        for banned in [
+            "display secret",
+            "visibility secret",
+            "opacity secret",
+            "offscreen secret",
+        ] {
+            assert!(
+                !md.contains(banned),
+                "{} must be hidden; md: {}",
+                banned,
+                md
+            );
+        }
+    }
+
     #[test]
     fn nested_only_list_item_keeps_children() {
         let doc = html::parse(
@@ -3536,6 +3658,38 @@ mod tests2 {
         let doc = crate::html::parse(&xml);
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(page.markdown.contains("deep text"), "md={}", page.markdown);
+    }
+
+    #[test]
+    fn deep_nested_tables_keep_inner_text() {
+        let html = format!(
+            "<body><article>{}deep table text{}</article></body>",
+            "<table><tr><td>".repeat(70),
+            "</td></tr></table>".repeat(70)
+        );
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("deep table text"),
+            "md={}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn deep_nested_lists_keep_inner_text() {
+        let html = format!(
+            "<body><article>{}deep list text{}</article></body>",
+            "<ul><li>".repeat(200),
+            "</li></ul>".repeat(200)
+        );
+        let doc = crate::html::parse(&html);
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("deep list text"),
+            "md={}",
+            page.markdown
+        );
     }
 }
 

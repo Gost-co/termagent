@@ -175,6 +175,25 @@ fn auto_closes(open: &str, new_tag: &str) -> bool {
 const MAX_DEPTH: usize = 512;
 const MAX_NODES: usize = 2_000_000;
 
+/// Return the length of the comment close, relative to the bytes after
+/// `<!--`. HTML treats `<!-->` and `<!--->` as abrupt empty comments, and
+/// `--!>` as a parse-error comment close just like `-->`.
+fn comment_close_len(after_open: &str) -> Option<usize> {
+    if after_open.starts_with('>') {
+        return Some(1);
+    }
+    if after_open.starts_with("->") {
+        return Some(2);
+    }
+    let normal = after_open.find("-->").map(|p| p + 3);
+    let bang = after_open.find("--!>").map(|p| p + 4);
+    match (normal, bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 pub fn parse(html: &str) -> Document {
     // NUL bytes (binary garbage in pasted input) are not text; drop them
     // rather than emitting thousands of junk tokens downstream.
@@ -211,8 +230,8 @@ pub fn parse(html: &str) -> Document {
             // ---- comments, doctype, CDATA, processing instructions
             if next == b'!' {
                 if html[i..].starts_with("<!--") {
-                    match html[i + 4..].find("-->") {
-                        Some(p) => i += 4 + p + 3,
+                    match comment_close_len(&html[i + 4..]) {
+                        Some(p) => i += 4 + p,
                         None => break,
                     }
                 } else if html[i..].starts_with("<![CDATA[") {
@@ -478,7 +497,23 @@ pub fn parse(html: &str) -> Document {
         i = j;
     }
 
-    if let Some(t) = doc.find_first("title") {
+    // An SVG <title> labels the graphic; it is not the HTML document's
+    // title. Walk in document order and ignore titles below an <svg>
+    // ancestor, while retaining the first ordinary HTML title.
+    let mut title = None;
+    let mut stack = vec![(0usize, false)];
+    while let Some((id, inside_svg)) = stack.pop() {
+        let node = &doc.nodes[id];
+        let tag = &*node.tag;
+        if tag == "title" && !inside_svg && title.is_none() {
+            title = Some(id);
+        }
+        let child_inside_svg = inside_svg || tag == "svg";
+        for &c in node.children.iter().rev() {
+            stack.push((c, child_inside_svg));
+        }
+    }
+    if let Some(t) = title {
         doc.title = crate::util::collapse_ws(&doc.subtree_text(t, 8));
     }
     doc
