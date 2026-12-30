@@ -20,7 +20,7 @@ extracted through the same pipeline with no fetch at all.
 
 There is **no Chromium, no WebKit, no Servo, no JavaScript engine, and no
 headless-browser automation** anywhere in this project. The only borrowed
-open-source component is [`ureq`](https://github.com/alemaire002/ureq) (+ its
+open-source component is [`ureq`](https://github.com/algesten/ureq) (+ its
 rustls TLS stack) used purely as an HTTP/TLS *transport* — the modem, not the
 browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
@@ -29,31 +29,6 @@ fast.
 > Binary name: `termagent` · Version: 1.11.0 · JSON schema: `1` · License: MIT
 
 ---
-
-## Why Rust, not Blood?
-
-You asked: *"Blood is said to be faster than Rust — if that's right, build it
-in Blood; if it's wrong, build it in Rust."* The evidence says the claim is
-only partly right, and wrong where it matters most for a browser:
-
-| | Blood | Rust | Winner |
-|---|---|---|---|
-| Runtime peak (same game, M2 Pro) | 14,311 uncapped FPS | 20,719 uncapped FPS | **Rust (+45%)** |
-| Simulation steps/sec | 1,232,843 | 1,253,005 | Rust |
-| Fresh release build | 7.67 s | 15.21 s | Blood (2×) |
-| Incremental release rebuild | 1.48 s | 10.53 s | Blood (7×) |
-| TLS / cryptography | **unaudited — "do not use in production"** | mature (rustls/WebPKI) | Rust |
-| Maturity | early pre-alpha, no compatibility before 1.0 | stable ecosystem | Rust |
-
-Sources: <https://cellcog.ai/blog/is-blood-faster-than-rust/> ·
-<https://github.com/anomalyco/blood>
-
-Blood currently wins on *compile/check speed*, Rust on *runtime speed*, and —
-decisively for software that parses hostile network input and terminates TLS —
-Blood's own documentation warns its TLS/crypto are unaudited. So TermAgent is
-written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
-`opt-level=3`. For parity with Blood's default AVX2, build with
-`RUSTFLAGS="-C target-cpu=native"` (see Install).
 
 ## Measured results (this repo, Dec 2026, sandbox VM)
 
@@ -66,7 +41,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~0.5 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.5 MB** (3,548,560 bytes, stripped).
+the bottleneck. The release binary is **3.6 MB** (3,595,760 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -82,7 +57,7 @@ free extractor but emits plain text with **no links and no structure** (that
 link-stripping is its main saving), takes ~420 ms on the Wikipedia page, and
 needs a ~120 MB Python install. TermAgent MIN+`--no-links` lands within 15%
 of Trafilatura's token count while keeping headings/tables, and does the
-extraction in tens of ms inside a 3.6 MB binary. With links enabled (MIN
+extraction in tens of ms inside a 3.6 MB (3,595,760-byte) binary. With links enabled (MIN
 default), link URLs are prefix-compressed (`lb`) and refs stay clickable.
 Full rendering engines (Servo, Ladybird, Blink…) additionally cost 100 MB–GB
 binaries and GBs of RAM to produce *pixels* an agent cannot read at all.
@@ -98,7 +73,7 @@ in `Cargo.lock` are pinned to build on older-from-2024 toolchains).
 git clone https://github.com/Gost-co/termagent.git
 cd termagent
 cargo build --release            # ~1–2 min first time (TLS stack), seconds after
-cp target/release/termagent ~/bin/   # or use the prebuilt ./termagent (Linux x86-64)
+cp target/release/termagent ~/bin/
 ```
 
 Maximum speed on the machine that will run it:
@@ -111,9 +86,9 @@ Prebuilt binaries are attached to [GitHub Releases](../../releases) cut
 from version tags — no Rust toolchain needed: Linux x86-64 (glibc binary,
 plus a **static musl** tarball the installer prefers), macOS arm64, and a
 `SHA256SUMS` file covering every asset. CI also uploads a Linux binary
-artifact on every push/PR. A prebuilt Linux x86-64 binary is committed at
-the repo root (`./termagent`). One-line install (verifies the checksum
-when `SHA256SUMS` is present): `curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh`
+artifact on every push/PR. One-line install (verifies the checksum and
+refuses installation if `SHA256SUMS` or the asset entry is missing):
+`curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh`
 — or run `./install.sh` from a clone — installs into `~/.local/bin`.
 
 No other runtime dependencies. JavaScript is never executed, so there is no
@@ -308,7 +283,7 @@ Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 ## Unreleased changes (Phase 2 hardening)
 
 Security/correctness pass over the fetch, budget, extraction, serve, and
-REPL paths (138 tests green at the time; 149 after Phase 3 — see below):
+REPL paths (138 tests green at the time; 170 after the current audit — see below):
 
 - **SSRF guard**: full non-public range table (CGNAT, documentation,
   benchmarking, Teredo, 6to4/NAT64/v4-mapped embedded-address checks,
@@ -345,7 +320,7 @@ REPL paths (138 tests green at the time; 149 after Phase 3 — see below):
 ## Unreleased changes (Phase 3 audit)
 
 Follow-up audit of the serve HTTP layer, fetch redirects, CSS hiding, and
-resource bounds (149 tests green):
+resource bounds (170 tests green):
 
 - **Serve token casing (security fix)**: request headers are split on the
   first `:` and only the header NAME is lowercased — token values keep
@@ -369,8 +344,8 @@ resource bounds (149 tests green):
   unterminated comments no longer corrupt rule parsing.
 - **PDF**: a document-wide 128 MiB cumulative inflation budget bounds
   total decoded bytes across all streams (per-stream caps unchanged).
-- The committed `./termagent` binary was removed from the repo root
-  (gitignored), and the code was modularized without behaviour change:
+- Prebuilt binaries are not committed to the repository, and the code was
+  modularized without behaviour change:
   `src/serve.rs`, `src/repl.rs`, `src/css.rs`.
 
 ## v1.11.0 changes
@@ -512,7 +487,7 @@ errors always use readable `{"schema":1,"error":…}`.
 | Full engines (Blink/WebKit/Gecko; experimental Servo, Ladybird/LibWeb) | Complete rendering + JS | 100 MB–GB binaries, GBs of RAM (Servo: ~175 MB stripped binary in a cited headless setup; Ladybird: ~2.8 GB across ~25 processes for five tabs in cited tests) |
 | Classic terminal browsers (Lynx, w3m, ELinks, Links, Chawan) | Human-oriented text browsing / dump modes | No agent protocol: no token budgets, stable refs, diffs, or JSON API |
 | Remote/embedded-browser TUIs (Browsh, Brow6el) | Real Firefox/Chromium rendering in a terminal | A full browser process per page; pixels and screenshots, not tokens |
-| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **3.6 MB binary, ms-scale extraction, no JS by design** |
+| **TermAgent** | Agent-native extraction: budgets, sections, refs, diffs, crawl, search, sourcing, API | **3.6 MB (3,595,760 bytes, stripped) binary, ms-scale extraction, no JS by design** |
 
 TermAgent deliberately does *not* render the visual web. It extracts the
 *readable* web — the static substance agents actually consume — orders of
@@ -574,7 +549,10 @@ and megabytes finding out.
 ## Project layout (all original code except the noted transport)
 
 ```
-src/main.rs     CLI, REPL, search/source pipeline, crawler, bench, local API server, JSON assembly
+src/main.rs     CLI, fetch/paste orchestration, search/source pipeline, crawler, bench, JSON assembly
+src/serve.rs    local HTTP API server, request validation, and response framing
+src/repl.rs     scripted interactive REPL and capped input handling
+src/css.rs      CSS hiding-rule parsing and conservative selector evaluation
 src/html.rs     HTML tokenizer + tree builder (arena, single pass, auto-close rules)
 src/extract.rs  main-content scoring, markdown reduction, control extraction,
                 chunking, LCS diff, in-page search
@@ -592,7 +570,7 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 149 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 170 tests (169 unit + 1 loopback REPL integration): URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, SSRF range/aton/DNS-pinning rules, cookie
                   # Domain/host-only/Max-Age rules, stacked Content-Encoding
@@ -605,7 +583,8 @@ cargo test        # 149 tests: URL resolution (incl. query-only/userinfo),
                   # min wire format, TSV conversion, dominant link prefix, search parsing,
                   # source budget allocation/windowing, PDF extraction,
                   # embedded-state mining, multipart bodies, calibrated estimator,
-                  # serve auth/Host/Origin/@fill rules, REPL capped line reads
+                  # serve auth/Host/Origin/@fill rules, REPL capped line reads and
+                  # loopback post-submit password redaction
 ```
 
 ## License
