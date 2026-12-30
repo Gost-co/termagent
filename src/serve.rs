@@ -385,6 +385,11 @@ fn ndjson_body(lines: &[String]) -> String {
 }
 
 const MAX_HTTP_BODY: usize = 1_000_000;
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(test)]
+const HEADER_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(not(test))]
+const HEADER_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Constant-time byte equality for token comparison: no early exit on
 /// the first mismatching byte (length difference is folded into the
@@ -518,6 +523,19 @@ pub(crate) fn origin_ok(origin: &str, host_header: &str) -> bool {
 /// the end of the header block. An overlong line yields the sentinel
 /// "\u{1}TOO-LONG" so callers can answer 400 instead of buffering unbounded
 /// attacker input.
+fn arm_header_read(
+    stream: &TcpStream,
+    reader: &BufReader<TcpStream>,
+    deadline: std::time::Instant,
+) -> bool {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    stream.set_read_timeout(Some(remaining)).is_ok()
+        && reader.get_ref().set_read_timeout(Some(remaining)).is_ok()
+}
+
 fn read_line_capped(
     reader: &mut BufReader<TcpStream>,
     cap: u64,
@@ -542,12 +560,24 @@ pub(crate) fn handle_client(
     bound_host: &str,
     bound_port: u16,
 ) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
+    let header_deadline = std::time::Instant::now() + HEADER_READ_DEADLINE;
+    if !arm_header_read(&stream, &reader, header_deadline) {
+        let _ = stream.write_all(
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":\"header read deadline exceeded\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
     let request_line = match read_line_capped(&mut reader, 8192) {
         Ok(Some(s)) => s,
         Ok(None) => return,
@@ -585,6 +615,17 @@ pub(crate) fn handle_client(
     let mut duplicate_host = false;
     let mut origin_hdr = String::new();
     loop {
+        if !arm_header_read(&stream, &reader, header_deadline) {
+            let _ = stream.write_all(
+                http_response(
+                    400,
+                    "application/json",
+                    "{\"error\":\"header read deadline exceeded\"}",
+                )
+                .as_bytes(),
+            );
+            return;
+        }
         match read_line_capped(&mut reader, 8192) {
             Ok(None) => {
                 let _ = stream.write_all(
@@ -667,6 +708,10 @@ pub(crate) fn handle_client(
             }
         }
     }
+    // Header time is over; body reads receive a fresh I/O timeout rather
+    // than inheriting the (possibly nearly expired) header budget.
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = reader.get_ref().set_read_timeout(Some(IO_TIMEOUT));
     if duplicate_host {
         let _ = stream.write_all(
             http_response(

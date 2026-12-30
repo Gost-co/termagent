@@ -102,6 +102,138 @@ pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+/// Match the conventional NO_PROXY host[:port] syntax. Domain entries
+/// match their subdomains too; `*` disables proxying for every host.
+fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    for raw in no_proxy.split(',') {
+        let mut entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if let Some((_, rest)) = entry.split_once("://") {
+            entry = rest;
+        }
+        entry = entry.split('/').next().unwrap_or("");
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, tail)) => {
+                    let p = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+                    (h, p)
+                }
+                None => (rest, None),
+            }
+        } else if entry.matches(':').count() == 1 {
+            match entry.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                    (h, p.parse::<u16>().ok())
+                }
+                _ => (entry, None),
+            }
+        } else {
+            // An unbracketed IPv6 literal has several colons and is not a
+            // host:port pair.
+            (entry, None)
+        };
+        if entry_port.map(|p| p != port).unwrap_or(false) {
+            continue;
+        }
+        let entry_host = entry_host
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if entry_host.is_empty() {
+            continue;
+        }
+        if host == entry_host || host.ends_with(&format!(".{}", entry_host)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn proxy_from_values(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    https_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    no_proxy: &str,
+) -> Option<ureq::Proxy> {
+    if no_proxy_matches(no_proxy, host, port) {
+        return None;
+    }
+    let value = if scheme == "https" {
+        https_proxy
+    } else {
+        http_proxy
+    };
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| ureq::Proxy::new(v).ok())
+}
+
+fn env_value(upper: &str, lower: &str) -> Option<String> {
+    for name in [upper, lower] {
+        if let Ok(value) = std::env::var(name) {
+            if !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn proxy_for_url(scheme: &str, host: &str, port: u16) -> Option<ureq::Proxy> {
+    let https_proxy = env_value("HTTPS_PROXY", "https_proxy");
+    let http_proxy = env_value("HTTP_PROXY", "http_proxy");
+    let no_proxy = env_value("NO_PROXY", "no_proxy").unwrap_or_default();
+    proxy_from_values(
+        scheme,
+        host,
+        port,
+        https_proxy.as_deref(),
+        http_proxy.as_deref(),
+        &no_proxy,
+    )
+}
+
+/// Select a proxy-aware agent for one URL. Guarded serve fetches always
+/// use the supplied validating agent directly: a proxy's resolver would
+/// otherwise validate the proxy address instead of the destination.
+fn agent_for_url(base: &ureq::Agent, opts: &FetchOpts, url: &str) -> ureq::Agent {
+    if opts.block_non_public {
+        return base.clone();
+    }
+    let Some(parts) = parse_url(url) else {
+        return base.clone();
+    };
+    let port = parts
+        .port
+        .unwrap_or(if parts.scheme == "https" { 443 } else { 80 });
+    let Some(proxy) = proxy_for_url(&parts.scheme, &parts.host, port) else {
+        return base.clone();
+    };
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(opts.timeout_secs.max(1)))
+        .timeout_read(Duration::from_secs(opts.timeout_secs.max(1)))
+        .timeout_write(Duration::from_secs(opts.timeout_secs.max(10)))
+        .redirects(0)
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(4)
+        .proxy(proxy)
+        .build()
+}
+
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_CACHE_HOME") {
         if !x.is_empty() {
@@ -744,7 +876,8 @@ fn binary_junk_note(text: &str, nbytes: usize) -> Option<String> {
 /// `Some("")` means no usable rules (including 4xx and transport errors).
 fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> Option<String> {
     let url = format!("{}/robots.txt", origin);
-    let req = agent.get(&url).set("User-Agent", &opts.user_agent);
+    let selected_agent = agent_for_url(agent, opts, &url);
+    let req = selected_agent.get(&url).set("User-Agent", &opts.user_agent);
     match req.call() {
         Ok(r) => {
             let deadline = std::time::Instant::now()
@@ -1220,7 +1353,7 @@ pub fn fetch(
     } else {
         None
     };
-    let agent: &ureq::Agent = guarded_agent.as_ref().unwrap_or(agent);
+    let base_agent: &ureq::Agent = guarded_agent.as_ref().unwrap_or(agent);
     let clean_url = strip_fragment(url);
     let parts = parse_url(&clean_url).ok_or_else(|| format!("invalid URL: {}", url))?;
     if !matches!(parts.scheme.as_str(), "http" | "https") {
@@ -1243,7 +1376,7 @@ pub fn fetch(
         return Err(format!("blocked: {} resolves to a non-public address (serve SSRF guard; use --serve-allow-private to allow)", clean_url));
     }
 
-    if !robots_allows(agent, &clean_url, opts, cache_dir.as_deref()) {
+    if !robots_allows(base_agent, &clean_url, opts, cache_dir.as_deref()) {
         return Err(format!(
             "blocked by {}robots.txt (use --ignore-robots to override)",
             parts.origin()
@@ -1273,9 +1406,10 @@ pub fn fetch(
         if opts.block_non_public && host_is_non_public(&host) {
             return Err(format!("blocked: {} resolves to a non-public address (serve SSRF guard; use --serve-allow-private to allow)", current_url));
         }
+        let hop_agent = agent_for_url(base_agent, opts, &current_url);
         let mut r = match method.as_str() {
-            "POST" => agent.post(&current_url),
-            _ => agent.get(&current_url),
+            "POST" => hop_agent.post(&current_url),
+            _ => hop_agent.get(&current_url),
         };
         r = r.set("User-Agent", &opts.user_agent);
         // Ask for identity encoding unless gzip: keeps decoding simple/fast.
@@ -1409,9 +1543,12 @@ pub fn fetch(
                 // Robots rules apply to every redirect hop, including a
                 // same-origin redirect to a different path.
                 if !opts.ignore_robots
-                    && !robots_allows(agent, &next, opts, cache_dir.as_deref())
+                    && !robots_allows(base_agent, &next, opts, cache_dir.as_deref())
                 {
-                    return Err(format!("blocked by {}robots.txt (redirect; use --ignore-robots to override)", next_parts.origin()));
+                    return Err(format!(
+                        "blocked by {}robots.txt (redirect; use --ignore-robots to override)",
+                        next_parts.origin()
+                    ));
                 }
                 // 303 always switches to GET; 301/302 switch POST->GET (form flows)
                 if status == 303 || ((status == 301 || status == 302) && method == "POST") {
@@ -1652,6 +1789,43 @@ mod tests {
         // Short bodies are left alone.
         assert!(binary_junk_note("\u{1}\u{2}hi", 4).is_none());
     }
+    #[test]
+    fn proxy_no_proxy_rules_and_scheme_selection() {
+        assert!(no_proxy_matches("localhost,127.0.0.1", "localhost", 80));
+        assert!(no_proxy_matches(".example.com", "www.example.com", 443));
+        assert!(no_proxy_matches("example.com:8080", "example.com", 8080));
+        assert!(!no_proxy_matches("example.com:8080", "example.com", 80));
+        assert!(!no_proxy_matches("example.com", "badexample.com", 80));
+        assert!(no_proxy_matches("*", "anything.example", 443));
+        assert!(proxy_from_values(
+            "https",
+            "example.com",
+            443,
+            Some("http://proxy.example:8080"),
+            None,
+            "",
+        )
+        .is_some());
+        assert!(proxy_from_values(
+            "https",
+            "example.com",
+            443,
+            Some("http://proxy.example:8080"),
+            None,
+            "example.com",
+        )
+        .is_none());
+        assert!(proxy_from_values(
+            "http",
+            "example.com",
+            80,
+            None,
+            Some("http://proxy.example:8080"),
+            "",
+        )
+        .is_some());
+    }
+
     #[test]
     fn robots_basic() {
         let txt = "User-agent: *\nDisallow: /private/\nAllow: /private/public\n";

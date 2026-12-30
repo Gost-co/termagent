@@ -550,15 +550,10 @@ fn html_tag_at(bytes: &[u8], start: usize) -> bool {
         return false;
     }
     i += 1;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
-    {
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
         i += 1;
     }
-    if i < bytes.len()
-        && !bytes[i].is_ascii_whitespace()
-        && !matches!(bytes[i], b'>' | b'/')
-    {
+    if i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
         return false;
     }
     let mut quote = None;
@@ -4960,6 +4955,51 @@ mod serve_live_tests {
                 parameter
             );
         }
+    }
+
+    #[test]
+    fn serve_header_deadline_is_total_not_per_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let params = FetchParams {
+            serve_token: Some("tok123".to_string()),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, params, "127.0.0.1", port);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = client.try_clone().unwrap();
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            client
+                .write_all(
+                    format!(
+                        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok123\r\nX-Slow: ",
+                        port
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        let _ = reader.read_to_string(&mut response);
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "header drip should hit a total deadline, got: {:?}",
+            response
+        );
+        let _ = writer.join();
+        let _ = server.join();
     }
 
     #[test]

@@ -835,6 +835,28 @@ pub fn decode_entities(s: &str) -> String {
                     continue;
                 }
             }
+            // HTML's legacy named references also work without a
+            // semicolon. Require a clean boundary so `&ampx` is not
+            // partially consumed as `&amp` + `x` (and attribute values
+            // do not lose a literal `=`).
+            let name_start = i + 1;
+            let mut name_end = name_start;
+            while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+                name_end += 1;
+            }
+            if name_end > name_start && bytes.get(name_end) != Some(&b';') {
+                let boundary = bytes
+                    .get(name_end)
+                    .map(|b| !b.is_ascii_alphanumeric() && *b != b'=')
+                    .unwrap_or(true);
+                if boundary {
+                    if let Some(d) = named_entity(&s[name_start..name_end]) {
+                        out.push(d);
+                        i = name_end;
+                        continue;
+                    }
+                }
+            }
             out.push('&');
             i += 1;
         } else {
@@ -1527,6 +1549,8 @@ mod tests {
             decode_entities("a &amp; b &#65; &#x42; &copy;"),
             "a & b A B ©"
         );
+        assert_eq!(decode_entities("&amp &copy &nbsp &lt"), "& © \u{a0} <");
+        assert_eq!(decode_entities("&ampx"), "&ampx");
     }
 
     #[test]
