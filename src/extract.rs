@@ -10,6 +10,7 @@
 //!  * boilerplate lines repeated 3+ times are emitted at most twice
 //!  * output can be paged in ~1k-token chunks instead of one giant blob
 
+use crate::css::{collect_style_rules, declarations_hide, style_rule_hidden};
 use crate::html::Document;
 use crate::util::{collapse_ws, contains_ci_ascii, est_tokens, resolve_url, starts_with_ci_ascii};
 use std::collections::{HashMap, HashSet};
@@ -144,318 +145,6 @@ fn is_soft_skip_tag(tag: &str) -> bool {
     matches!(tag, "nav" | "footer" | "aside")
 }
 
-// ---------------------------------------------------------------- hidden-content detection (Stage 1.4)
-//
-// Content is invisible to a user (and must not reach the agent output) when
-// it is hidden with display:none, visibility:hidden, opacity:0, font-size:0
-// or off-screen positioning. This is detected in two places: inline `style`
-// attributes and simple `<style>` rules. Partial opacity (opacity:0.5) and
-// normal font sizes are kept.
-//
-// What cannot be detected: CSS hidden via external stylesheets, JS-applied
-// styles, `<meta http-equiv="refresh">` redirects, SVG/canvas rendering, or
-// content placed in elements the parser treats as raw text. All page text
-// must therefore be treated as untrusted.
-
-/// Extract the first numeric value from a CSS value string, stripping any
-/// unit (`-9999px` -> -9999.0, `0.5` -> 0.5, `12px` -> 12.0). Returns None
-/// when no number is present.
-fn parse_css_number(s: &str) -> Option<f64> {
-    let chars: Vec<char> = s.trim().chars().collect();
-    let mut i = 0;
-    while i < chars.len() && !(chars[i].is_ascii_digit() || chars[i] == '-' || chars[i] == '.') {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return None;
-    }
-    let start = i;
-    // Consume the numeric run: digits, dots and an optional leading '-'.
-    // A stray '-' mid-number makes the parse fail, which is fine.
-    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '-' || chars[i] == '.') {
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    chars[start..i]
-        .iter()
-        .collect::<String>()
-        .parse::<f64>()
-        .ok()
-}
-
-/// Extract the x argument of a translate()/translateX() transform, e.g.
-/// `translate(-9999px, 0)` -> Some(-9999.0), `translateX(-5000px)` -> Some(-5000.0).
-fn extract_translate_x(s: &str) -> Option<f64> {
-    let lower = s.to_ascii_lowercase();
-    let idx = lower.find("translate")?;
-    let after = &lower[idx..];
-    let open = after.find('(')?;
-    let close = after[open..].find(')')?;
-    let inner = &after[open + 1..open + close];
-    let first = inner.split(',').next()?;
-    parse_css_number(first)
-}
-
-/// True when a CSS declaration block hides content: display:none,
-/// visibility:hidden, opacity:0, font-size:0, or off-screen positioning
-/// (position:absolute/fixed with a large negative left/top, or a
-/// translate() that moves the element far off-screen). Partial opacity
-/// (opacity:0.5) and non-zero font sizes are NOT hidden.
-fn declarations_hide(decls: &str) -> bool {
-    let parts: Vec<&str> = decls.split(';').collect();
-
-    // Pass 1: order-independent hiding properties.
-    for decl in &parts {
-        let decl = decl.trim();
-        if decl.is_empty() {
-            continue;
-        }
-        let (prop, val) = match decl.split_once(':') {
-            Some((p, v)) => (p.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
-            None => continue,
-        };
-        match prop.as_str() {
-            "display" if val == "none" => return true,
-            "visibility" if val == "hidden" => return true,
-            "opacity" if parse_css_number(&val) == Some(0.0) => return true,
-            "font-size" if parse_css_number(&val) == Some(0.0) => return true,
-            _ => {}
-        }
-    }
-
-    // Pass 2: off-screen positioning. Needs position context, so check
-    // position first, then left/top/transform in a second scan (CSS
-    // declaration order is not guaranteed).
-    let position_abs_fixed = parts.iter().any(|d| {
-        let d = d.trim();
-        match d.split_once(':') {
-            Some((p, v)) => {
-                p.trim().eq_ignore_ascii_case("position")
-                    && (v.trim().eq_ignore_ascii_case("absolute")
-                        || v.trim().eq_ignore_ascii_case("fixed"))
-            }
-            None => false,
-        }
-    });
-    if position_abs_fixed {
-        for decl in &parts {
-            let decl = decl.trim();
-            if decl.is_empty() {
-                continue;
-            }
-            let (prop, val) = match decl.split_once(':') {
-                Some((p, v)) => (p.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
-                None => continue,
-            };
-            match prop.as_str() {
-                "left" | "top" => {
-                    if let Some(n) = parse_css_number(&val) {
-                        if n <= -1000.0 {
-                            return true;
-                        }
-                    }
-                }
-                "transform" => {
-                    if let Some(n) = extract_translate_x(&val) {
-                        if n <= -1000.0 {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-/// Parse simple CSS rules from a `<style>` block: `selector { declarations }`.
-/// Returns (selector, declarations) pairs. Comma selector lists are kept
-/// whole (matched by `selector_matches`). @media/@keyframes blocks are
-/// skipped — their inner rules are not matched here.
-fn parse_style_rules(css: &str) -> Vec<(String, String)> {
-    let mut rules = Vec::new();
-    let bytes = css.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        // Skip whitespace and /* comments */.
-        while i < n {
-            if bytes[i].is_ascii_whitespace() {
-                i += 1;
-            } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-                match css[i + 2..].find("*/") {
-                    Some(end) => i += 2 + end + 2,
-                    None => break,
-                }
-            } else {
-                break;
-            }
-        }
-        if i >= n {
-            break;
-        }
-        // Skip at-rules (@media, @keyframes, ...) by matching braces.
-        if bytes[i] == b'@' {
-            while i < n && bytes[i] != b'{' {
-                i += 1;
-            }
-            if i >= n {
-                break;
-            }
-            let mut depth = 0usize;
-            while i < n {
-                if bytes[i] == b'{' {
-                    depth += 1;
-                } else if bytes[i] == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Read selector up to '{'.
-        let sel_start = i;
-        while i < n && bytes[i] != b'{' {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let selector = css[sel_start..i].trim().to_string();
-        i += 1; // skip '{'
-                // Read declarations up to the matching '}'.
-        let decl_start = i;
-        let mut depth = 1usize;
-        while i < n && depth > 0 {
-            if bytes[i] == b'{' {
-                depth += 1;
-            } else if bytes[i] == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            i += 1;
-        }
-        let declarations = css[decl_start..i].to_string();
-        if i < n {
-            i += 1; // skip '}'
-        }
-        if !selector.is_empty() {
-            rules.push((selector, declarations));
-        }
-    }
-    rules
-}
-
-/// Collect (selector, declarations) rules from every `<style>` element in
-/// the document.
-fn collect_style_rules(doc: &Document) -> Vec<(String, String)> {
-    let mut all = Vec::new();
-    for node in &doc.nodes {
-        if &*node.tag == "style" {
-            // The parser stores a raw-text element's payload in a `#text`
-            // child node (not in the element's own `text`).
-            let mut css = String::new();
-            for &c in &node.children {
-                if &*doc.nodes[c].tag == "#text" {
-                    css.push_str(&doc.nodes[c].text);
-                }
-            }
-            all.extend(parse_style_rules(&css));
-        }
-    }
-    all
-}
-
-/// True when a simple CSS selector matches a node. Supports the universal
-/// selector `*`, tag, `.class`, `#id`, and compound forms (tag.class,
-/// tag#id, .class#id, tag.class#id), plus comma lists. Complex selectors
-/// (descendant/child combinators, pseudo-classes) are not matched and so
-/// do not cause a hide — a conservative limitation.
-fn selector_matches(selector: &str, tag: &str, class: Option<&str>, id: Option<&str>) -> bool {
-    if selector.trim() == "*" {
-        return true;
-    }
-    selector.split(',').any(|sel| {
-        let sel = sel.trim();
-        if sel.is_empty() || sel == "*" {
-            return sel == "*";
-        }
-        let chars: Vec<char> = sel.chars().collect();
-        let mut i = 0usize;
-        let mut tag_done = false;
-        while i < chars.len() {
-            match chars[i] {
-                '.' => {
-                    i += 1;
-                    let start = i;
-                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
-                        i += 1;
-                    }
-                    let cls: String = chars[start..i].iter().collect();
-                    match class {
-                        Some(c) if c.split_whitespace().any(|x| x == cls) => {}
-                        _ => return false,
-                    }
-                    tag_done = true;
-                }
-                '#' => {
-                    i += 1;
-                    let start = i;
-                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
-                        i += 1;
-                    }
-                    let idv: String = chars[start..i].iter().collect();
-                    match id {
-                        Some(v) if v == idv => {}
-                        _ => return false,
-                    }
-                    tag_done = true;
-                }
-                _ => {
-                    // Tag name (must come first in a compound selector).
-                    if tag_done {
-                        return false;
-                    }
-                    let start = i;
-                    while i < chars.len() && !matches!(chars[i], '.' | '#' | ',') {
-                        i += 1;
-                    }
-                    let tg: String = chars[start..i].iter().collect();
-                    if tg != tag {
-                        return false;
-                    }
-                    tag_done = true;
-                }
-            }
-        }
-        true
-    })
-}
-
-/// True when a node is hidden by a `<style>` rule (a matching selector whose
-/// declarations hide content).
-fn style_rule_hidden(doc: &Document, id: usize, rules: &[(String, String)]) -> bool {
-    let node = &doc.nodes[id];
-    if &*node.tag == "#text" {
-        return false;
-    }
-    let tag = &*node.tag;
-    let class = doc.attr(id, "class");
-    let idattr = doc.attr(id, "id");
-    rules
-        .iter()
-        .any(|(sel, decls)| declarations_hide(decls) && selector_matches(sel, tag, class, idattr))
-}
-
 fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
     // A site header (<header> as a child of body) is usually chrome, but a
     // header inside <article> is content; only trust explicit roles plus
@@ -464,11 +153,13 @@ fn has_skip_role(doc: &Document, id: usize, full: bool) -> bool {
     for (k, v) in &doc.nodes[id].attrs {
         match k.as_str() {
             "hidden" => return true,
-            "aria-hidden" if v == "true" => return true,
+            "aria-hidden" if v.trim().eq_ignore_ascii_case("true") => return true,
             "role" => {
+                // role is a token list; browsers honour the first token.
+                let first = v.split_whitespace().next().unwrap_or("");
                 if !full
                     && matches!(
-                        v.as_str(),
+                        first,
                         "navigation" | "banner" | "contentinfo" | "complementary" | "search"
                     )
                 {
@@ -516,7 +207,8 @@ struct Renderer<'a> {
     outline: Vec<OutlineItem>,
     tables: usize,
     tables_data: Vec<Vec<Vec<String>>>,
-    style_rules: Vec<(String, String)>,
+    style_rules: Vec<String>,
+    parents: Vec<usize>,
 }
 
 impl Renderer<'_> {
@@ -530,7 +222,7 @@ impl Renderer<'_> {
         }
         // Stage 1.4: a matching <style> rule that hides content drops the
         // subtree, in both main-content and --full modes.
-        if style_rule_hidden(self.doc, id, &self.style_rules) {
+        if style_rule_hidden(self.doc, id, &self.style_rules, &self.parents) {
             return true;
         }
         if self.opts.full {
@@ -954,9 +646,8 @@ impl Renderer<'_> {
             }
         }
         Self::flush(&mut cur, &mut lines);
-        if lines.is_empty() {
-            return;
-        }
+        // An <li> holding only a nested list has no own lines; its nested
+        // items must still render (previously dropped entirely).
         for (i, line) in lines.iter().enumerate() {
             if i == 0 {
                 out.push(format!("{}{}{}", pad, marker, line));
@@ -985,7 +676,6 @@ impl Renderer<'_> {
                 }
             }
         }
-        let mut first_header = false;
         // Rowspan carry: column -> (rows remaining after this row, text).
         // Carried cells are re-emitted in each spanned row so TSV/JSON
         // rows stay rectangular.
@@ -1035,12 +725,10 @@ impl Renderer<'_> {
             rows_cells.push(cells.clone());
             out.push(format!("| {} |", cells.join(" | ")));
             if is_first && all_th {
-                first_header = true;
                 let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
                 out.push(format!("| {} |", sep.join(" | ")));
             }
         }
-        let _ = first_header;
         if !rows_cells.is_empty() {
             self.tables_data.push(rows_cells);
         }
@@ -1148,7 +836,14 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usize, String) {
+fn choose_main(
+    doc: &Document,
+    stats: &[Stats],
+    body: usize,
+    full: bool,
+    style_rules: &[String],
+    parents: &[usize],
+) -> (usize, String) {
     if full {
         return (body, "body(full)".to_string());
     }
@@ -1159,12 +854,17 @@ fn choose_main(doc: &Document, stats: &[Stats], body: usize, full: bool) -> (usi
     let mut stack: Vec<(usize, bool)> = vec![(body, false)];
     while let Some((id, ancestor_blocked)) = stack.pop() {
         let node = &doc.nodes[id];
-        let role_main = doc.attr(id, "role") == Some("main");
+        let role_main = doc
+            .attr(id, "role")
+            .and_then(|v| v.split_whitespace().next())
+            .map(|t| t.eq_ignore_ascii_case("main"))
+            .unwrap_or(false);
         let candidate = role_main || matches!(&*node.tag, "main" | "article" | "section" | "div");
         let blocked = ancestor_blocked
             || is_skip_tag(&node.tag)
             || is_soft_skip_tag(&node.tag)
             || has_skip_role(doc, id, false)
+            || style_rule_hidden(doc, id, style_rules, parents)
             || (stats[id].text_len < 2000 && boilerplate_hint(doc, id));
         if candidate && !blocked {
             let st = &stats[id];
@@ -1859,7 +1559,7 @@ fn add_embedded_para(
 // ------------------------------------------------------------ JSON-LD structured data
 
 #[derive(Debug, Clone)]
-enum JVal {
+pub(crate) enum JVal {
     Null,
     Bool(bool),
     Num(String),
@@ -2031,6 +1731,23 @@ fn parse_json(s: &str) -> Option<JVal> {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
     j_parse_value(&chars, &mut i, 0)
+}
+
+/// Strict variant for API request bodies (serve mode): the whole input
+/// must be exactly one JSON value (trailing whitespace allowed). The
+/// structural parser already rejects repeated/trailing commas and
+/// missing colons; this adds the end-of-input check so a body like
+/// `{"url":"x"} garbage` cannot smuggle a second document past.
+pub(crate) fn parse_json_strict(s: &str) -> Option<JVal> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let v = j_parse_value(&chars, &mut i, 0)?;
+    j_skip_ws(&chars, &mut i);
+    if i == chars.len() {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 fn jval_write(v: &JVal, out: &mut String) {
@@ -2591,9 +2308,17 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
     };
     let body = doc.find_first("body").unwrap_or(0);
     let stats = compute_stats(doc);
-    let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full);
-
     let style_rules = collect_style_rules(doc);
+    // Parent map (Document stores children only): needed for CSS
+    // descendant-selector matching in style_rule_hidden.
+    let mut parents = vec![usize::MAX; doc.nodes.len()];
+    for (id, node) in doc.nodes.iter().enumerate() {
+        for &c in &node.children {
+            parents[c] = id;
+        }
+    }
+    let (main_id, main_desc) = choose_main(doc, &stats, body, opts.full, &style_rules, &parents);
+
     let mut r = Renderer {
         doc,
         base: base.clone(),
@@ -2605,6 +2330,7 @@ pub fn extract(doc: &Document, final_url: &str, opts: &ExtractOpts) -> Page {
         tables: 0,
         tables_data: Vec::new(),
         style_rules,
+        parents,
     };
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -3224,6 +2950,7 @@ mod tests {
 
 #[cfg(test)]
 mod integration_tests {
+    use crate::css::parse_style_rules;
     use super::*;
     use crate::html;
 
@@ -3464,6 +3191,215 @@ mod integration_tests {
         let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
         assert!(
             page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_important_and_offscreen_variants() {
+        // !important must not evade display:none detection (inline or rule).
+        let doc = html::parse(
+            "<html><head><style>.a { display:none !important }</style></head>\
+             <body><main><p>visible text</p>\
+             <p class='a'>important hidden secret</p>\
+             <p style='visibility:hidden !important'>inline important secret</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("important hidden secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("inline important secret"),
+            "md: {}",
+            page.markdown
+        );
+
+        // Bare off-screen left (no position gate) and translateY hide.
+        let doc = html::parse(
+            "<body><main><p>visible text</p>\
+             <p style='left:-9999px'>offscreen left secret</p>\
+             <p style='transform:translateY(-5000px)'>offscreen ty secret</p>\
+             <p style='transform:translate(3px,-4000px)'>offscreen t2y secret</p>\
+             </main></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("offscreen left secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("offscreen ty secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("offscreen t2y secret"),
+            "md: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn hidden_clip_clip_path_transparent_and_positive_offscreen() {
+        // clip/clip-path collapses, transparent colour, text-indent push,
+        // and huge positive offsets all hide an element.
+        let doc = html::parse(
+            "<html><head><style>\
+             .clip { clip: rect(0,0,0,0) }\
+             .cpath { clip-path: inset(100%) }\
+             .trans { color: transparent }\
+             </style></head><body><main><p>visible text</p>\
+             <p class='clip'>clip secret</p>\
+             <p class='cpath'>clip-path secret</p>\
+             <p class='trans'>transparent secret</p>\
+             <p style='text-indent:-9999px'>text-indent secret</p>\
+             <p style='left:20000px'>positive left secret</p>\
+             <p style='transform:translateY(20000px)'>positive ty secret</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        for banned in [
+            "clip secret",
+            "clip-path secret",
+            "transparent secret",
+            "text-indent secret",
+            "positive left secret",
+            "positive ty secret",
+        ] {
+            assert!(
+                !page.markdown.contains(banned),
+                "{} must be hidden; md: {}",
+                banned,
+                page.markdown
+            );
+        }
+        assert!(page.markdown.contains("visible text"));
+    }
+
+    #[test]
+    fn hidden_uppercase_tag_selector_and_quoted_brace() {
+        // Tag selectors are case-insensitive (HTML), and a '}' inside a
+        // quoted string must not terminate the declaration block early
+        // (which would misparse the FOLLOWING hiding rule).
+        let doc = html::parse(
+            "<html><head><style>\
+             DIV { display:none }\
+             </style></head><body><main><p>visible text</p>\
+             <div>uppercase tag secret</div>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("uppercase tag secret"),
+            "md: {}",
+            page.markdown
+        );
+
+        let doc = html::parse(
+            "<html><head><style>\
+             .weird { content:\"}\" }\
+             .gone { display:none }\
+             </style></head><body><main><p>visible text</p>\
+             <p class='gone'>after quoted brace secret</p>\
+             <p class='weird'>quoted brace content kept</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("after quoted brace secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(page.markdown.contains("quoted brace content kept"));
+    }
+
+    #[test]
+    fn style_rules_unclosed_comment_terminates() {
+        // An unterminated /* comment ends the sheet (it must not hang, and
+        // rules parsed before it still apply).
+        let rules = parse_style_rules(".a { display:none } /* never closed .b { opacity:0 }");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, ".a");
+        // A comment-only sheet parses to nothing, without looping.
+        assert!(parse_style_rules("/* unterminated").is_empty());
+        assert!(parse_style_rules("").is_empty());
+    }
+
+    #[test]
+    fn hidden_descendant_and_attr_selectors() {
+        // Descendant combinators and attribute selectors must match.
+        let doc = html::parse(
+            "<html><head><style>\
+             div .gone { display:none }\
+             p[data-hide] { opacity:0 }\
+             span[data-x='1'] { visibility:hidden }\
+             </style></head><body><main>\
+             <p>visible text</p>\
+             <div><p class='gone'>descendant secret</p></div>\
+             <p data-hide>attr presence secret</p>\
+             <p><span data-x='1'>attr equals secret</span></p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("visible text"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("descendant secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("attr presence secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("attr equals secret"),
+            "md: {}",
+            page.markdown
+        );
+
+        // A descendant selector whose ancestor does not exist must NOT hide.
+        let doc = html::parse(
+            "<html><head><style>section .gone { display:none }</style></head>\
+             <body><main><p>visible text</p><p class='gone'>not really hidden</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("not really hidden"),
+            "unmatched ancestor must not hide: {}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn nested_only_list_item_keeps_children() {
+        let doc = html::parse(
+            "<body><article><ul><li><ul><li>deep item text</li></ul></li>\
+             <li>outer item</li></ul></article></body>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            page.markdown.contains("deep item text"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("outer item"),
             "md: {}",
             page.markdown
         );

@@ -5,7 +5,7 @@
 //! ad-filtered, and emitted in the minimum-token wire format.
 
 use crate::html::Document;
-use crate::util::{collapse_ws, pct_decode, pct_encode};
+use crate::util::{collapse_ws, pct_decode_strict, pct_encode};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -76,7 +76,9 @@ pub fn unwrap_redirect(href: &str) -> String {
     if let Some(pos) = h.find("uddg=") {
         let rest = &h[pos + 5..];
         let enc = rest.split('&').next().unwrap_or("");
-        let decoded = pct_decode(enc);
+        // Strict decode: the uddg value is a percent-encoded URL, not a
+        // form component — a literal '+' in the target must survive.
+        let decoded = pct_decode_strict(enc);
         if decoded.starts_with("http://") || decoded.starts_with("https://") {
             return decoded;
         }

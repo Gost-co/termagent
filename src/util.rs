@@ -12,8 +12,24 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
+/// FNV-1 (multiply-then-xor) with a different offset basis: an
+/// independent second hash so the pair behaves like a 128-bit key.
+fn fnv1(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= b as u64;
+    }
+    h
+}
+
+/// Cache-key hash: FNV-1a ‖ FNV-1 (128 bits total). The old 64-bit key
+/// invited accidental collisions (birthday bound ~2^32 URLs) that made
+/// unrelated cache entries thrash each other; 128 bits removes the
+/// practical risk while staying dependency-free. Cache filenames change
+/// (one-time miss for existing caches — they are disposable by design).
 pub fn fnv_hex(s: &str) -> String {
-    format!("{:016x}", fnv1a(s.as_bytes()))
+    format!("{:016x}{:016x}", fnv1a(s.as_bytes()), fnv1(s.as_bytes()))
 }
 
 /// Rough token estimate used for budgeting: ~4 chars/token.
@@ -67,6 +83,100 @@ pub fn est_tokens(s: &str) -> usize {
         }
     }
     (chars as f64 * 1.03 / 4.0 + punct as f64 / 10.0 + cjk as f64 * 0.9).ceil() as usize
+}
+
+/// Per-character token cost under the `est_tokens` weights (before the
+/// final ceil). Used by token-accurate truncation so a budget cut lands
+/// by estimated tokens, not by character count — a flat chars/4 cut
+/// overshoots on CJK text by ~4x (CJK chars cost ~1.16 tokens here).
+fn char_token_cost(c: char) -> f64 {
+    let cp = c as u32;
+    let mut cost = 1.03 / 4.0;
+    if (0x1100..=0x11FF).contains(&cp)
+        || (0x2E80..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+    {
+        cost += 0.9;
+    } else if matches!(
+        c,
+        '{' | '}'
+            | '['
+            | ']'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '|'
+            | '\\'
+            | '/'
+            | '@'
+            | '#'
+            | '%'
+            | '^'
+            | '&'
+            | '*'
+            | '+'
+            | '='
+            | '~'
+            | '`'
+            | '$'
+            | ';'
+            | ':'
+    ) {
+        cost += 0.1;
+    }
+    cost
+}
+
+/// Byte index at which a `max_tokens`-budget window ending at
+/// `end_byte` should start: walks backwards over chars accumulating
+/// token cost. `end_byte` must be a char boundary (or s.len()).
+pub fn window_start_for_tokens(s: &str, end_byte: usize, max_tokens: usize) -> usize {
+    if max_tokens == 0 {
+        return end_byte.min(s.len());
+    }
+    let mut cost = 0.0f64;
+    let mut start = end_byte.min(s.len());
+    for (idx, c) in s[..start].char_indices().rev() {
+        let cc = char_token_cost(c);
+        if cost + cc > max_tokens as f64 {
+            break;
+        }
+        cost += cc;
+        start = idx;
+    }
+    start
+}
+
+/// Truncate `s` to at most `max_tokens` estimated tokens (the same
+/// estimator `est_tokens` uses, so the result satisfies
+/// `est_tokens(result) <= max_tokens` whenever the whole string would
+/// exceed it slightly — the walk stops before the char that would push
+/// the running cost over budget). Returns the longest fitting prefix.
+/// Note `est_tokens` ceils its total; a prefix whose raw cost is <= the
+/// budget can still ceil to budget+1 when budget is reached exactly at
+/// a fractional boundary — callers enforcing a hard cap should pass
+/// `max_tokens - 1` (render_output does).
+pub fn truncate_to_tokens(s: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if est_tokens(s) <= max_tokens {
+        return s.to_string();
+    }
+    let mut cost = 0.0f64;
+    let mut end = s.len();
+    for (idx, c) in s.char_indices() {
+        let cc = char_token_cost(c);
+        if cost + cc > max_tokens as f64 {
+            end = idx;
+            break;
+        }
+        cost += cc;
+    }
+    s[..end].to_string()
 }
 
 /// Strip insignificant whitespace from a JSON document (string-aware).
@@ -216,12 +326,24 @@ pub fn pct_encode(s: &str, form: bool) -> String {
     out
 }
 
+/// Percent-decode a form/query component: '+' means space
+/// (application/x-www-form-urlencoded semantics).
 pub fn pct_decode(s: &str) -> String {
+    pct_decode_inner(s, true)
+}
+
+/// Percent-decode without the form '+'→space rule: for path segments and
+/// embedded URLs, where a literal '+' is data, not a space.
+pub fn pct_decode_strict(s: &str) -> String {
+    pct_decode_inner(s, false)
+}
+
+fn pct_decode_inner(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'+' {
+        if plus_as_space && bytes[i] == b'+' {
             out.push(b' ');
             i += 1;
         } else if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -663,10 +785,16 @@ pub fn decode_entities(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            // find terminating ';' within a short window
+            // Find terminating ';' within a short window (longer for
+            // numeric references, whose digit runs can be long).
+            let window = if bytes.get(i + 1) == Some(&b'#') {
+                34
+            } else {
+                12
+            };
             let mut j = i + 1;
             while j < bytes.len()
-                && j - i <= 12
+                && j - i <= window
                 && bytes[j] != b';'
                 && bytes[j] != b'&'
                 && bytes[j] != b'<'
@@ -680,15 +808,22 @@ pub fn decode_entities(s: &str) -> String {
                     let v = if let Some(hex) =
                         num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
                     {
-                        u32::from_str_radix(hex, 16).ok()
+                        u64::from_str_radix(hex, 16).ok()
                     } else {
-                        num.parse::<u32>().ok()
+                        num.parse::<u64>().ok()
                     };
-                    v.and_then(|v| {
-                        if v == 0 || v > 0x10FFFF {
-                            Some('\u{fffd}'.to_string())
+                    v.map(|v| {
+                        // HTML numeric-reference rules: NUL, >U+10FFFF and
+                        // surrogates become U+FFFD; C1 controls redirect
+                        // through the windows-1252 table (&#128; = €).
+                        if v == 0 || v > 0x10FFFF || (0xD800..=0xDFFF).contains(&v) {
+                            '\u{fffd}'.to_string()
+                        } else if (0x80..=0x9F).contains(&v) {
+                            WIN1252_HIGH[(v - 0x80) as usize].to_string()
                         } else {
-                            char::from_u32(v).map(|c| c.to_string())
+                            char::from_u32(v as u32)
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| '\u{fffd}'.to_string())
                         }
                     })
                 } else {
@@ -794,14 +929,9 @@ fn decode_sjis(bytes: &[u8]) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            0x5C => {
-                out.push('\u{00A5}');
-                i += 1;
-            }
-            0x7E => {
-                out.push('\u{203E}');
-                i += 1;
-            }
+            // WHATWG SJIS (Windows-31J) maps 0x5C/0x7E to ASCII '\'/'~',
+            // not the JIS X 0201 romaji ¥/‾ — browsers behave this way,
+            // and Windows paths in SJIS text stay intact.
             0x00..=0x7F => {
                 out.push(b as char);
                 i += 1;
@@ -845,14 +975,7 @@ fn decode_euc_jp(bytes: &[u8]) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            0x5C => {
-                out.push('\u{00A5}');
-                i += 1;
-            }
-            0x7E => {
-                out.push('\u{203E}');
-                i += 1;
-            }
+            // WHATWG EUC-JP: single bytes < 0x80 are ASCII (0x5C = '\').
             0x00..=0x7F => {
                 out.push(b as char);
                 i += 1;
@@ -1489,6 +1612,51 @@ mod tests {
             "˘"
         );
     }
+    #[test]
+    fn truncate_to_tokens_respects_budget() {
+        // CJK-heavy text: a chars/4 cut would overshoot ~4x; the
+        // token-cost walk must land inside the budget.
+        let s = "日本語のテキストですこれはテストです".repeat(40);
+        let t = truncate_to_tokens(&s, 50);
+        assert!(est_tokens(&t) <= 50, "est={} t={:?}", est_tokens(&t), t);
+        assert!(t.chars().count() < s.chars().count());
+        // ASCII prose: budget respected, prefix preserved.
+        let a = "hello world this is plain ascii prose for budgeting ".repeat(20);
+        let ta = truncate_to_tokens(&a, 30);
+        assert!(est_tokens(&ta) <= 30);
+        assert!(a.starts_with(&ta));
+        // Under budget: unchanged. Zero budget: empty.
+        assert_eq!(truncate_to_tokens("short", 100), "short");
+        assert_eq!(truncate_to_tokens("anything", 0), "");
+    }
+
+    #[test]
+    fn pct_decode_strict_keeps_plus() {
+        assert_eq!(pct_decode_strict("a+b%20c"), "a+b c");
+        assert_eq!(pct_decode("a+b%20c"), "a b c"); // form semantics kept
+        assert_eq!(pct_decode_strict("%2B"), "+");
+    }
+
+    #[test]
+    fn entities_numeric_edges() {
+        // Surrogates and NUL become U+FFFD; C1 redirects via cp1252.
+        assert_eq!(decode_entities("&#xD800;"), "\u{fffd}");
+        assert_eq!(decode_entities("&#0;"), "\u{fffd}");
+        assert_eq!(decode_entities("&#128;"), "€");
+        assert_eq!(decode_entities("&#x110000;"), "\u{fffd}");
+        assert_eq!(decode_entities("&#999999999999;"), "\u{fffd}");
+    }
+
+    #[test]
+    fn sjis_backslash_is_ascii() {
+        // WHATWG SJIS: 0x5C is backslash, 0x7E is tilde (Windows-31J).
+        assert_eq!(
+            decode_charset(b"C:\\path\\file~x", Some("shift_jis")),
+            "C:\\path\\file~x"
+        );
+        assert_eq!(decode_charset(b"a\\b~c", Some("euc-jp")), "a\\b~c");
+    }
+
     #[test]
     fn utf8_mislabel_rescue() {
         // Body is really UTF-8 despite a legacy declaration.

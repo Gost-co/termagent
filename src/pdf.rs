@@ -305,7 +305,7 @@ fn objstm_header(dict: &str) -> Option<(usize, usize)> {
 /// `obj` and `endobj`). Raw scan first, then /ObjStm expansion: modern
 /// producers compress non-stream objects (font dicts, page dicts) into
 /// object streams, where the raw `N G obj` scan cannot see them.
-fn object_index(bytes: &[u8]) -> HashMap<(u32, u32), Vec<u8>> {
+fn object_index(bytes: &[u8], budget: &mut usize) -> HashMap<(u32, u32), Vec<u8>> {
     let mut map: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -352,7 +352,7 @@ fn object_index(bytes: &[u8]) -> HashMap<(u32, u32), Vec<u8>> {
         if !head.contains("/ObjStm") {
             continue;
         }
-        let Some(decoded) = obj_stream_body(body, bytes) else {
+        let Some(decoded) = obj_stream_body(body, bytes, budget) else {
             continue;
         };
         let Some((n, first)) = objstm_header(&latin1(&body[..body.len().min(2048)])) else {
@@ -598,7 +598,12 @@ fn lzw_decode(data: &[u8], early: bool) -> Option<Vec<u8>> {
 
 /// Decode a stream's data through its declared filter chain.
 /// Unknown filters (DCT, JBIG2, …) fail honestly with None.
-fn decode_stream_data(raw: &[u8], dict: &str) -> Option<Vec<u8>> {
+/// `budget` is the document-wide remaining inflation allowance: every
+/// filter stage's output is charged against it, so a document made of
+/// many individually-legal streams (each under its per-stream cap) still
+/// cannot inflate without bound in aggregate. Exhaustion fails honestly
+/// with None, like an unknown filter.
+fn decode_stream_data(raw: &[u8], dict: &str, budget: &mut usize) -> Option<Vec<u8>> {
     let mut cur: Vec<u8> = raw.to_vec();
     for f in stream_filters(dict) {
         cur = match f.as_str() {
@@ -608,11 +613,15 @@ fn decode_stream_data(raw: &[u8], dict: &str) -> Option<Vec<u8>> {
             "LZWDecode" | "LZW" => lzw_decode(&cur, early_change(dict))?,
             _ => return None,
         };
+        if cur.len() > *budget {
+            return None;
+        }
+        *budget -= cur.len();
     }
     Some(cur)
 }
 
-fn obj_stream_body(seg: &[u8], full: &[u8]) -> Option<Vec<u8>> {
+fn obj_stream_body(seg: &[u8], full: &[u8], budget: &mut usize) -> Option<Vec<u8>> {
     let kw = find_subslice(seg, b"stream", 0)?;
     if kw >= 3 && &seg[kw - 3..kw] == b"end" {
         return None;
@@ -632,7 +641,7 @@ fn obj_stream_body(seg: &[u8], full: &[u8]) -> Option<Vec<u8>> {
         _ => end,
     };
     let raw = &seg[ds..data_end];
-    decode_stream_data(raw, &dict)
+    decode_stream_data(raw, &dict, budget)
 }
 
 #[derive(Debug, Clone)]
@@ -814,13 +823,20 @@ fn ref_after(seg: &str, key: &str) -> Option<(u32, u32)> {
 /// Resource name -> ToUnicode CMap, for every font that declares one.
 /// Covers both referenced font objects (/F1 9 0 R) and inline font
 /// dicts (/F1 << ... /ToUnicode 8 0 R >>).
-fn font_cmaps(bytes: &[u8], objs: &HashMap<(u32, u32), Vec<u8>>) -> HashMap<String, CMap> {
+fn font_cmaps(
+    bytes: &[u8],
+    objs: &HashMap<(u32, u32), Vec<u8>>,
+    budget: &mut usize,
+) -> HashMap<String, CMap> {
     let mut cmap_by_obj: HashMap<(u32, u32), CMap> = HashMap::new();
     let mut font_to_cmap: HashMap<(u32, u32), CMap> = HashMap::new();
     for (&key, body) in objs.iter() {
         let seg = latin1(body);
         if let Some(tk) = ref_after(&seg, "/ToUnicode") {
-            if let Some(cbytes) = objs.get(&tk).and_then(|b| obj_stream_body(b, bytes)) {
+            if let Some(cbytes) = objs
+                .get(&tk)
+                .and_then(|b| obj_stream_body(b, bytes, budget))
+            {
                 if let Some(cm) = parse_cmap(&latin1(&cbytes)) {
                     cmap_by_obj.insert(tk, cm.clone());
                     font_to_cmap.insert(key, cm);
@@ -924,6 +940,12 @@ fn decode_mapped(data: &[u8], cmap: Option<&CMap>) -> String {
 }
 
 const MAX_INFLATED: usize = 16 * 1024 * 1024;
+
+/// Document-wide cap on total inflated bytes across ALL streams (object
+/// streams, font ToUnicode CMaps, content streams) — the per-stream caps
+/// above bound one stream each, so a many-stream file could otherwise
+/// inflate hundreds of times its on-disk size in aggregate work/memory.
+const MAX_CUMULATIVE_INFLATED: usize = 128 * 1024 * 1024;
 
 fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut dec = flate2::read::ZlibDecoder::new(data);
@@ -1640,7 +1662,8 @@ fn try_open_encrypted(bytes: &[u8]) -> Option<Vec<u8>> {
     if !bytes.windows(8).any(|w| w == b"/Encrypt") {
         return None;
     }
-    let objs = object_index(bytes);
+    let mut inflate_budget = MAX_CUMULATIVE_INFLATED;
+    let objs = object_index(bytes, &mut inflate_budget);
     let info = find_encrypt_info(bytes, &objs)?;
     let id0 = trailer_file_id(bytes)?;
     let filekey = open_with_password(b"", &info, &id0)?;
@@ -1718,8 +1741,11 @@ pub fn extract_pdf(bytes: &[u8]) -> (String, String) {
         bytes
     };
     let title = pdf_title(bytes);
-    let objs = object_index(bytes);
-    let fonts = font_cmaps(bytes, &objs);
+    // One inflation budget for the whole document: ObjStm expansion,
+    // font CMaps and content streams all charge against it.
+    let mut inflate_budget = MAX_CUMULATIVE_INFLATED;
+    let objs = object_index(bytes, &mut inflate_budget);
+    let fonts = font_cmaps(bytes, &objs, &mut inflate_budget);
     let mut out = String::new();
     let mut candidates = 0usize;
     for (dict, data) in streams(bytes) {
@@ -1733,8 +1759,11 @@ pub fn extract_pdf(bytes: &[u8]) -> (String, String) {
         if !mydict.contains("<<") || !mydict.contains("Length") {
             continue;
         }
-        let content: Vec<u8> = decode_stream_data(&data, mydict).unwrap_or_default();
-        if content.is_empty() || !latin1(&content).contains("BT") {
+        let content: Vec<u8> =
+            decode_stream_data(&data, mydict, &mut inflate_budget).unwrap_or_default();
+        // Byte-level "BT" search (identical to the old latin1-view test,
+        // without copying the whole stream into a String first).
+        if content.is_empty() || find_subslice(&content, b"BT", 0).is_none() {
             continue;
         }
         candidates += 1;

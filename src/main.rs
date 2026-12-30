@@ -1,66 +1,79 @@
 mod codecs;
+mod css;
 mod extract;
 mod fetch;
 mod html;
 mod pdf;
+mod repl;
 mod search;
+mod serve;
 mod tui;
+
+use repl::run_repl;
+use serve::run_serve;
+
+#[cfg(test)]
+use repl::read_repl_line;
+#[cfg(test)]
+use serve::{
+    generate_serve_token, handle_client, host_header_ok, origin_ok, params_from_query,
+    serve_error_code, serve_json_into_query, serve_token_ok, split_host_port,
+};
 mod util;
 
 use extract::{chunk_markdown, diff_texts, find_excerpts, ExtractOpts, Page};
 use fetch::{default_cache_dir, FetchOpts, FetchResult, Request};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::net::TcpStream;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use util::{
-    collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode,
-    strip_fragment,
+    collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_encode,
+    truncate_to_tokens, window_start_for_tokens, strip_fragment,
 };
 
-const VERSION: &str = "1.11.0";
-const SCHEMA: u32 = 1;
+pub(crate) const VERSION: &str = "1.11.0";
+pub(crate) const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
-struct FetchParams {
-    url: String,
-    format: String, // "" = auto, json | md | text | outline | links
-    max_tokens: Option<usize>,
-    chunk: Option<usize>, // 1-based
-    chunk_size: usize,
-    query: Option<String>,
-    sections: Vec<String>,
-    jar: Option<String>,
-    filters: Vec<String>,
-    tables_only: bool,
-    compact: bool,
-    min: bool,
-    full_json: bool,
-    no_links: bool,
-    diff: bool,
-    full: bool,
-    links_only: bool,
-    outline_only: bool,
-    no_cache: bool,
-    ignore_robots: bool,
-    timeout: u64,
-    max_bytes: usize,
-    click: Option<String>,
-    fills: Vec<(String, String)>,
-    submit: Option<String>,
-    inline_links: bool,
-    include_images: bool,
-    cache_dir: Option<PathBuf>,
-    user_agent: Option<String>,
-    base: Option<String>,
-    depth: usize,
-    max_pages: usize,
-    any_host: bool,
-    fail_on_http_error: bool,
-    block_non_public: bool,
-    serve_token: Option<String>,
-    structured_only: bool,
-    tables_json: bool,
+pub(crate) struct FetchParams {
+    pub(crate) url: String,
+    pub(crate) format: String, // "" = auto, json | md | text | outline | links
+    pub(crate) max_tokens: Option<usize>,
+    pub(crate) chunk: Option<usize>, // 1-based
+    pub(crate) chunk_size: usize,
+    pub(crate) query: Option<String>,
+    pub(crate) sections: Vec<String>,
+    pub(crate) jar: Option<String>,
+    pub(crate) filters: Vec<String>,
+    pub(crate) tables_only: bool,
+    pub(crate) compact: bool,
+    pub(crate) min: bool,
+    pub(crate) full_json: bool,
+    pub(crate) no_links: bool,
+    pub(crate) diff: bool,
+    pub(crate) full: bool,
+    pub(crate) links_only: bool,
+    pub(crate) outline_only: bool,
+    pub(crate) no_cache: bool,
+    pub(crate) ignore_robots: bool,
+    pub(crate) timeout: u64,
+    pub(crate) max_bytes: usize,
+    pub(crate) click: Option<String>,
+    pub(crate) fills: Vec<(String, String)>,
+    pub(crate) submit: Option<String>,
+    pub(crate) inline_links: bool,
+    pub(crate) include_images: bool,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) base: Option<String>,
+    pub(crate) depth: usize,
+    pub(crate) max_pages: usize,
+    pub(crate) any_host: bool,
+    pub(crate) fail_on_http_error: bool,
+    pub(crate) block_non_public: bool,
+    pub(crate) serve_token: Option<String>,
+    pub(crate) structured_only: bool,
+    pub(crate) tables_json: bool,
 }
 
 impl Default for FetchParams {
@@ -160,23 +173,23 @@ fn main() {
     std::process::exit(code);
 }
 
-struct Cli {
-    cmd: String,
-    positional: Vec<String>,
-    params: FetchParams,
-    port: u16,
-    host: String,
-    base: Option<String>,
-    output: Option<String>,
-    stdin: bool,
-    clipboard: bool,
-    search_max: usize,
-    search_open: Option<usize>,
-    source_top: usize,
-    search_engine: String,
-    search_page: usize,
-    serve_token: Option<String>,
-    serve_allow_private: bool,
+pub(crate) struct Cli {
+    pub(crate) cmd: String,
+    pub(crate) positional: Vec<String>,
+    pub(crate) params: FetchParams,
+    pub(crate) port: u16,
+    pub(crate) host: String,
+    pub(crate) base: Option<String>,
+    pub(crate) output: Option<String>,
+    pub(crate) stdin: bool,
+    pub(crate) clipboard: bool,
+    pub(crate) search_max: usize,
+    pub(crate) search_open: Option<usize>,
+    pub(crate) source_top: usize,
+    pub(crate) search_engine: String,
+    pub(crate) search_page: usize,
+    pub(crate) serve_token: Option<String>,
+    pub(crate) serve_allow_private: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -518,7 +531,7 @@ fn print_error(params: &FetchParams, e: &str) {
     }
 }
 
-fn looks_like_html(source: &str) -> bool {
+pub(crate) fn looks_like_html(source: &str) -> bool {
     let sample: String = source
         .chars()
         .take(8192)
@@ -567,7 +580,7 @@ fn markdown_outline(md: &str) -> Vec<extract::OutlineItem> {
 /// Build a (result, page) pair from pasted/loaded source text: HTML is
 /// parsed + extracted like a fetched page; anything else (markdown/plain
 /// text) passes through as-is with a heading outline.
-fn source_page(
+pub(crate) fn source_page(
     source: &str,
     base_url: &str,
     params: &FetchParams,
@@ -623,7 +636,7 @@ fn source_page(
 /// Read a whole file/stdin as text with charset sniffing (UTF-8 with
 /// western fallback), so latin-1 pages piped through paste/parse don't
 /// hard-fail with "stream did not contain valid UTF-8".
-fn read_decoded_file(path: &str) -> std::io::Result<String> {
+pub(crate) fn read_decoded_file(path: &str) -> std::io::Result<String> {
     Ok(decode_charset(&std::fs::read(path)?, None))
 }
 
@@ -633,7 +646,7 @@ fn read_decoded_stdin() -> std::io::Result<String> {
     Ok(decode_charset(&b, None))
 }
 
-fn read_clipboard() -> Result<String, String> {
+pub(crate) fn read_clipboard() -> Result<String, String> {
     let candidates: Vec<Vec<&str>> = vec![
         vec!["pbpaste"],
         vec!["wl-paste"],
@@ -997,7 +1010,7 @@ fn page_from_result(res: &FetchResult, opts: &ExtractOpts) -> Page {
     plain_page(&res.body)
 }
 
-fn fetch_page(
+pub(crate) fn fetch_page(
     agent: &ureq::Agent,
     url: &str,
     params: &FetchParams,
@@ -1128,7 +1141,7 @@ fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
     out
 }
 
-fn build_form_submission(
+pub(crate) fn build_form_submission(
     page: &Page,
     page_url: &str,
     submit_id: &str,
@@ -1285,7 +1298,7 @@ fn build_form_submission(
     }
 }
 
-fn execute_fetch(params: &FetchParams) -> Result<String, String> {
+pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     if params.click.is_some() && params.submit.is_some() {
         return Err("bad request: specify only one of --click or --submit".to_string());
     }
@@ -1603,7 +1616,7 @@ fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
     }
 }
 
-fn render_output(
+pub(crate) fn render_output(
     params: &FetchParams,
     res: &FetchResult,
     page: &Page,
@@ -1677,6 +1690,11 @@ fn render_output(
 
     // Chunk count without building the chunks (built only for chunk/budget).
     let mut total_chunks = extract::count_chunks(working, params.chunk_size);
+
+    // Tokens the md/text header (title + final URL lines) will occupy:
+    // reserved inside --max-tokens so the whole printed body fits. JSON
+    // reserves nothing here — the envelope is documented as extra.
+    let budget_reserve = md_header_reserve(&format, page, res);
 
     if !params.sections.is_empty() && !section_found {
         kind = "section".into();
@@ -1785,34 +1803,44 @@ fn render_output(
         kind = "budget".into();
         let chunks = chunk_markdown(working, params.chunk_size);
         total_chunks = chunks.len();
+        // Budget semantics (see README): --max-tokens bounds the estimated
+        // tokens of the returned CONTENT (the `content` field in JSON; the
+        // whole body including title/URL header in md/text) under the
+        // built-in estimator — not the JSON envelope (links/controls/title
+        // metadata rides along, minimized by the min wire format). Cuts are
+        // token-accurate: no chars-per-token guessing (that overshot ~4x
+        // on CJK text). The final fit pass below re-enforces this for
+        // every content kind, so --max-tokens also caps --query/--section
+        // output instead of being silently ignored there.
+        let cbudget = budget.saturating_sub(budget_reserve);
         let mut picked: Vec<String> = Vec::new();
         let mut used = 0usize;
-        for (idx, c) in chunks.iter().enumerate() {
-            if budget == 0 {
-                // Zero budget means zero tokens: emit nothing (the
-                // first-chunk exemption below would otherwise return one).
-                truncated = !working.trim().is_empty();
-                break;
+        if cbudget == 0 {
+            // Zero budget (or header alone eats it): zero content tokens.
+            truncated = !working.trim().is_empty();
+        } else {
+            for (idx, c) in chunks.iter().enumerate() {
+                let t = est_tokens(c);
+                if used + t > cbudget {
+                    truncated = true;
+                    break;
+                }
+                used += t;
+                picked.push(c.clone());
+                if idx + 1 < chunks.len() && used >= cbudget {
+                    truncated = true;
+                    break;
+                }
             }
-            let t = est_tokens(c);
-            if idx > 0 && used + t > budget {
+            if picked.is_empty() && !chunks.is_empty() {
+                // The first chunk alone exceeds the budget: emit it
+                // token-truncated (final fit pass) instead of nothing —
+                // and instead of the old unbounded first-chunk exemption.
+                picked.push(chunks[0].clone());
                 truncated = true;
-                break;
-            }
-            used += t;
-            picked.push(c.clone());
-            if idx + 1 < chunks.len() && used >= budget {
-                truncated = true;
-                break;
             }
         }
-        let mut joined = picked.join("\n\n");
-        if est_tokens(&joined) > budget && budget > 0 {
-            let max_chars = budget.saturating_mul(4);
-            joined = joined.chars().take(max_chars).collect();
-            truncated = true;
-        }
-        content = Some(joined);
+        content = Some(picked.join("\n\n"));
     } else {
         if !params.sections.is_empty() {
             kind = "section".into();
@@ -1824,6 +1852,28 @@ fn render_output(
         content.map(|c| strip_link_refs(&c))
     } else {
         content
+    };
+
+    // Final budget fit for every content kind (budget kind already picked
+    // within budget; query/section/tables/full arrive here unfitted —
+    // --max-tokens must cap those too rather than be silently ignored).
+    // Measured on the JSON-escaped form for json output so escape
+    // inflation cannot push the content payload over budget.
+    let content = match (content, params.max_tokens) {
+        (Some(c), Some(b)) => {
+            let cb = b.saturating_sub(budget_reserve);
+            if cb == 0 {
+                truncated = truncated || !c.trim().is_empty();
+                Some(String::new())
+            } else {
+                let fitted = fit_content_budget(&c, cb, format == "json");
+                if fitted.len() != c.len() {
+                    truncated = true;
+                }
+                Some(fitted)
+            }
+        }
+        (c, _) => c,
     };
 
     let full_est = est_tokens(source);
@@ -2300,519 +2350,55 @@ fn render_output(
                 out.push('\n');
             }
             if truncated && kind == "budget" {
-                out.push_str(&format!(
+                let note = format!(
                     "\n[truncated at ~{} tokens; {} chunks total — fetch --chunk N for the rest]\n",
                     params.max_tokens.unwrap_or(0),
                     total_chunks
-                ));
+                );
+                // The footer is part of the printed body: keep the whole
+                // output inside --max-tokens (shorter marker if the full
+                // note would overshoot).
+                match params.max_tokens {
+                    Some(b) if b > 0 && est_tokens(&format!("{}{}", out, note)) > b => {
+                        let short = "\n[truncated]\n";
+                        if est_tokens(&format!("{}{}", out, short)) <= b {
+                            out.push_str(short);
+                        }
+                    }
+                    _ => out.push_str(&note),
+                }
             }
             if format == "md" && kind != "links" {
                 let refs = refs_in_text(c, page);
                 if !refs.is_empty() {
-                    out.push_str("\nRefs:\n");
+                    // Under --max-tokens the appendix must fit too: stop
+                    // appending ref lines once the running estimate would
+                    // exceed the budget (header reserve already counted
+                    // in `content`'s fit; the running total here is a
+                    // conservative per-line sum of ceil'd estimates).
+                    let cap = params.max_tokens;
+                    let mut running = cap.map(|_| est_tokens(&out));
+                    let mut shown = String::new();
                     for l in &refs {
-                        out.push_str(&format!("{} <{}>\n", l.id, l.url));
+                        let line = format!("{} <{}>\n", l.id, l.url);
+                        if let (Some(b), Some(r)) = (cap, running.as_mut()) {
+                            let lt = est_tokens(&line);
+                            if *r + lt > b {
+                                break;
+                            }
+                            *r += lt;
+                        }
+                        shown.push_str(&line);
+                    }
+                    if !shown.is_empty() {
+                        out.push_str("\nRefs:\n");
+                        out.push_str(&shown);
                     }
                 }
             }
         }
     }
     Ok(out)
-}
-
-// ---------------------------------------------------------------- repl
-
-fn run_repl(cli: &Cli) -> i32 {
-    let mut params = cli.params.clone();
-    if params.format.is_empty() || params.format == "json" {
-        params.format = "md".to_string();
-    }
-    let agent = fetch::make_agent(params.timeout);
-    let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
-    let mut reader = BufReader::new(stdin);
-
-    let mut history: Vec<String> = Vec::new();
-    let mut hist_pos: usize = 0; // index of current in history (len = past end)
-    let mut current: Option<(FetchResult, Page, String)> = None; // res, page, url
-    let mut fills: HashMap<String, String> = HashMap::new();
-
-    let open = |agent: &ureq::Agent,
-                url: &str,
-                p: &FetchParams,
-                current: &mut Option<(FetchResult, Page, String)>,
-                history: &mut Vec<String>,
-                hist_pos: &mut usize,
-                push: bool| {
-        match fetch_page(agent, url, p, &Request::get()) {
-            Ok((res, page)) => {
-                let render_p = p.clone();
-                match render_output(&render_p, &res, &page, &[]) {
-                    Ok(out) => {
-                        print!("{}", out);
-                        if !out.ends_with('\n') {
-                            println!();
-                        }
-                        if push {
-                            history.truncate(*hist_pos);
-                            history.push(url.to_string());
-                            *hist_pos = history.len();
-                        }
-                        *current = Some((res, page, url.to_string()));
-                    }
-                    Err(e) => println!("error: {}", e),
-                }
-            }
-            Err(e) => println!("error: {}", e),
-        }
-    };
-
-    if let Some(u) = cli.positional.first() {
-        open(
-            &agent,
-            u,
-            &params,
-            &mut current,
-            &mut history,
-            &mut hist_pos,
-            true,
-        );
-    }
-
-    loop {
-        if interactive {
-            let label = match &current {
-                Some((_, pg, _)) => {
-                    let tt = pg.title.trim();
-                    if tt.is_empty() {
-                        "termagent".to_string()
-                    } else {
-                        tt.chars().take(28).collect::<String>()
-                    }
-                }
-                None => "termagent".to_string(),
-            };
-            print!("{}> ", label);
-            let _ = std::io::stdout().flush();
-        }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        let (cmd, rest) = match line.find(' ') {
-            Some(i) => (line[..i].to_string(), line[i + 1..].trim().to_string()),
-            None => (line.clone(), String::new()),
-        };
-        match cmd.as_str() {
-            "quit" | "exit" | "q" => break,
-            "help" => println!("commands: open <url> | text | md | json | outline | links | controls | chunk <n> | find <q> | section <heading[, heading2]>\n          tables | view (full-screen TUI) | paste | click <L#> | fill <C#> <value> | submit <C#> | back | forward | reload | parse <file> | cache-clear | search <words> [--open N] | source <words> [--top N]\n          jar [name|none] | login <url> | logout | save-session <name> | help | quit"),
-            "open" | "goto" => {
-                if rest.is_empty() {
-                    println!("usage: open <url>");
-                } else {
-                    fills.clear();
-                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
-                }
-            }
-            "jar" => {
-                if rest.is_empty() {
-                    println!("jar: {}", params.jar.as_deref().unwrap_or("default"));
-                } else if rest == "none" || rest == "default" {
-                    params.jar = None;
-                    println!("jar: default");
-                } else {
-                    params.jar = Some(rest.to_string());
-                    println!("jar: {} (cookies persist per host in this jar)", rest);
-                }
-            }
-            "save-session" => {
-                if rest.is_empty() {
-                    println!("usage: save-session <name>  (switches to a named cookie jar; cookies persist automatically)");
-                } else {
-                    params.jar = Some(rest.to_string());
-                    println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
-                }
-            }
-            "login" => {
-                if rest.is_empty() {
-                    println!("usage: login <url>  (opens the page; then fill <C#> <value> + submit <C#>; cookies persist in jar '{}')", params.jar.as_deref().unwrap_or("default"));
-                } else {
-                    fills.clear();
-                    open(&agent, &rest, &params, &mut current, &mut history, &mut hist_pos, true);
-                    println!("login flow: fill <C#> <value> then submit <C#> — session cookies persist in jar '{}'", params.jar.as_deref().unwrap_or("default"));
-                }
-            }
-            "logout" => {
-                let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
-                let label = params.jar.as_deref().unwrap_or("default");
-                if fetch::clear_jar(&dir, params.jar.as_deref()) {
-                    println!("logged out: jar '{}' cleared", label);
-                } else {
-                    println!("jar '{}' was already empty", label);
-                }
-            }
-            "search" => {
-                let (q, open_n) = match rest.rsplit_once("--open") {
-                    Some((before, after)) => (before.trim().to_string(), after.trim().parse::<usize>().ok()),
-                    None => (rest.clone(), None),
-                };
-                let mut eng = String::new();
-                let mut pg = 1usize;
-                let mut qw: Vec<String> = Vec::new();
-                {
-                    let mut toks = q.split_whitespace();
-                    while let Some(tk) = toks.next() {
-                        match tk {
-                            "--engine" => eng = toks.next().unwrap_or("").to_string(),
-                            "--page" => pg = toks.next().and_then(|v| v.parse().ok()).unwrap_or(1),
-                            other => qw.push(other.to_string()),
-                        }
-                    }
-                }
-                let q = qw.join(" ");
-                if q.is_empty() {
-                    println!("usage: search <words> [--open N] [--engine auto|ddg|bing|marginalia] [--page N]");
-                } else {
-                    match search_results(&params, &q, 10, &eng, pg.clamp(1, 10)) {
-                        Ok(results) => {
-                            for (i, r) in results.iter().enumerate() {
-                                println!("R{}. {} — {}", i + 1, r.title, r.url);
-                                if !r.snippet.is_empty() {
-                                    println!("   {}", r.snippet);
-                                }
-                            }
-                            if let Some(n) = open_n {
-                                if n >= 1 && n <= results.len() {
-                                    let u = results[n - 1].url.clone();
-                                    fills.clear();
-                                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, true);
-                                } else {
-                                    println!("no result R{}", n);
-                                }
-                            }
-                        }
-                        Err(e) => println!("error: {}", e),
-                    }
-                }
-            }
-            "source" => {
-                let (q, top_n) = match rest.rsplit_once("--top") {
-                    Some((before, after)) => (before.trim().to_string(), after.trim().parse::<usize>().ok()),
-                    None => (rest.clone(), None),
-                };
-                if q.is_empty() {
-                    println!("usage: source <words> [--top N]");
-                } else {
-                    let top = top_n.unwrap_or(3).clamp(1, 5);
-                    let budget = params.max_tokens.unwrap_or(2000);
-                    match gather_sources(&params, &q, top) {
-                        Ok((pages, failed)) => {
-                            let items = build_sources(&q, pages, budget);
-                            for (i, it) in items.iter().enumerate() {
-                                println!("S{}. {} — {}", i + 1, it.title, it.url);
-                                println!("{}", it.content);
-                            }
-                            if failed > 0 {
-                                println!("({} sources failed)", failed);
-                            }
-                            if items.is_empty() {
-                                println!("no readable content");
-                            }
-                        }
-                        Err(e) => println!("error: {}", e),
-                    }
-                }
-            }
-            "reload" => {
-                if let Some((_, _, u)) = current.clone() {
-                    let u = u.clone();
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "back" => {
-                if hist_pos > 1 {
-                    hist_pos -= 1;
-                    let u = history[hist_pos - 1].clone();
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
-                } else {
-                    println!("no back entry");
-                }
-            }
-            "forward" => {
-                if hist_pos < history.len() {
-                    let u = history[hist_pos].clone();
-                    hist_pos += 1;
-                    open(&agent, &u, &params, &mut current, &mut history, &mut hist_pos, false);
-                } else {
-                    println!("no forward entry");
-                }
-            }
-            "text" | "md" | "json" | "outline" | "links" => {
-                if let Some((res, page, _)) = &current {
-                    let mut p = params.clone();
-                    p.format = if cmd == "text" { "text".into() } else if cmd == "json" { "json".into() } else if cmd == "outline" { "outline".into() } else if cmd == "links" { "links".into() } else { "md".into() };
-                    p.url = res.final_url.clone();
-                    match render_output(&p, res, page, &[]) {
-                        Ok(out) => print!("{}", out),
-                        Err(e) => println!("error: {}", e),
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "controls" => {
-                if let Some((_, page, _)) = &current {
-                    for c in &page.controls {
-                        println!("{} [{}] name={} label={:?} value={:?} {}", c.id, c.kind, c.name, c.label, if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() }, if c.checked { "checked" } else { "" });
-                    }
-                    if page.controls.is_empty() {
-                        println!("(no controls)");
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "chunk" => {
-                if let Some((res, page, _)) = &current {
-                    let mut p = params.clone();
-                    p.format = "md".into();
-                    p.url = res.final_url.clone();
-                    p.chunk = rest.trim().parse::<usize>().ok();
-                    if p.chunk.is_none() {
-                        println!("usage: chunk <n>");
-                    } else {
-                        match render_output(&p, res, page, &[]) {
-                            Ok(out) => print!("{}", out),
-                            Err(e) => println!("error: {}", e),
-                        }
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "find" => {
-                if let Some((res, page, _)) = &current {
-                    let mut p = params.clone();
-                    p.format = "md".into();
-                    p.url = res.final_url.clone();
-                    p.query = Some(rest.clone());
-                    match render_output(&p, res, page, &[]) {
-                        Ok(out) => print!("{}", out),
-                        Err(e) => println!("error: {}", e),
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "paste" => {
-                // Read raw lines until a lone "." line (or EOF). Lets an
-                // agent paste HTML/markdown straight into the session.
-                let from_clipboard = rest.contains("clipboard");
-                if interactive && !from_clipboard {
-                    println!("pasting… finish with a lone '.' line");
-                }
-                let mut src = String::new();
-                let mut paste_err: Option<String> = None;
-                if from_clipboard {
-                    match read_clipboard() {
-                        Ok(s) => src = s,
-                        Err(e) => paste_err = Some(e),
-                    }
-                } else {
-                    loop {
-                        let mut l = String::new();
-                        match reader.read_line(&mut l) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                if l.trim() == "." {
-                                    break;
-                                }
-                                if src.len() <= params.max_bytes {
-                                    src.push_str(&l);
-                                }
-                                // Over the cap: keep consuming (discarding)
-                                // until the "." terminator so leftover lines
-                                // are never executed as REPL commands.
-                            }
-                            Err(e) => {
-                                paste_err = Some(format!("error reading pasted input: {}", e));
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(e) = paste_err {
-                    println!("error: {}", e);
-                } else if src.trim().is_empty() {
-                    println!("error: paste: empty input");
-                } else if src.len() > params.max_bytes {
-                    println!("error: paste: input over --max-bytes {}", params.max_bytes);
-                } else {
-                    let base = params.base.clone().unwrap_or_else(|| current.as_ref().map(|(r, _, _)| r.final_url.clone()).unwrap_or_else(|| "https://local.invalid/".to_string()));
-                    let (res, page) = source_page(&src, &base, &params, "paste");
-                    match render_output(&params, &res, &page, &[]) {
-                        Ok(out) => print!("{}", out),
-                        Err(e) => println!("error: {}", e),
-                    }
-                    current = Some((res, page, "paste".to_string()));
-                    fills.clear();
-                }
-            }
-            "section" => {
-                if let Some((res, page, _)) = &current {
-                    let mut p = params.clone();
-                    p.format = "md".into();
-                    p.url = res.final_url.clone();
-                    p.sections = rest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                    match render_output(&p, res, page, &[]) {
-                        Ok(out) => print!("{}", out),
-                        Err(e) => println!("error: {}", e),
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "tables" => {
-                if let Some((res, page, _)) = &current {
-                    let mut p = params.clone();
-                    p.format = "md".into();
-                    p.url = res.final_url.clone();
-                    p.tables_only = true;
-                    match render_output(&p, res, page, &[]) {
-                        Ok(out) => print!("{}", out),
-                        Err(e) => println!("error: {}", e),
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "view" => {
-                let start_opt = match &current {
-                    Some((_, _, k)) if k == "paste" => {
-                        println!("pasted page: use text/md/json/find commands (view needs a URL or file)");
-                        None
-                    }
-                    Some((_, _, u)) => Some(u.clone()),
-                    None => None,
-                };
-                match start_opt {
-                    Some(start) => {
-                        if let Some((r2, p2, url2)) = tui::run_with_agent(&agent, &params, &start) {
-                            history.truncate(hist_pos);
-                            history.push(url2.clone());
-                            hist_pos = history.len();
-                            current = Some((r2, p2, url2));
-                        }
-                    }
-                    None => {
-                        if current.is_none() {
-                            println!("nothing open");
-                        }
-                    }
-                }
-            }
-            "click" => {
-                if let Some((_, page, _)) = &current {
-                    if let Some(link) = page.links.iter().find(|l| l.id == rest.trim()).cloned() {
-                        fills.clear();
-                        open(&agent, &link.url, &params, &mut current, &mut history, &mut hist_pos, true);
-                    } else {
-                        println!("unknown link ref {}", rest);
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "fill" => {
-                let mut parts = rest.splitn(2, ' ');
-                let id = parts.next().unwrap_or("").trim().to_string();
-                let val = parts.next().unwrap_or("").to_string();
-                if id.starts_with('C') {
-                    match &current {
-                        Some((_, pg, _)) => {
-                            if pg.controls.iter().any(|c| c.id == id) {
-                                fills.insert(id.clone(), val);
-                                println!("filled");
-                            } else {
-                                println!("unknown control ref {}", id);
-                            }
-                        }
-                        None => println!("nothing open"),
-                    }
-                } else {
-                    println!("usage: fill <C#> <value>");
-                }
-            }
-            "submit" => {
-                if let Some((res, page, u)) = current.clone() {
-                    match build_form_submission(&page, &res.final_url, rest.trim(), &fills) {
-                        Ok((url2, req2)) => {
-                            let _ = u;
-                            match fetch_page(&agent, &url2, &params, &req2) {
-                                Ok((r2, p2)) => {
-                                    let rp = params.clone();
-                                    match render_output(&rp, &r2, &p2, &[format!("submitted {}", rest.trim())]) {
-                                        Ok(out) => print!("{}", out),
-                                        Err(e) => println!("error: {}", e),
-                                    }
-                                    history.truncate(hist_pos);
-                                    history.push(url2.clone());
-                                    hist_pos = history.len();
-                                    current = Some((r2, p2, url2));
-                                }
-                                Err(e) => println!("error: {}", e),
-                            }
-                        }
-                        Err(e) => println!("error: {}", e),
-                    }
-                } else {
-                    println!("nothing open");
-                }
-            }
-            "parse" => {
-                let html = match read_decoded_file(&rest) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        println!("error: {}", e);
-                        continue;
-                    }
-                };
-                let doc = html::parse(&html);
-                let page = extract::extract(&doc, "https://local.invalid/", &params.extract_opts());
-                let res = FetchResult {
-                    requested_url: "https://local.invalid/".into(),
-                    final_url: "https://local.invalid/".into(),
-                    status: 200,
-                    content_type: "text/html".into(),
-                    body_bytes: html.as_bytes().to_vec(),
-                    body: html,
-                    from_cache: false,
-                    elapsed_ms: 0,
-                    redirects: 0,
-                };
-                match render_output(&params, &res, &page, &[]) {
-                    Ok(out) => print!("{}", out),
-                    Err(e) => println!("error: {}", e),
-                }
-                current = Some((res, page, "https://local.invalid/".into()));
-            }
-            "cache-clear" => {
-                let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
-                let n = fetch::clear_cache(&dir);
-                println!("cleared {} cache files", n);
-            }
-            other => println!("unknown command: {} (try help)", other),
-        }
-    }
-    0
 }
 
 // ---------------------------------------------------------------- crawl
@@ -2999,7 +2585,7 @@ fn sst_token(body: &str) -> Option<String> {
     }
 }
 
-fn search_results(
+pub(crate) fn search_results(
     params: &FetchParams,
     query: &str,
     max: usize,
@@ -3063,7 +2649,11 @@ fn search_results(
     ))
 }
 
-fn render_search(params: &FetchParams, query: &str, results: &[search::SearchResult]) -> String {
+pub(crate) fn render_search(
+    params: &FetchParams,
+    query: &str,
+    results: &[search::SearchResult],
+) -> String {
     let fmt = if params.format.is_empty() {
         if std::io::stdout().is_terminal() {
             "text".to_string()
@@ -3187,13 +2777,13 @@ fn run_search(cli: &Cli) -> i32 {
     0
 }
 
-struct SourcePage {
+pub(crate) struct SourcePage {
     title: String,
     url: String,
     markdown: String,
 }
 
-struct SourceItem {
+pub(crate) struct SourceItem {
     title: String,
     url: String,
     content: String,
@@ -3202,7 +2792,7 @@ struct SourceItem {
 /// The sourcing engine: search once, then fetch the top hits in parallel
 /// (bounded workers, one pooled agent each — same pattern as crawl).
 /// Returns successful pages in rank order plus the failure count.
-fn gather_sources(
+pub(crate) fn gather_sources(
     params: &FetchParams,
     query: &str,
     top: usize,
@@ -3276,13 +2866,14 @@ fn window_around(s: &str, needle: &str, max_tokens: usize) -> String {
     let n = needle.to_ascii_lowercase();
     if !n.is_empty() {
         if let Some(pos) = s.to_ascii_lowercase().find(&n) {
-            let char_pos = s[..pos].chars().count();
-            let start = char_pos.saturating_sub(max_tokens);
-            let mut win: String = s.chars().skip(start).take(max_tokens * 4).collect();
-            while est_tokens(&win) > max_tokens && win.chars().count() > 8 {
-                let keep = (win.chars().count() * 9 / 10).max(1);
-                win = win.chars().take(keep).collect();
-            }
+            // Token-cost window: up to ~half the budget before the match,
+            // the rest after it — measured in tokens, not characters
+            // (a chars-based window could cut the needle off entirely
+            // on CJK text). `pos` is a byte index into the lowercased
+            // copy; ASCII-lowering preserves byte offsets for the
+            // ASCII needle case this searches for.
+            let start = window_start_for_tokens(s, pos, max_tokens / 2);
+            let win = truncate_to_tokens(&s[start..], max_tokens);
             return win.trim().to_string();
         }
     }
@@ -3312,13 +2903,70 @@ fn trunc_to_est(s: &str, max_tokens: usize) -> String {
     if est_tokens(s) <= max_tokens {
         return s.to_string();
     }
-    // Estimator-aware shrink: chars/4 is only the first approximation.
-    let mut cut: String = s.chars().take(max_tokens * 4).collect();
-    while est_tokens(&cut) > max_tokens && !cut.is_empty() {
-        let keep = (cut.chars().count() * 9 / 10).max(1);
-        cut = cut.chars().take(keep).collect();
+    truncate_to_tokens(s, max_tokens).trim_end().to_string()
+}
+
+/// Estimated tokens of the md/text header lines render_output prepends
+/// (title + final URL), reserved inside --max-tokens. Must mirror the
+/// header construction in the md/text tail of render_output.
+fn md_header_reserve(format: &str, page: &Page, res: &FetchResult) -> usize {
+    let mut h = String::new();
+    if format == "md" {
+        if !page.title.is_empty() {
+            h.push_str(&format!("# {}\n", page.title.trim()));
+        }
+        h.push_str(&format!("{}\n\n", res.final_url));
+    } else if format == "text" && !page.title.is_empty() {
+        h.push_str(&format!("{}\n{}\n\n", page.title.trim(), res.final_url));
     }
-    cut.trim_end().to_string()
+    est_tokens(&h)
+}
+
+/// Fit `content` into `budget` estimated tokens. With `json_escape`, the
+/// measurement is taken on the JSON-escaped form so escape inflation
+/// (\n, \", \\) cannot push the shipped payload over budget. Two shrink
+/// passes (90%, then 80% of budget) converge in O(n) instead of the old
+/// take(4*budget)-then-shrink-by-9/10 loop, which was O(n^2) in
+/// estimator rescans and overshot on CJK until the loop ground it down.
+fn fit_content_budget(content: &str, budget: usize, json_escape: bool) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let measure = |s: &str| -> usize {
+        if json_escape {
+            est_tokens(&json_str(s))
+        } else {
+            est_tokens(s)
+        }
+    };
+    if measure(content) <= budget {
+        return content.to_string();
+    }
+    // Ratio iteration: escape inflation (escaped_est / raw_est) is roughly
+    // content-stable, so target_raw = budget * raw / measured converges
+    // in 1-3 O(n) passes even for newline-dense text (inflation ~2.4x),
+    // where fixed 90%/80% passes still overshoot.
+    let mut cur = content.to_string();
+    for _ in 0..6 {
+        let m = measure(&cur);
+        if m <= budget {
+            break;
+        }
+        let raw = est_tokens(&cur).max(1);
+        let target = ((budget as f64 * raw as f64 / m as f64) * 0.97) as usize;
+        let next = truncate_to_tokens(&cur, target.max(1));
+        if next.len() >= cur.len() {
+            // No progress (target already >= current raw size): force a
+            // one-char drop so the loop always terminates.
+            cur.pop();
+        } else {
+            cur = next;
+        }
+        if cur.is_empty() {
+            break;
+        }
+    }
+    cur
 }
 
 /// Allocate the total token budget across sources in rank order. Each page
@@ -3343,7 +2991,7 @@ fn dedupe_excerpt(s: &str) -> String {
     out.join("\n")
 }
 
-fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<SourceItem> {
+pub(crate) fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<SourceItem> {
     let longest = query
         .split_whitespace()
         .max_by_key(|w| w.chars().count())
@@ -3393,7 +3041,12 @@ fn build_sources(query: &str, pages: Vec<SourcePage>, budget: usize) -> Vec<Sour
     out
 }
 
-fn render_source(params: &FetchParams, query: &str, items: &[SourceItem], failed: usize) -> String {
+pub(crate) fn render_source(
+    params: &FetchParams,
+    query: &str,
+    items: &[SourceItem],
+    failed: usize,
+) -> String {
     let fmt = if params.format.is_empty() {
         if std::io::stdout().is_terminal() {
             "text".to_string()
@@ -3587,7 +3240,7 @@ fn run_crawl(cli: &Cli) -> i32 {
     };
     let params = cli.params.clone();
     let mut stdout = std::io::stdout().lock();
-    crawl_core(&params, &seed, &mut |line: &str| {
+    crawl_core(&params, &seed, None, &mut |line: &str| {
         writeln!(stdout, "{}", line).is_ok()
     });
     0
@@ -3595,7 +3248,12 @@ fn run_crawl(cli: &Cli) -> i32 {
 
 /// Shared crawl engine (CLI JSONL + serve /crawl). `emit` receives one
 /// JSON line per page and returns false to stop early (broken pipe).
-fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &mut F) {
+pub(crate) fn crawl_core<F: FnMut(&str) -> bool>(
+    params: &FetchParams,
+    seed: &str,
+    deadline: Option<std::time::Instant>,
+    emit: &mut F,
+) {
     let seed_origin = origin_of(seed);
     let query_terms = crawl_terms(&params.query);
     let mut visited: HashSet<String> = HashSet::new();
@@ -3606,6 +3264,11 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
     let mut broken_pipe = false;
     for depth in 0..=params.depth {
         if level.is_empty() || budget == 0 {
+            break;
+        }
+        // Overall deadline (serve mode): stop starting new levels once
+        // it passes; lines already emitted are kept.
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
         let this_level: Vec<String> = level.into_iter().take(budget).collect();
@@ -3790,1016 +3453,6 @@ fn run_bench(cli: &Cli) -> i32 {
     } else {
         0
     }
-}
-
-// ---------------------------------------------------------------- serve
-
-fn parse_query(qs: &str) -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    for pair in qs.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        m.insert(pct_decode(k), pct_decode(v));
-    }
-    m
-}
-
-fn query_flag(q: &HashMap<String, String>, key: &str) -> bool {
-    match q.get(key) {
-        None => false,
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "false" | "0" | "no" | "off"
-        ),
-    }
-}
-
-fn query_usize(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
-    match q.get(key) {
-        None => Ok(None),
-        Some(v) => v
-            .trim()
-            .parse::<usize>()
-            .map(Some)
-            .map_err(|_| format!("bad request: {} must be a non-negative integer", key)),
-    }
-}
-
-fn params_from_query(
-    base: &FetchParams,
-    q: &HashMap<String, String>,
-) -> Result<FetchParams, String> {
-    let mut p = base.clone();
-    if let Some(u) = q.get("url") {
-        p.url = u.clone();
-    }
-    if let Some(f) = q.get("format") {
-        p.format = f.clone();
-    } else if p.format.is_empty() {
-        p.format = "json".into();
-    }
-    p.max_tokens = query_usize(q, "max_tokens")?;
-    p.chunk = query_usize(q, "chunk")?;
-    if let Some(n) = query_usize(q, "chunk_size")? {
-        p.chunk_size = n;
-    }
-    if let Some(n) = query_usize(q, "timeout")? {
-        p.timeout = n as u64;
-    }
-    if let Some(n) = query_usize(q, "max_bytes")? {
-        p.max_bytes = n;
-    }
-    if let Some(v) = q.get("query") {
-        p.query = Some(v.clone());
-    }
-    if q.contains_key("min") {
-        p.min = query_flag(q, "min");
-    }
-    if q.contains_key("full_json") {
-        p.full_json = query_flag(q, "full_json");
-    }
-    if q.contains_key("no_links") {
-        p.no_links = query_flag(q, "no_links");
-    }
-    if let Some(v) = q.get("base") {
-        p.base = Some(v.clone());
-    }
-    if let Some(v) = q.get("section") {
-        // Comma-separated list mirrors repeated --section flags.
-        p.sections = v
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    if let Some(v) = q.get("jar") {
-        if v.is_empty() || v == "default" {
-            p.jar = None;
-        } else {
-            p.jar = Some(v.clone());
-        }
-    }
-    p.tables_only = query_flag(q, "tables_only");
-    if q.contains_key("compact") {
-        p.compact = query_flag(q, "compact");
-    } else if p.format == "json" {
-        // API JSON defaults to minimum-token compact form.
-        p.compact = true;
-    }
-    p.diff = query_flag(q, "diff");
-    p.full = query_flag(q, "full");
-    p.links_only = query_flag(q, "links_only");
-    p.outline_only = query_flag(q, "outline_only");
-    p.no_cache = query_flag(q, "no_cache");
-    p.ignore_robots = query_flag(q, "ignore_robots");
-    p.inline_links = query_flag(q, "inline_links");
-    if query_flag(q, "no_images") {
-        p.include_images = false;
-    }
-    if let Some(v) = q.get("click") {
-        p.click = Some(v.clone());
-    }
-    if let Some(v) = q.get("submit") {
-        p.submit = Some(v.clone());
-    }
-    if let Some(v) = q.get("fill") {
-        // fill=C1:value,C2:value (comma separated, colon split)
-        for pair in v.split(',') {
-            if let Some((k, val)) = pair.split_once(':') {
-                p.fills.push((k.trim().to_string(), val.to_string()));
-            }
-        }
-    }
-    // JSON-body fills arrive as fill__<ref> keys (see handle_client)
-    for (k, v) in q {
-        if let Some(id) = k.strip_prefix("fill__") {
-            p.fills.push((id.to_string(), v.clone()));
-        }
-    }
-    // Stage 1.1: the serve API must never read local files. A fill value
-    // starting with '@' is the CLI file-upload shorthand (build_form_submission
-    // reads the file at that path). Reject it on every serve route (GET query,
-    // POST form, JSON body) so a remote caller cannot use the serve API to
-    // exfiltrate local files. CLI --fill keeps the '@path' upload behaviour.
-    if let Some((id, _val)) = p.fills.iter().find(|(_, v)| v.starts_with('@')) {
-        return Err(format!(
-            "bad request: fill {} references a local file ('@'-prefixed value) which the serve API refuses; upload files via the CLI only",
-            id
-        ));
-    }
-    if p.full_json {
-        // Explicit readable schema beats the API compact-by-default.
-        p.compact = false;
-    }
-    Ok(p)
-}
-
-// ------------------------------------------------------------ minimal JSON body reading (for POST /fetch)
-
-/// Parse a JSON string starting at the opening quote in `s`.
-/// Returns (value, byte index just past the closing quote).
-fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
-    let b = s.as_bytes();
-    if b.first() != Some(&b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = 1usize;
-    while i < b.len() {
-        match b[i] {
-            b'"' => return Some((out, i + 1)),
-            b'\\' => {
-                let e = *b.get(i + 1)?;
-                match e {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{08}'),
-                    b'f' => out.push('\u{0c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = s.get(i + 2..i + 6)?;
-                        let mut code = u32::from_str_radix(hex, 16).ok()?;
-                        i += 6;
-                        // surrogate pair?
-                        if (0xD800..0xDC00).contains(&code) {
-                            let pair = s
-                                .get(i..i + 6)
-                                .filter(|p| p.starts_with("\\u"))
-                                .and_then(|p| u32::from_str_radix(&p[2..], 16).ok());
-                            if let Some(low) = pair.filter(|l| (0xDC00..0xE000).contains(l)) {
-                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                i += 6;
-                            } else {
-                                code = 0xFFFD;
-                            }
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                        continue;
-                    }
-                    _ => return None,
-                }
-                i += 2;
-            }
-            _ => {
-                let ch_len = util::utf8_len(b[i]);
-                let end = (i + ch_len).min(b.len());
-                out.push_str(&s[i..end]);
-                i = end;
-            }
-        }
-    }
-    None
-}
-
-fn json_value_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{}\"", key);
-    let start = body.find(&pat)?;
-    let rest = &body[start + pat.len()..];
-    let colon = rest.find(':')?;
-    Some(rest[colon + 1..].trim_start())
-}
-
-fn json_string_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    parse_json_string_at(rest).map(|(v, _)| v)
-}
-
-fn json_number_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        Some(digits)
-    }
-}
-
-fn json_bool_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    if rest.starts_with("true") {
-        Some("true".to_string())
-    } else if rest.starts_with("false") {
-        Some("false".to_string())
-    } else {
-        None
-    }
-}
-
-fn json_object_pairs(body: &str, key: &str) -> Option<Vec<(String, String)>> {
-    let rest = json_value_str(body, key)?;
-    let mut s = rest;
-    s = s.strip_prefix('{')?;
-    let mut pairs = Vec::new();
-    loop {
-        s = s.trim_start().trim_start_matches(',');
-        let s_trim = s.trim_start();
-        if s_trim.starts_with('}') {
-            break;
-        }
-        s = s_trim;
-        let (k, n1) = parse_json_string_at(s)?;
-        let after_key = s[n1..].trim_start();
-        let after_colon = after_key.strip_prefix(':')?.trim_start();
-        let (v, n2) = parse_json_string_at(after_colon)?;
-        pairs.push((k, v));
-        s = &after_colon[n2..];
-    }
-    Some(pairs)
-}
-
-/// Map internal error strings to HTTP status: client errors (bad params,
-/// invalid URL, unsupported scheme) are 400, everything else 502.
-fn serve_error_code(e: &str) -> u16 {
-    if e.starts_with("bad request:")
-        || e.starts_with("invalid URL")
-        || e.starts_with("unsupported scheme")
-        || e.starts_with("missing ")
-    {
-        400
-    } else {
-        502
-    }
-}
-
-fn http_response(code: u16, ctype: &str, body: &str) -> String {
-    let reason = match code {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        405 => "Method Not Allowed",
-        404 => "Not Found",
-        413 => "Payload Too Large",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "OK",
-    };
-    format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        code,
-        reason,
-        ctype,
-        body.len(),
-        body
-    )
-}
-
-const MAXHTTP_BODY: usize = 1_000_000;
-
-/// `serve` auth: when a token is configured, require it as
-/// `Authorization: Bearer <t>` or `X-Termagent-Token: <t>`. The header
-/// parser lowercases values and the configured token is lowercased to
-/// match, so comparison is case-insensitive.
-fn serve_token_ok(auth: &str, xtok: &str, expected: &str) -> bool {
-    // The Authorization scheme "Bearer" is case-insensitive (RFC 7235),
-    // but the token VALUE is compared case-sensitively (Stage 1.2 — it is
-    // never lowercased, so "AbC" and "abc" are different tokens).
-    let bearer = auth
-        .strip_prefix("bearer ")
-        .or_else(|| auth.strip_prefix("Bearer "))
-        .or_else(|| auth.strip_prefix("BEARER "))
-        .map(|s| s.trim())
-        .unwrap_or("");
-    (!bearer.is_empty() && bearer == expected)
-        || (!xtok.trim().is_empty() && xtok.trim() == expected)
-}
-
-/// Split a Host header value into (host, port). Handles IPv6 literals in
-/// brackets (`[::1]:8787`) and a bare host with no port.
-fn split_host_port(host_header: &str) -> (String, Option<u16>) {
-    let h = host_header.trim();
-    if let Some(rest) = h.strip_prefix('[') {
-        // IPv6 literal: [addr] or [addr]:port
-        if let Some(bracket_end) = rest.find(']') {
-            let addr = &rest[..bracket_end];
-            let after = &rest[bracket_end + 1..];
-            let port = if let Some(p) = after.strip_prefix(':') {
-                p.parse::<u16>().ok()
-            } else {
-                None
-            };
-            return (addr.to_string(), port);
-        }
-    }
-    if let Some((h, p)) = h.rsplit_once(':') {
-        // Only treat the last colon as host:port if the part after it is
-        // a pure number (a bare IPv6 has no port and contains many colons).
-        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-            return (h.to_string(), p.parse::<u16>().ok());
-        }
-    }
-    (h.to_string(), None)
-}
-
-/// True when a loopback host name/address is equivalent to the bound host.
-/// Used to accept the common loopback aliases (127.0.0.1 / localhost / ::1)
-/// regardless of which one the server was bound to.
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host,
-        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0"
-    )
-}
-
-/// Validate the Host header against the address the server is bound to.
-/// Accepts the bound host (with its port) and, when the bound host is a
-/// loopback address, the other loopback aliases. Rejects anything else —
-/// this stops Host-header injection / DNS-rebinding at the HTTP layer.
-fn host_header_ok(host_header: &str, bound_host: &str, bound_port: u16) -> bool {
-    if host_header.trim().is_empty() {
-        return false;
-    }
-    let (h, port) = split_host_port(host_header);
-    // A missing port means the default HTTP port (80).
-    let port_ok = match port {
-        Some(p) => p == bound_port,
-        None => bound_port == 80,
-    };
-    if !port_ok {
-        return false;
-    }
-    if h == bound_host {
-        return true;
-    }
-    // Loopback alias equivalence: bound to one loopback name, client used
-    // another (all resolve to the same local interface).
-    if is_loopback_host(bound_host) && is_loopback_host(&h) {
-        return true;
-    }
-    false
-}
-
-/// Validate a cross-site Origin header. Returns true when the Origin is
-/// absent (non-browser client such as curl — allowed) or when it is
-/// same-origin with the request's Host header (same scheme, host and port).
-fn origin_ok(origin: &str, host_header: &str) -> bool {
-    let origin = origin.trim();
-    if origin.is_empty() {
-        return true; // no Origin: not a browser cross-site request
-    }
-    // Origin = scheme://host[:port][/path...]
-    let (scheme, without_scheme) = match origin.split_once("://") {
-        Some((s, rest)) => (s.to_ascii_lowercase(), rest),
-        None => return false,
-    };
-    // Serve mode is HTTP-only; an Origin on a different scheme is cross-origin.
-    if scheme != "http" {
-        return false;
-    }
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    let (oh, op) = split_host_port(authority);
-    let (hh, hp) = split_host_port(host_header);
-    oh == hh && op == hp
-}
-
-/// Read one HTTP line with a hard cap (bytes). Returns None on EOF/error.
-/// An overlong line yields the sentinel "\u{1}TOO-LONG" so callers can
-/// answer 400 instead of buffering unbounded attacker input.
-fn read_line_capped(reader: &mut BufReader<TcpStream>, cap: u64) -> Option<String> {
-    let mut s = String::new();
-    match reader.by_ref().take(cap).read_line(&mut s) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => {
-            if (s.len() as u64) >= cap && !s.ends_with('\n') {
-                Some("\u{1}TOO-LONG".to_string())
-            } else {
-                Some(s)
-            }
-        }
-    }
-}
-
-fn handle_client(
-    mut stream: TcpStream,
-    base_params: FetchParams,
-    bound_host: &str,
-    bound_port: u16,
-) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-    let request_line = match read_line_capped(&mut reader, 8192) {
-        Some(s) => s,
-        None => return,
-    };
-    if request_line == "\u{1}TOO-LONG" {
-        let _ = stream.write_all(
-            http_response(400, "application/json", "{\"error\":\"header too large\"}").as_bytes(),
-        );
-        return;
-    }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        let _ = stream.write_all(
-            http_response(400, "application/json", "{\"error\":\"bad request\"}").as_bytes(),
-        );
-        return;
-    }
-    let method = parts[0].to_string();
-    let target = parts[1].to_string();
-    let mut content_length: usize = 0;
-    let mut header_count: usize = 0;
-    let mut content_type_hdr = String::new();
-    let mut auth_hdr = String::new();
-    let mut token_hdr = String::new();
-    let mut host_hdr = String::new();
-    let mut origin_hdr = String::new();
-    loop {
-        match read_line_capped(&mut reader, 8192) {
-            None => break,
-            Some(h) => {
-                if h == "\u{1}TOO-LONG" {
-                    let _ = stream.write_all(
-                        http_response(400, "application/json", "{\"error\":\"header too large\"}")
-                            .as_bytes(),
-                    );
-                    return;
-                }
-                let t = h.trim().to_ascii_lowercase();
-                if t.is_empty() {
-                    break;
-                }
-                header_count += 1;
-                if header_count > 256 {
-                    let _ = stream.write_all(
-                        http_response(400, "application/json", "{\"error\":\"too many headers\"}")
-                            .as_bytes(),
-                    );
-                    return;
-                }
-                if let Some(v) = t.strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                }
-                if let Some(v) = t.strip_prefix("content-type:") {
-                    content_type_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("authorization:") {
-                    auth_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("x-termagent-token:") {
-                    token_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("host:") {
-                    host_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("origin:") {
-                    origin_hdr = v.trim().to_string();
-                }
-            }
-        }
-    }
-    if let Some(tok) = base_params.serve_token.as_deref() {
-        if !serve_token_ok(&auth_hdr, &token_hdr, tok) {
-            let _ = stream.write_all(http_response(401, "application/json", "{\"error\":\"unauthorized: pass Authorization: Bearer <token> or X-Termagent-Token: <token>\"}").as_bytes());
-            return;
-        }
-    }
-    // Stage 1.2: validate Host and Origin. A missing/foreign Host (Host-header
-    // injection, DNS-rebinding at the HTTP layer) or a cross-site Origin
-    // (browser CSRF-style request) is rejected. Non-browser clients that send
-    // no Origin are allowed.
-    if !host_header_ok(&host_hdr, bound_host, bound_port) {
-        let _ = stream.write_all(
-            http_response(
-                400,
-                "application/json",
-                "{\"error\":\"bad request: unexpected Host header\"}",
-            )
-            .as_bytes(),
-        );
-        return;
-    }
-    if !origin_ok(&origin_hdr, &host_hdr) {
-        let _ = stream.write_all(
-            http_response(
-                403,
-                "application/json",
-                "{\"error\":\"forbidden: cross-site Origin not allowed\"}",
-            )
-            .as_bytes(),
-        );
-        return;
-    }
-    if method != "GET" && method != "POST" {
-        let _ = stream.write_all(
-            http_response(
-                405,
-                "application/json",
-                "{\"error\":\"method not allowed\"}",
-            )
-            .as_bytes(),
-        );
-        return;
-    }
-    if content_length > MAXHTTP_BODY {
-        let _ = stream.write_all(
-            http_response(
-                413,
-                "application/json",
-                "{\"error\":\"request body too large\"}",
-            )
-            .as_bytes(),
-        );
-        return;
-    }
-    let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        let _ = reader.read_exact(&mut body_bytes);
-    }
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-
-    let (path, qs) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.clone(), String::new()),
-    };
-    let mut query = parse_query(&qs);
-    let mut paste_source: Option<String> = None;
-    if method == "POST" && !body_str.is_empty() {
-        let trimmed = body_str.trim_start();
-        if trimmed.starts_with('<')
-            || (content_type_hdr.contains("text/html") && looks_like_html(&body_str))
-        {
-            // Pasted page source (agent paste API): extract like `paste`.
-            paste_source = Some(body_str.clone());
-        } else if trimmed.starts_with('{') {
-            // JSON body: pull the known fields out of the flat object.
-            for key in [
-                "url", "format", "query", "section", "click", "submit", "fill", "q", "engine",
-                "jar", "filter",
-            ] {
-                if let Some(v) = json_string_value(&body_str, key) {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            for key in [
-                "max_tokens",
-                "chunk",
-                "chunk_size",
-                "timeout",
-                "max_bytes",
-                "max",
-                "open",
-                "top",
-                "page",
-                "depth",
-                "max_pages",
-            ] {
-                // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
-                if let Some(v) =
-                    json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
-                {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            for key in [
-                "diff",
-                "full",
-                "links_only",
-                "outline_only",
-                "no_cache",
-                "ignore_robots",
-                "inline_links",
-                "no_images",
-                "compact",
-                "tables_only",
-                "min",
-                "full_json",
-                "no_links",
-                "structured_only",
-                "tables_json",
-            ] {
-                if let Some(v) =
-                    json_bool_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
-                {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            if let Some(pairs) = json_object_pairs(&body_str, "fills") {
-                for (k, v) in pairs {
-                    query.entry(format!("fill__{}", k)).or_insert(v);
-                }
-            }
-        } else {
-            for (k, v) in parse_query(&body_str) {
-                query.entry(k).or_insert(v);
-            }
-        }
-    }
-    // Form submission is state-changing (it POSTs data to a remote site);
-    // a GET request must never trigger it. Reject GET /fetch with submit=<ref>.
-    if method == "GET" && query.contains_key("submit") {
-        let _ = stream.write_all(
-            http_response(
-                405,
-                "application/json",
-                "{\"error\":\"submit requires POST\"}",
-            )
-            .as_bytes(),
-        );
-        return;
-    }
-    let (code, ctype, resp_body): (u16, &str, String) = if path == "/health" {
-        (
-            200,
-            "application/json",
-            format!(
-                "{{\"ok\":true,\"tool\":\"termagent\",\"schema\":{},\"version\":\"{}\"}}",
-                SCHEMA, VERSION
-            ),
-        )
-    } else if path == "/" {
-        (
-            200,
-            "text/plain; charset=utf-8",
-            "termagent — terminal browser for AI agents\n\nGET /health\nGET /fetch?url=<url>&format=json|md|text&max_tokens=<n>&chunk=<k>&query=<text>&section=<heading>&tables_only=1&diff=1&compact=1&min=1&full_json=1&no_links=1&links_only=1&outline_only=1&click=<L#>&submit=<C#>&fill=C1:value\nPOST /fetch (form body, JSON {\"url\":...}, or pasted HTML via Content-Type: text/html)\nGET /search?q=<words>&max=<n>&open=<R#>\nGET /source?q=<words>&top=<n>&max_tokens=<n>\n".to_string(),
-        )
-    } else if path == "/fetch" && paste_source.is_some() {
-        let src = paste_source.as_deref().unwrap_or("");
-        match params_from_query(&base_params, &query) {
-            Err(e) => (
-                400,
-                "application/json",
-                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-            ),
-            Ok(p) => {
-                let base = p
-                    .base
-                    .clone()
-                    .unwrap_or_else(|| "https://local.invalid/".to_string());
-                let (res, page) = source_page(src, &base, &p, "paste");
-                let mut rp = p.clone();
-                rp.url = "paste".to_string();
-                match render_output(&rp, &res, &page, &[]) {
-                    Ok(out) => {
-                        let ct = if rp.format == "json" {
-                            "application/json"
-                        } else if rp.format == "text" {
-                            "text/plain; charset=utf-8"
-                        } else {
-                            "text/markdown; charset=utf-8"
-                        };
-                        (200, ct, out)
-                    }
-                    Err(e) => (
-                        serve_error_code(&e),
-                        "application/json",
-                        format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-                    ),
-                }
-            }
-        }
-    } else if path == "/fetch" {
-        match params_from_query(&base_params, &query) {
-            Err(e) => (
-                400,
-                "application/json",
-                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-            ),
-            Ok(p) => {
-                if p.url.is_empty() {
-                    (
-                        400,
-                        "application/json",
-                        "{\"error\":\"missing url\"}".to_string(),
-                    )
-                } else {
-                    match execute_fetch(&p) {
-                        Ok(out) => {
-                            let ct = if p.format == "json" {
-                                "application/json"
-                            } else if p.format == "text" {
-                                "text/plain; charset=utf-8"
-                            } else {
-                                "text/markdown; charset=utf-8"
-                            };
-                            (200, ct, out)
-                        }
-                        Err(e) => {
-                            let code = serve_error_code(&e);
-                            (
-                                code,
-                                "application/json",
-                                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    } else if path == "/search" {
-        match params_from_query(&base_params, &query) {
-            Err(e) => (
-                400,
-                "application/json",
-                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-            ),
-            Ok(p) => {
-                let q = query.get("q").cloned().unwrap_or_default();
-                if q.is_empty() {
-                    (
-                        400,
-                        "application/json",
-                        "{\"schema\":1,\"error\":\"missing q\"}".to_string(),
-                    )
-                } else {
-                    let max: usize = query
-                        .get("max")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(10)
-                        .clamp(1, 20);
-                    match search_results(
-                        &p,
-                        &q,
-                        max,
-                        query.get("engine").map(|s| s.as_str()).unwrap_or(""),
-                        query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1),
-                    ) {
-                        Err(e) => (
-                            serve_error_code(&e),
-                            "application/json",
-                            format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-                        ),
-                        Ok(results) => {
-                            let open_raw = query.get("open");
-                            let open_n = open_raw.and_then(|v| v.parse::<usize>().ok());
-                            let open_bad = open_raw.is_some() && open_n.is_none();
-                            let ct = if p.format == "text" {
-                                "text/plain; charset=utf-8"
-                            } else if p.format == "md" {
-                                "text/markdown; charset=utf-8"
-                            } else {
-                                "application/json"
-                            };
-                            if open_bad
-                                || open_n.map(|n| n == 0 || n > results.len()).unwrap_or(false)
-                            {
-                                (400, "application/json", format!("{{\"schema\":{},\"error\":\"open out of range ({} results)\"}}", SCHEMA, results.len()))
-                            } else if let Some(n) = open_n {
-                                let mut p2 = p.clone();
-                                p2.url = results[n - 1].url.clone();
-                                match execute_fetch(&p2) {
-                                    Ok(out) => (200, ct, out),
-                                    Err(e) => (
-                                        serve_error_code(&e),
-                                        "application/json",
-                                        format!(
-                                            "{{\"schema\":{},\"error\":{}}}",
-                                            SCHEMA,
-                                            json_str(&e)
-                                        ),
-                                    ),
-                                }
-                            } else {
-                                (200, ct, render_search(&p, &q, &results))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if path == "/source" {
-        match params_from_query(&base_params, &query) {
-            Err(e) => (
-                400,
-                "application/json",
-                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-            ),
-            Ok(p) => {
-                let q = query.get("q").cloned().unwrap_or_default();
-                if q.is_empty() {
-                    (
-                        400,
-                        "application/json",
-                        "{\"schema\":1,\"error\":\"missing q\"}".to_string(),
-                    )
-                } else {
-                    let top: usize = query
-                        .get("top")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(3)
-                        .clamp(1, 5);
-                    let budget = p.max_tokens.unwrap_or(2000);
-                    match gather_sources(&p, &q, top) {
-                        Err(e) => (
-                            serve_error_code(&e),
-                            "application/json",
-                            format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-                        ),
-                        Ok((pages, failed)) => {
-                            let items = build_sources(&q, pages, budget);
-                            let ct = if p.format == "text" {
-                                "text/plain; charset=utf-8"
-                            } else if p.format == "md" {
-                                "text/markdown; charset=utf-8"
-                            } else {
-                                "application/json"
-                            };
-                            (200, ct, render_source(&p, &q, &items, failed))
-                        }
-                    }
-                }
-            }
-        }
-    } else if path == "/crawl" {
-        match params_from_query(&base_params, &query) {
-            Err(e) => (
-                400,
-                "application/json",
-                format!("{{\"schema\":{},\"error\":{}}}", SCHEMA, json_str(&e)),
-            ),
-            Ok(mut p) => {
-                let url = query.get("url").cloned().unwrap_or_default();
-                if url.is_empty() {
-                    (
-                        400,
-                        "application/json",
-                        "{\"schema\":1,\"error\":\"missing url\"}".to_string(),
-                    )
-                } else {
-                    if let Some(d) = query.get("depth").and_then(|v| v.parse::<usize>().ok()) {
-                        p.depth = d.min(5);
-                    }
-                    if let Some(mp) = query.get("max_pages").and_then(|v| v.parse::<usize>().ok()) {
-                        p.max_pages = mp.clamp(1, 200);
-                    }
-                    if let Some(f) = query.get("filter") {
-                        p.filters = f
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                    }
-                    let mut lines: Vec<String> = Vec::new();
-                    crawl_core(&p, &url, &mut |line: &str| {
-                        lines.push(line.to_string());
-                        true
-                    });
-                    (200, "application/x-ndjson", lines.join("\n"))
-                }
-            }
-        }
-    } else {
-        (404, "application/json", "{\"error\":\"not found; routes: / /health /fetch?url=... /search?q=... /source?q=... /crawl?url=...\"}".to_string())
-    };
-    let _ = stream.write_all(http_response(code, ctype, &resp_body).as_bytes());
-    let _ = stream.flush();
-}
-
-/// Generate a random 256-bit serve token as 64 lowercase hex chars.
-/// Reads /dev/urandom on Unix; falls back to a time+pid+address mix on
-/// other platforms. Never used for anything but an unguessable bearer
-/// token, so a cryptographically-strong source is the right call.
-fn generate_serve_token() -> String {
-    let mut buf = [0u8; 32];
-    #[cfg(unix)]
-    {
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            if f.read_exact(&mut buf).is_ok() {
-                return buf.iter().fold(String::new(), |mut acc, b| {
-                    use std::fmt::Write;
-                    write!(acc, "{:02x}", b).unwrap();
-                    acc
-                });
-            }
-        }
-    }
-    // Fallback (non-Unix or /dev/urandom unavailable): mix time, pid and
-    // a per-process counter. Not cryptographic, but the token is still
-    // unpredictable to a network peer without local access.
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ (std::process::id() as u64)
-        ^ 0x9e37_79b9_7f4a_7c15;
-    for b in buf.iter_mut() {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *b = (seed >> 33) as u8;
-    }
-    buf.iter().fold(String::new(), |mut acc, b| {
-        use std::fmt::Write;
-        write!(acc, "{:02x}", b).unwrap();
-        acc
-    })
-}
-
-fn run_serve(cli: &Cli) -> i32 {
-    let addr = format!("{}:{}", cli.host, cli.port);
-    let listener = match std::net::TcpListener::bind(&addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("error binding {}: {}", addr, e);
-            return 1;
-        }
-    };
-    eprintln!(
-        "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
-        addr, cli.host
-    );
-    // Stage 1.2: a token is always required in serve mode. If the operator
-    // did not supply one, generate a random one so the port is never an
-    // open fetch proxy. The token is compared case-sensitively (it is NOT
-    // lowercased), so "AbC" and "abc" are different tokens.
-    let (serve_token, token_generated) = match cli.serve_token.as_deref() {
-        Some(t) if !t.trim().is_empty() => (t.to_string(), false),
-        _ => (generate_serve_token(), true),
-    };
-    if token_generated {
-        eprintln!(
-            "serve token: no --serve-token given; generated a random one: {} (pass it as Authorization: Bearer <token> or X-Termagent-Token: <token>)",
-            serve_token
-        );
-    }
-    let is_local = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if !is_local {
-        eprintln!(
-            "warning: binding {} exposes the fetch proxy to the network; ensure the serve token is secret and consider a firewall/reverse proxy.",
-            cli.host
-        );
-    }
-    let mut base_params = cli.params.clone();
-    base_params.serve_token = Some(serve_token);
-    // Stage 1.3: block loopback/private/link-local/ULA/unspecified by
-    // default in serve mode; --serve-allow-private opts back in.
-    if !cli.serve_allow_private {
-        base_params.block_non_public = true;
-    }
-    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if active.load(std::sync::atomic::Ordering::SeqCst) >= 64 {
-            let _ = stream.write_all(
-                http_response(503, "application/json", "{\"error\":\"too busy\"}").as_bytes(),
-            );
-            continue;
-        }
-        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let bp = base_params.clone();
-        let counter = active.clone();
-        let bh = cli.host.clone();
-        let bp_port = cli.port;
-        std::thread::spawn(move || {
-            handle_client(stream, bp, bh.as_str(), bp_port);
-            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-    0
 }
 
 // ---------------------------------------------------------------- texts
@@ -5297,6 +3950,90 @@ mod tests9 {
 mod tests10 {
     use super::*;
     #[test]
+    fn serve_json_strict_parse_and_forged_key_immunity() {
+        // A "url" inside a nested object or a string value must not
+        // shadow the real top-level member (parsed-key lookup).
+        let mut q: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(
+            r#"{"a":{"url":"inner"},"note":"see \"url\" here","url":"outer"}"#,
+            &mut q,
+        )
+        .unwrap();
+        assert_eq!(q.get("url").map(|s| s.as_str()), Some("outer"));
+        // A nested-only "url" is NOT a top-level parameter.
+        let mut q2: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(r#"{"a":{"url":"inner"}}"#, &mut q2).unwrap();
+        assert!(!q2.contains_key("url"));
+        // Invalid JSON is refused wholesale (caller answers 400) — no
+        // substring fallback, no repeated/trailing commas, no trailing
+        // garbage smuggling a second document.
+        for bad in [
+            r#"{"url":"x""#,          // truncated
+            r#"{"url":"x"} garbage"#, // trailing content
+            r#"{"url":"x",,}"#,       // repeated comma
+            r#"{,"url":"x"}"#,        // leading comma
+            r#"{"url":"x",}"#,        // trailing comma
+            r#"{"url" "x"}"#,         // missing colon
+            r#"[1,2]"#,               // non-object top level
+            r#""just a string""#,
+            "",
+        ] {
+            let mut qq: HashMap<String, String> = HashMap::new();
+            assert!(
+                serve_json_into_query(bad, &mut qq).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+        // Numbers, bools, numeric strings and the fills object merge.
+        let mut q3: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(
+            r#"{"url":"u1","max_tokens":42,"chunk":"7","full":true,"min":"1","fills":{"C1":"v1","C2":"v \"q\""}}"#,
+            &mut q3,
+        )
+        .unwrap();
+        assert_eq!(q3.get("url").map(|s| s.as_str()), Some("u1"));
+        assert_eq!(q3.get("max_tokens").map(|s| s.as_str()), Some("42"));
+        assert_eq!(q3.get("chunk").map(|s| s.as_str()), Some("7"));
+        assert_eq!(q3.get("full").map(|s| s.as_str()), Some("true"));
+        assert_eq!(q3.get("min").map(|s| s.as_str()), Some("1"));
+        assert_eq!(q3.get("fill__C1").map(|s| s.as_str()), Some("v1"));
+        assert_eq!(q3.get("fill__C2").map(|s| s.as_str()), Some("v \"q\""));
+    }
+
+    #[test]
+    fn repl_line_reader_caps_and_drains() {
+        let mut r: &[u8] = b"short line\nabcdefghij\nnext\n";
+        assert_eq!(read_repl_line(&mut r, 5), Some(("short".to_string(), true)));
+        // second over-cap line likewise truncated + drained
+        assert_eq!(read_repl_line(&mut r, 5), Some(("abcde".to_string(), true)));
+        assert_eq!(
+            read_repl_line(&mut r, 5),
+            Some(("next\n".to_string(), false))
+        );
+        assert_eq!(read_repl_line(&mut r, 5), None);
+
+        let mut r: &[u8] = b"abcde\n";
+        assert_eq!(
+            read_repl_line(&mut r, 5),
+            Some(("abcde\n".to_string(), false))
+        );
+        let mut r: &[u8] = b"eof-no-newline";
+        assert_eq!(
+            read_repl_line(&mut r, 100),
+            Some(("eof-no-newline".to_string(), false))
+        );
+        let mut r: &[u8] = b"";
+        assert_eq!(read_repl_line(&mut r, 5), None);
+        // cap cutting a multibyte char: lossy replacement, truncated=true
+        let mut r: &[u8] = "héllo\n".as_bytes();
+        let (s, trunc) = read_repl_line(&mut r, 2).unwrap();
+        assert!(
+            trunc && s.starts_with('h') && s.contains('\u{fffd}'),
+            "s={s:?}"
+        );
+    }
+
+    #[test]
     fn nul_bytes_stripped_from_text() {
         let doc = crate::html::parse("<p>a\0b\0c</p>");
         assert_eq!(doc.subtree_text(0, 8), "abc");
@@ -5358,6 +4095,80 @@ mod tests10 {
             "zero budget leaked content: {}",
             out
         );
+    }
+    #[test]
+    fn budget_mode_cjk_and_escape_overshoot() {
+        // Regression: the old char-based cut (budget*4 chars) overshot the
+        // token budget ~4x on CJK text, and the first-chunk exemption let
+        // one oversized chunk through unbounded. The content payload must
+        // now fit the budget in both md and (escaped) json modes.
+        let md = "日本語のテキストですこれは予算テストです。".repeat(60);
+        let page = Page {
+            title: "T".to_string(),
+            description: String::new(),
+            markdown: md,
+            plain: String::new(),
+            outline: Vec::new(),
+            links: Vec::new(),
+            controls: Vec::new(),
+            main_tag: "body(fallback)".to_string(),
+            dropped_dup_lines: 0,
+            tables: 0,
+            structured: String::new(),
+            tables_data: Vec::new(),
+        };
+        let res = FetchResult {
+            requested_url: "https://ex.com/".to_string(),
+            final_url: "https://ex.com/".to_string(),
+            status: 200,
+            content_type: "text/html".to_string(),
+            body: "<p>x</p>".to_string(),
+            body_bytes: b"<p>x</p>".to_vec(),
+            from_cache: false,
+            elapsed_ms: 0,
+            redirects: 0,
+        };
+        for fmt in ["md", "json"] {
+            let params = FetchParams {
+                max_tokens: Some(80),
+                format: fmt.to_string(),
+                ..Default::default()
+            };
+            let out = render_output(&params, &res, &page, &[]).unwrap();
+            // Extract the content payload (md: whole body; json: "c":"...").
+            let content_est = if fmt == "json" {
+                // The escaped content must itself fit: measure the raw
+                // "c" payload by finding it between markers.
+                let start = out.find("\"c\":\"").expect("json content field");
+                let payload = &out[start + 5..];
+                // payload runs to the closing quote before } — escaped
+                // quotes inside are \" so the field ends at an unescaped ".
+                let mut end = payload.len();
+                let bytes = payload.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                        end = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                est_tokens(&payload[..end])
+            } else {
+                est_tokens(&out)
+            };
+            assert!(
+                content_est <= 80,
+                "{} mode content est {} > budget 80 (out starts {:?})",
+                fmt,
+                content_est,
+                &out[..out.len().min(120)]
+            );
+        }
+        // fit_content_budget escape awareness direct check.
+        let with_newlines = "line\n".repeat(200);
+        let fitted = fit_content_budget(&with_newlines, 40, true);
+        assert!(est_tokens(&json_str(&fitted)) <= 40);
     }
     #[test]
     fn plain_page_strips_controls() {
@@ -5626,12 +4437,224 @@ mod stage1_security {
     // ---- Stage 1.3: token generation -------------------------------
 
     #[test]
+    #[cfg(unix)]
     fn generated_token_is_nonempty_hex() {
-        let t = generate_serve_token();
+        // OS-CSPRNG backed; None (refuse to serve) only when unavailable.
+        let t = generate_serve_token().expect("unix /dev/urandom");
         assert_eq!(t.len(), 64, "256-bit hex token");
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "hex only: {}", t);
         // Two generations differ (randomness).
-        let t2 = generate_serve_token();
+        let t2 = generate_serve_token().expect("unix /dev/urandom");
         assert_ne!(t, t2);
+    }
+}
+
+#[cfg(test)]
+mod serve_live_tests {
+    use super::*;
+
+    /// Serve one raw HTTP request through the real `handle_client` on a
+    /// loopback socket and return the raw response. `{PORT}` in the
+    /// template is replaced with the actual bound port (as a Host header
+    /// would need). `half_close` shuts down the write side after sending
+    /// (for short-body tests).
+    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let raw = template.replace("{PORT}", &port.to_string());
+        let params = FetchParams {
+            serve_token: Some(token.to_string()),
+            block_non_public: true,
+            ..Default::default()
+        };
+        let host = "127.0.0.1".to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, params, &host, port);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(raw.as_bytes()).unwrap();
+        if half_close {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        let _ = server.join();
+        resp
+    }
+
+    fn health_req(extra_headers: &str) -> String {
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\n{extra_headers}\r\n")
+    }
+
+    #[test]
+    fn serve_token_value_casing_preserved_end_to_end() {
+        // Unit level: scheme case-insensitive, value case-sensitive.
+        assert!(serve_token_ok("BEARER AbC-Tok", "", "AbC-Tok"));
+        assert!(serve_token_ok("bearer AbC-Tok", "", "AbC-Tok"));
+        assert!(!serve_token_ok("bearer abc-tok", "", "AbC-Tok"));
+        assert!(!serve_token_ok("", "abc-tok", "AbC-Tok"));
+        assert!(serve_token_ok("", "AbC-Tok", "AbC-Tok"));
+        // End to end over a socket: header VALUES keep their casing
+        // (regression: whole-line lowercasing accepted wrong-case tokens).
+        let ok = serve_roundtrip(
+            &health_req("Authorization: Bearer AbC-Tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "exact-case token: {ok:.80}");
+        let bad = serve_roundtrip(
+            &health_req("Authorization: Bearer abc-tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            bad.starts_with("HTTP/1.1 401 Unauthorized"),
+            "wrong-case token must be 401: {bad:.80}"
+        );
+        // X- token header: NAME casing irrelevant, VALUE case-sensitive.
+        let ok2 = serve_roundtrip(
+            &health_req("X-TERMAGENT-TOKEN: AbC-Tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            ok2.starts_with("HTTP/1.1 200"),
+            "X- header exact: {ok2:.80}"
+        );
+        let bad2 = serve_roundtrip(
+            &health_req("x-termagent-token: abc-tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            bad2.starts_with("HTTP/1.1 401"),
+            "X- wrong case: {bad2:.80}"
+        );
+    }
+
+    #[test]
+    fn serve_rejects_bad_content_length_chunked_and_short_bodies() {
+        let tok = "tok123";
+        // Conflicting duplicate Content-Length -> 400
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "conflicting CL: {r:.80}");
+        // Identical duplicate Content-Length is harmless -> 200
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "identical CL dup: {r:.80}");
+        // Unparsable Content-Length -> 400
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: abc\r\n\r\n"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "garbage CL: {r:.80}");
+        // Chunked request body -> 501 (never silently dropped)
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+            tok,
+            false,
+        );
+        assert!(
+            r.starts_with("HTTP/1.1 501 Not Implemented"),
+            "chunked: {r:.80}"
+        );
+        // Body shorter than Content-Length (EOF mid-body) -> 400, never a
+        // zero-padded partial body processed as complete
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 100\r\n\r\nshort"
+            ),
+            tok,
+            true,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "short body: {r:.80}");
+    }
+
+    #[test]
+    fn serve_json_body_strict_over_socket() {
+        let tok = "tok123";
+        // Invalid JSON -> 400 (no substring recovery)
+        let body = "{\"url\":xxx}";
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "invalid JSON: {r:.120}");
+        assert!(r.contains("invalid JSON body"), "resp: {r:.160}");
+        // A forged "url" inside a string value is NOT a parameter: the
+        // request has no top-level url and must fail as missing-url
+        // rather than fetching the forged target.
+        let body2 = r#"{"note":"\"url\":\"http://127.0.0.1:9/x\"","format":"json"}"#;
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body2.len(),
+                body2
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "forged key: {r:.120}");
+        assert!(r.contains("missing url"), "resp: {r:.160}");
+        assert!(!r.contains("127.0.0.1:9"), "forged target leaked: {r:.160}");
+    }
+
+    #[test]
+    fn serve_origin_rejection_has_reason_phrase() {
+        let r = serve_roundtrip(
+            &health_req("Authorization: Bearer tok123\r\nOrigin: http://evil.example:9999\r\n"),
+            "tok123",
+            false,
+        );
+        assert!(
+            r.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-origin: {r:.80}"
+        );
+    }
+
+    #[test]
+    fn serve_params_clamped_and_fill_escapes() {
+        let base = FetchParams::default();
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("timeout".into(), "99999".into());
+        q.insert("max_bytes".into(), "999999999999".into());
+        q.insert("chunk_size".into(), "999999999".into());
+        let p = params_from_query(&base, &q).unwrap();
+        assert_eq!(p.timeout, 300);
+        assert_eq!(p.max_bytes, 32 * 1024 * 1024);
+        assert_eq!(p.chunk_size, 100_000);
+        // fill escapes: \, and \: are literal separators inside values
+        let mut q2: HashMap<String, String> = HashMap::new();
+        q2.insert("fill".into(), r"C1:a\,b\:c,C2:x\\y".to_string());
+        let p2 = params_from_query(&base, &q2).unwrap();
+        assert_eq!(
+            p2.fills,
+            vec![
+                ("C1".to_string(), "a,b:c".to_string()),
+                ("C2".to_string(), "x\\y".to_string()),
+            ]
+        );
     }
 }
