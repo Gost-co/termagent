@@ -206,16 +206,32 @@ fn jar_name_valid(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn cookie_file(dir: &Path, jar: Option<&str>) -> PathBuf {
-    match jar {
-        Some(n) if jar_name_valid(n) => dir.join("jars").join(format!("{}.tsv", n)),
-        _ => dir.join("cookies.tsv"),
+pub(crate) fn validate_jar_name(name: &str) -> Result<(), String> {
+    if jar_name_valid(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid cookie jar name {:?}: use ASCII letters, digits, '.', '_' or '-'",
+            name
+        ))
     }
 }
 
-/// Delete a jar's cookies (logout). Returns true if a file was removed.
-pub fn clear_jar(dir: &Path, jar: Option<&str>) -> bool {
-    std::fs::remove_file(cookie_file(dir, jar)).is_ok()
+fn cookie_file(dir: &Path, jar: Option<&str>) -> Result<PathBuf, String> {
+    match jar {
+        None => Ok(dir.join("cookies.tsv")),
+        Some(n) => {
+            validate_jar_name(n)?;
+            Ok(dir.join("jars").join(format!("{}.tsv", n)))
+        }
+    }
+}
+
+/// Delete a jar's cookies (logout). Invalid jar names are errors, never a
+/// request to clear the default jar.
+pub fn clear_jar(dir: &Path, jar: Option<&str>) -> Result<bool, String> {
+    let path = cookie_file(dir, jar)?;
+    Ok(std::fs::remove_file(path).is_ok())
 }
 
 /// A single stored cookie with its RFC 6265 attributes that affect sending.
@@ -338,7 +354,11 @@ fn load_cookies(
     request_path: &str,
     jar: Option<&str>,
 ) -> String {
-    let txt = match std::fs::read_to_string(cookie_file(dir, jar)) {
+    let path = match cookie_file(dir, jar) {
+        Ok(path) => path,
+        Err(_) => return String::new(),
+    };
+    let txt = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return String::new(),
     };
@@ -449,7 +469,10 @@ fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
         None => 0,
     };
     let deleting = max_age.is_some_and(|n| n <= 0);
-    let path_file = cookie_file(dir, jar);
+    let path_file = match cookie_file(dir, jar) {
+        Ok(path) => path,
+        Err(_) => return,
+    };
     let mut cookies: Vec<StoredCookie> = std::fs::read_to_string(&path_file)
         .unwrap_or_default()
         .lines()
@@ -1109,6 +1132,9 @@ pub fn fetch(
     opts: &FetchOpts,
     req: &Request,
 ) -> Result<FetchResult, String> {
+    if let Some(name) = opts.jar.as_deref() {
+        validate_jar_name(name)?;
+    }
     let t0 = std::time::Instant::now();
     // SSRF guard (serve mode): pin DNS answers. A pre-flight
     // `host_is_non_public` check alone is a TOCTOU hole — an attacker
@@ -1674,11 +1700,12 @@ mod patchd_tests {
             "sess=work"
         );
         assert_eq!(load_cookies(&dir, "ex.com", "https", "/", None), "");
-        // traversal / path separators fall back to the default jar
-        assert_eq!(cookie_file(&dir, Some("../evil")), cookie_file(&dir, None));
-        assert_eq!(cookie_file(&dir, Some("a/b")), cookie_file(&dir, None));
-        assert_eq!(cookie_file(&dir, Some("..")), cookie_file(&dir, None));
-        assert!(clear_jar(&dir, Some("work")));
+        // Invalid names are errors and never select the default jar.
+        for name in ["../evil", "a/b", "..", "my work", "a@b.com", "../x"] {
+            assert!(cookie_file(&dir, Some(name)).is_err(), "name: {}", name);
+            assert!(validate_jar_name(name).is_err(), "name: {}", name);
+        }
+        assert!(clear_jar(&dir, Some("work")).unwrap());
         assert_eq!(load_cookies(&dir, "ex.com", "https", "/", Some("work")), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1701,7 +1728,7 @@ mod patchd_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(cookie_file(&dir, None))
+            let mode = std::fs::metadata(cookie_file(&dir, None).unwrap())
                 .unwrap()
                 .permissions()
                 .mode();

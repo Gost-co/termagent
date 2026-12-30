@@ -9,6 +9,7 @@ use super::{
     build_sources, crawl_core, execute_fetch, gather_sources, looks_like_html, render_output,
     render_search, render_source, search_results, source_page, Cli, FetchParams, SCHEMA, VERSION,
 };
+use crate::fetch::validate_jar_name;
 use crate::util::{json_str, pct_decode};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -183,6 +184,9 @@ pub(crate) fn params_from_query(
         } else {
             p.jar = Some(v.clone());
         }
+    }
+    if let Some(name) = p.jar.as_deref() {
+        validate_jar_name(name).map_err(|e| format!("bad request: {}", e))?;
     }
     p.tables_only = query_flag(q, "tables_only");
     if q.contains_key("compact") {

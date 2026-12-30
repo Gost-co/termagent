@@ -352,7 +352,11 @@ fn parse_cli() -> Result<Cli, String> {
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
             "--serve-allow-private" | "--serve-allow-linklocal" => cli.serve_allow_private = true,
-            "--jar" => cli.params.jar = Some(take_val(&mut i, &inline_val, &flag)?),
+            "--jar" => {
+                let name = take_val(&mut i, &inline_val, &flag)?;
+                fetch::validate_jar_name(&name).map_err(|e| format!("bad --jar: {}", e))?;
+                cli.params.jar = Some(name);
+            }
             "--filter" => cli
                 .params
                 .filters
@@ -4424,6 +4428,20 @@ mod stage1_security {
     }
 
     #[test]
+    fn serve_invalid_jar_names_rejected() {
+        let base = FetchParams::default();
+        for name in ["my work", "a@b.com", "../x"] {
+            let mut q = HashMap::new();
+            q.insert("jar".to_string(), name.to_string());
+            assert!(
+                params_from_query(&base, &q).is_err(),
+                "invalid jar {:?} must be rejected",
+                name
+            );
+        }
+    }
+
+    #[test]
     fn serve_fill_normal_value_allowed() {
         // A normal (non-@) fill value is still accepted.
         let base = FetchParams::default();
@@ -4685,11 +4703,7 @@ mod serve_live_tests {
             "header without colon: {malformed:.100}"
         );
 
-        let non_chunked = serve_roundtrip(
-            &health_req("Transfer-Encoding: gzip\r\n"),
-            tok,
-            false,
-        );
+        let non_chunked = serve_roundtrip(&health_req("Transfer-Encoding: gzip\r\n"), tok, false);
         assert!(
             non_chunked.starts_with("HTTP/1.1 501"),
             "non-identity transfer encoding: {non_chunked:.100}"

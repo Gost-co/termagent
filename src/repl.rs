@@ -168,16 +168,26 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
                     params.jar = None;
                     println!("jar: default");
                 } else {
-                    params.jar = Some(rest.to_string());
-                    println!("jar: {} (cookies persist per host in this jar)", rest);
+                    match fetch::validate_jar_name(&rest) {
+                        Ok(()) => {
+                            params.jar = Some(rest.to_string());
+                            println!("jar: {} (cookies persist per host in this jar)", rest);
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
                 }
             }
             "save-session" => {
                 if rest.is_empty() {
                     println!("usage: save-session <name>  (switches to a named cookie jar; cookies persist automatically)");
                 } else {
-                    params.jar = Some(rest.to_string());
-                    println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
+                    match fetch::validate_jar_name(&rest) {
+                        Ok(()) => {
+                            params.jar = Some(rest.to_string());
+                            println!("session jar: {} (cookies persist per host automatically; later fetches in this session use jar '{}')", rest, rest);
+                        }
+                        Err(e) => println!("error: {}", e),
+                    }
                 }
             }
             "login" => {
@@ -192,10 +202,10 @@ pub(crate) fn run_repl(cli: &Cli) -> i32 {
             "logout" => {
                 let dir = params.cache_dir.clone().unwrap_or_else(default_cache_dir);
                 let label = params.jar.as_deref().unwrap_or("default");
-                if fetch::clear_jar(&dir, params.jar.as_deref()) {
-                    println!("logged out: jar '{}' cleared", label);
-                } else {
-                    println!("jar '{}' was already empty", label);
+                match fetch::clear_jar(&dir, params.jar.as_deref()) {
+                    Ok(true) => println!("logged out: jar '{}' cleared", label),
+                    Ok(false) => println!("jar '{}' was already empty", label),
+                    Err(e) => println!("error: {}", e),
                 }
             }
             "search" => {
