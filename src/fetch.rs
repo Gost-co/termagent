@@ -561,7 +561,11 @@ fn robots_allows(
         let p = dir.join(format!("robots-{}.txt", fnv_hex(&origin)));
         let fresh = std::fs::metadata(&p)
             .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|d| d.as_secs() < ROBOTS_CACHE_TTL_SECS).unwrap_or(false))
+            .map(|t| {
+                t.elapsed()
+                    .map(|d| d.as_secs() < ROBOTS_CACHE_TTL_SECS)
+                    .unwrap_or(false)
+            })
             .unwrap_or(false);
         let cached = if fresh {
             use std::io::Read as _;
@@ -1005,6 +1009,84 @@ fn host_is_non_public(host: &str) -> bool {
     }
 }
 
+// ------------------------------------------------------------ content-encoding
+
+/// Parse a Content-Encoding header into lowercase tokens, in the order
+/// they were *applied* (RFC 9110: codings are listed in the order applied,
+/// so decoding proceeds in reverse).
+fn content_encoding_tokens(header: &str) -> Vec<String> {
+    header
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// One inflate step. `limit` caps decompressed output (zip-bomb safe);
+/// hitting the cap yields exactly `limit` bytes and counts as success —
+/// the caller flags truncation by length.
+fn inflate_step(kind: &str, buf: &[u8], limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut dec = Vec::new();
+    let ok = match kind {
+        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(buf)
+            .take(limit)
+            .read_to_end(&mut dec)
+            .is_ok(),
+        "deflate" => {
+            flate2::read::ZlibDecoder::new(buf)
+                .take(limit)
+                .read_to_end(&mut dec)
+                .is_ok()
+                || {
+                    dec.clear();
+                    flate2::read::DeflateDecoder::new(buf)
+                        .take(limit)
+                        .read_to_end(&mut dec)
+                        .is_ok()
+                }
+        }
+        _ => return None,
+    };
+    if ok {
+        Some(dec)
+    } else {
+        None
+    }
+}
+
+/// Decode stacked Content-Encodings (e.g. `gzip, deflate` means the body
+/// is deflate(gzip(plain))) in reverse application order. Returns
+/// (bytes, fully_decoded): `fully_decoded` is false when any coding is
+/// unknown or fails to inflate — the caller must not cache such a body
+/// (it may still be compressed) and should let the junk heuristic judge
+/// it. ureq transparently strips a lone `gzip` layer before we see the
+/// body; a gzip step whose input lacks the gzip magic is therefore
+/// treated as already-decoded rather than an error.
+fn decode_content_encoding(tokens: &[String], buf: &[u8], limit: u64) -> (Vec<u8>, bool) {
+    let mut cur: Vec<u8> = buf.to_vec();
+    for tok in tokens.iter().rev() {
+        match tok.as_str() {
+            "identity" => {}
+            "gzip" | "x-gzip" => {
+                if cur.starts_with(&[0x1f, 0x8b]) {
+                    match inflate_step(tok, &cur, limit) {
+                        Some(out) => cur = out,
+                        None => return (buf.to_vec(), false),
+                    }
+                }
+                // else: ureq already stripped this layer.
+            }
+            "deflate" => match inflate_step(tok, &cur, limit) {
+                Some(out) => cur = out,
+                None => return (buf.to_vec(), false),
+            },
+            _ => return (buf.to_vec(), false),
+        }
+    }
+    (cur, true)
+}
+
 // ------------------------------------------------------------ main fetch
 
 pub fn fetch(
@@ -1258,25 +1340,16 @@ pub fn fetch(
         if !read_ok {
             return Err(format!("failed reading body from {}", current_url));
         }
-        // Content-Encoding: deflate bypasses ureq's gzip decoder, so
-        // inflate it here (output capped at the read limit: zip-bomb safe).
-        if content_encoding.contains("deflate") {
-            use std::io::Read as _;
-            let mut dec: Vec<u8> = Vec::new();
-            let ok = flate2::read::ZlibDecoder::new(&buf[..])
-                .take(limit)
-                .read_to_end(&mut dec)
-                .is_ok()
-                || {
-                    dec.clear();
-                    flate2::read::DeflateDecoder::new(&buf[..])
-                        .take(limit)
-                        .read_to_end(&mut dec)
-                        .is_ok()
-                };
-            if ok {
-                buf = dec;
-            }
+        // Content-Encoding: deflate (and stacked codings) bypass ureq's
+        // gzip decoder, so decode the chain here (each step capped at the
+        // read limit: zip-bomb safe). enc_fully_decoded gates caching: a
+        // body that could not be fully decoded may still be compressed.
+        let enc_tokens = content_encoding_tokens(&content_encoding);
+        let mut enc_fully_decoded = true;
+        if !enc_tokens.is_empty() {
+            let (decoded, complete) = decode_content_encoding(&enc_tokens, &buf, limit);
+            buf = decoded;
+            enc_fully_decoded = complete;
         }
         let truncated = buf.len() > opts.max_bytes;
         if truncated {
@@ -1298,11 +1371,9 @@ pub fn fetch(
 
         // Cache successful GETs — but never a truncated body: its ETag
         // would make later conditional requests return the truncated copy.
-        let enc_known = content_encoding.is_empty()
-            || content_encoding.contains("gzip")
-            || content_encoding.contains("deflate")
-            || content_encoding.contains("identity");
-        if is_get && status == 200 && !truncated && enc_known {
+        // Unknown/stacked codings that failed to fully decode also skip
+        // the cache (the stored bytes might still be compressed).
+        if is_get && status == 200 && !truncated && enc_fully_decoded {
             if let Some(dir) = cache_dir.as_deref() {
                 let _ = std::fs::create_dir_all(dir);
                 let _ = std::fs::write(body_path(dir, &clean_url), &buf);
@@ -1368,6 +1439,97 @@ pub fn clear_cache(dir: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn zl(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn content_encoding_tokens_parse() {
+        assert_eq!(content_encoding_tokens(""), Vec::<String>::new());
+        assert_eq!(content_encoding_tokens("gzip"), ["gzip"]);
+        assert_eq!(
+            content_encoding_tokens("GZip, deflate"),
+            ["gzip", "deflate"]
+        );
+        assert_eq!(
+            content_encoding_tokens("  br , identity "),
+            ["br", "identity"]
+        );
+    }
+
+    #[test]
+    fn content_encoding_single_and_stacked_decode() {
+        let plain = b"hello hello hello, compressible world".repeat(4);
+        // lone gzip (ureq usually strips this; the chain must too)
+        let g = gz(&plain);
+        let (out, ok) = decode_content_encoding(&["gzip".into()], &g, 1 << 20);
+        assert!(ok && out == plain);
+        // already-stripped gzip: plain bytes + gzip token = decoded
+        let (out, ok) = decode_content_encoding(&["gzip".into()], &plain, 1 << 20);
+        assert!(ok && out == plain);
+        // deflate as zlib and as raw (servers send both)
+        let (out, ok) = decode_content_encoding(&["deflate".into()], &zl(&plain), 1 << 20);
+        assert!(ok && out == plain);
+        let (out, ok) = decode_content_encoding(&["deflate".into()], &raw_deflate(&plain), 1 << 20);
+        assert!(ok && out == plain);
+        // stacked: header "gzip, deflate" => wire = deflate(gzip(plain))
+        let stacked = zl(&gz(&plain));
+        let (out, ok) =
+            decode_content_encoding(&content_encoding_tokens("gzip, deflate"), &stacked, 1 << 20);
+        assert!(ok && out == plain);
+        // identity + empty are pass-through
+        let (out, ok) = decode_content_encoding(&["identity".into()], &plain, 1 << 20);
+        assert!(ok && out == plain);
+        let (out, ok) = decode_content_encoding(&[], &plain, 1 << 20);
+        assert!(ok && out == plain);
+    }
+
+    #[test]
+    fn content_encoding_truncated_and_unknown_fail_closed() {
+        let plain = b"hello hello hello, compressible world".repeat(8);
+        // truncated gzip stream: must report not-fully-decoded, bytes intact
+        let mut g = gz(&plain);
+        g.truncate(g.len() / 2);
+        let (out, ok) = decode_content_encoding(&["gzip".into()], &g, 1 << 20);
+        assert!(!ok && out == g);
+        // truncated zlib stream likewise
+        let mut z = zl(&plain);
+        z.truncate(z.len() - 3);
+        let (out, ok) = decode_content_encoding(&["deflate".into()], &z, 1 << 20);
+        assert!(!ok && out == z);
+        // unknown coding (br): untouched bytes, not decoded
+        let (out, ok) = decode_content_encoding(&["br".into()], &plain, 1 << 20);
+        assert!(!ok && out == plain);
+        // stacked with an unknown outer coding fails closed even if inner parses
+        let stacked = zl(&gz(&plain));
+        let (out, ok) = decode_content_encoding(
+            &content_encoding_tokens("gzip, deflate, br"),
+            &stacked,
+            1 << 20,
+        );
+        assert!(!ok && out == stacked);
+        // output cap: zip-bomb-ish input decodes to exactly the cap
+        let bomb = gz(&vec![b'a'; 1 << 20]);
+        let (out, ok) = decode_content_encoding(&["gzip".into()], &bomb, 1000);
+        assert!(ok && out.len() == 1000);
+    }
+
     #[test]
     fn binary_junk_note_detects_compressed_bytes() {
         // Raw compressed bytes decoded as western text: mostly controls.
