@@ -148,6 +148,12 @@ pub(crate) fn params_from_query(
     if let Some(n) = query_usize(q, "max_bytes")? {
         p.max_bytes = n.clamp(1, 32 * 1024 * 1024);
     }
+    if let Some(n) = query_usize(q, "depth")? {
+        p.depth = n.min(5);
+    }
+    if let Some(n) = query_usize(q, "max_pages")? {
+        p.max_pages = n.clamp(1, 200);
+    }
     if let Some(v) = q.get("query") {
         p.query = Some(v.clone());
     }
@@ -354,7 +360,7 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
-        _ => "OK",
+        _ => "Internal Server Error",
     };
     format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -364,6 +370,14 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
         body.len(),
         body
     )
+}
+
+fn ndjson_body(lines: &[String]) -> String {
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body
 }
 
 const MAX_HTTP_BODY: usize = 1_000_000;
@@ -495,20 +509,26 @@ pub(crate) fn origin_ok(origin: &str, host_header: &str) -> bool {
     oh.eq_ignore_ascii_case(&hh) && op == hp
 }
 
-/// Read one HTTP line with a hard cap (bytes). Returns None on EOF/error.
-/// An overlong line yields the sentinel "\u{1}TOO-LONG" so callers can
-/// answer 400 instead of buffering unbounded attacker input.
-fn read_line_capped(reader: &mut BufReader<TcpStream>, cap: u64) -> Option<String> {
+/// Read one HTTP line with a hard cap (bytes). `Ok(None)` is a clean EOF;
+/// `Err` is an I/O or UTF-8 decoding error and must not be confused with
+/// the end of the header block. An overlong line yields the sentinel
+/// "\u{1}TOO-LONG" so callers can answer 400 instead of buffering unbounded
+/// attacker input.
+fn read_line_capped(
+    reader: &mut BufReader<TcpStream>,
+    cap: u64,
+) -> Result<Option<String>, std::io::Error> {
     let mut s = String::new();
     match reader.by_ref().take(cap).read_line(&mut s) {
-        Ok(0) | Err(_) => None,
+        Ok(0) => Ok(None),
         Ok(_) => {
             if (s.len() as u64) >= cap && !s.ends_with('\n') {
-                Some("\u{1}TOO-LONG".to_string())
+                Ok(Some("\u{1}TOO-LONG".to_string()))
             } else {
-                Some(s)
+                Ok(Some(s))
             }
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -525,8 +545,14 @@ pub(crate) fn handle_client(
         Err(_) => return,
     });
     let request_line = match read_line_capped(&mut reader, 8192) {
-        Some(s) => s,
-        None => return,
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(_) => {
+            let _ = stream.write_all(
+                http_response(400, "application/json", "{\"error\":\"bad request\"}").as_bytes(),
+            );
+            return;
+        }
     };
     if request_line == "\u{1}TOO-LONG" {
         let _ = stream.write_all(
@@ -545,17 +571,32 @@ pub(crate) fn handle_client(
     let target = parts[1].to_string();
     let mut content_length: Option<usize> = None;
     let mut content_length_bad = false;
-    let mut chunked_body = false;
+    let mut transfer_encoding_bad = false;
     let mut header_count: usize = 0;
     let mut content_type_hdr = String::new();
     let mut auth_hdr = String::new();
     let mut token_hdr = String::new();
     let mut host_hdr = String::new();
+    let mut host_seen = false;
+    let mut duplicate_host = false;
     let mut origin_hdr = String::new();
     loop {
         match read_line_capped(&mut reader, 8192) {
-            None => break,
-            Some(h) => {
+            Ok(None) => {
+                let _ = stream.write_all(
+                    http_response(400, "application/json", "{\"error\":\"bad request\"}")
+                        .as_bytes(),
+                );
+                return;
+            }
+            Err(_) => {
+                let _ = stream.write_all(
+                    http_response(400, "application/json", "{\"error\":\"bad request\"}")
+                        .as_bytes(),
+                );
+                return;
+            }
+            Ok(Some(h)) => {
                 if h == "\u{1}TOO-LONG" {
                     let _ = stream.write_all(
                         http_response(400, "application/json", "{\"error\":\"header too large\"}")
@@ -583,7 +624,13 @@ pub(crate) fn handle_client(
                 // sites (host_header_ok / origin_ok).
                 let (name, value) = match line.split_once(':') {
                     Some((n, v)) => (n.trim().to_ascii_lowercase(), v.trim()),
-                    None => continue,
+                    None => {
+                        let _ = stream.write_all(
+                            http_response(400, "application/json", "{\"error\":\"bad request\"}")
+                                .as_bytes(),
+                        );
+                        return;
+                    }
                 };
                 match name.as_str() {
                     "content-length" => match value.parse::<usize>() {
@@ -595,28 +642,46 @@ pub(crate) fn handle_client(
                         Err(_) => content_length_bad = true,
                     },
                     "transfer-encoding" => {
-                        if value.to_ascii_lowercase().contains("chunked") {
-                            chunked_body = true;
+                        if !value.eq_ignore_ascii_case("identity") {
+                            transfer_encoding_bad = true;
                         }
                     }
                     "content-type" => content_type_hdr = value.to_string(),
                     "authorization" => auth_hdr = value.to_string(),
                     "x-termagent-token" => token_hdr = value.to_string(),
-                    "host" => host_hdr = value.to_string(),
+                    "host" => {
+                        if host_seen {
+                            duplicate_host = true;
+                        } else {
+                            host_seen = true;
+                            host_hdr = value.to_string();
+                        }
+                    }
                     "origin" => origin_hdr = value.to_string(),
                     _ => {}
                 }
             }
         }
     }
-    if chunked_body {
-        // 501: chunked request bodies are not implemented; silently
-        // dropping the body and processing an empty one would be wrong.
+    if duplicate_host {
+        let _ = stream.write_all(
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":\"bad request: duplicate Host header\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+    if transfer_encoding_bad {
+        // Only identity framing is supported. Reject every other coding,
+        // not just the commonly seen chunked value.
         let _ = stream.write_all(
             http_response(
                 501,
                 "application/json",
-                "{\"error\":\"chunked request body not supported; send Content-Length\"}",
+                "{\"error\":\"transfer encoding not supported; send Content-Length\"}",
             )
             .as_bytes(),
         );
@@ -968,12 +1033,6 @@ pub(crate) fn handle_client(
                         "{\"schema\":1,\"error\":\"missing url\"}".to_string(),
                     )
                 } else {
-                    if let Some(d) = query.get("depth").and_then(|v| v.parse::<usize>().ok()) {
-                        p.depth = d.min(5);
-                    }
-                    if let Some(mp) = query.get("max_pages").and_then(|v| v.parse::<usize>().ok()) {
-                        p.max_pages = mp.clamp(1, 200);
-                    }
                     if let Some(f) = query.get("filter") {
                         p.filters = f
                             .split(',')
@@ -1009,7 +1068,7 @@ pub(crate) fn handle_client(
                     } else if std::time::Instant::now() >= crawl_deadline {
                         lines.push("{\"error\":\"crawl timed out after 120s\"}".to_string());
                     }
-                    (200, "application/x-ndjson", lines.join("\n"))
+                    (200, "application/x-ndjson", ndjson_body(&lines))
                 }
             }
         }
@@ -1153,4 +1212,28 @@ pub(crate) fn run_serve(cli: &Cli) -> i32 {
         });
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_status_uses_internal_server_error_reason() {
+        let response = http_response(599, "text/plain", "x");
+        assert!(
+            response.starts_with("HTTP/1.1 599 Internal Server Error\r\n"),
+            "response: {}",
+            response
+        );
+    }
+
+    #[test]
+    fn ndjson_nonempty_output_ends_with_newline() {
+        assert_eq!(ndjson_body(&[]), "");
+        assert_eq!(
+            ndjson_body(&["{\"a\":1}".to_string(), "{\"b\":2}".to_string()]),
+            "{\"a\":1}\n{\"b\":2}\n"
+        );
+    }
 }

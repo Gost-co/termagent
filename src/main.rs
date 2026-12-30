@@ -4458,10 +4458,13 @@ mod serve_live_tests {
     /// template is replaced with the actual bound port (as a Host header
     /// would need). `half_close` shuts down the write side after sending
     /// (for short-body tests).
-    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+    fn serve_roundtrip_raw<F>(make_raw: F, token: &str, half_close: bool) -> String
+    where
+        F: FnOnce(u16) -> Vec<u8>,
+    {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let raw = template.replace("{PORT}", &port.to_string());
+        let raw = make_raw(port);
         let params = FetchParams {
             serve_token: Some(token.to_string()),
             block_non_public: true,
@@ -4473,7 +4476,7 @@ mod serve_live_tests {
             handle_client(stream, params, &host, port);
         });
         let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.write_all(raw.as_bytes()).unwrap();
+        client.write_all(&raw).unwrap();
         if half_close {
             let _ = client.shutdown(std::net::Shutdown::Write);
         }
@@ -4481,6 +4484,15 @@ mod serve_live_tests {
         let _ = client.read_to_string(&mut resp);
         let _ = server.join();
         resp
+    }
+
+    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+        let template = template.to_string();
+        serve_roundtrip_raw(
+            move |port| template.replace("{PORT}", &port.to_string()).into_bytes(),
+            token,
+            half_close,
+        )
     }
 
     fn health_req(extra_headers: &str) -> String {
@@ -4619,6 +4631,98 @@ mod serve_live_tests {
         assert!(r.starts_with("HTTP/1.1 400"), "forged key: {r:.120}");
         assert!(r.contains("missing url"), "resp: {r:.160}");
         assert!(!r.contains("127.0.0.1:9"), "forged target leaked: {r:.160}");
+    }
+
+    #[test]
+    fn serve_rejects_malformed_headers_and_transfer_encodings() {
+        let tok = "tok123";
+        let invalid_utf8 = serve_roundtrip_raw(
+            |port| {
+                let mut raw = format!(
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bad: ",
+                    port
+                )
+                .into_bytes();
+                raw.push(0xff);
+                raw.extend_from_slice(b"\r\n\r\n");
+                raw
+            },
+            tok,
+            false,
+        );
+        assert!(
+            invalid_utf8.starts_with("HTTP/1.1 400"),
+            "invalid UTF-8 header: {invalid_utf8:.100}"
+        );
+
+        // The request line is a separate UTF-8 boundary from the headers.
+        // A lossy decode here could turn the invalid target into a routable
+        // request instead of rejecting the malformed HTTP request.
+        let invalid_request_line = serve_roundtrip_raw(
+            |port| {
+                let mut raw = b"GET /health".to_vec();
+                raw.push(0xff);
+                raw.extend_from_slice(
+                    format!(
+                        " HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+                        port, tok
+                    )
+                    .as_bytes(),
+                );
+                raw
+            },
+            tok,
+            false,
+        );
+        assert!(
+            invalid_request_line.starts_with("HTTP/1.1 400"),
+            "invalid UTF-8 request line: {invalid_request_line:.100}"
+        );
+
+        let malformed = serve_roundtrip(&health_req("NotAHeader\r\n"), tok, false);
+        assert!(
+            malformed.starts_with("HTTP/1.1 400"),
+            "header without colon: {malformed:.100}"
+        );
+
+        let non_chunked = serve_roundtrip(
+            &health_req("Transfer-Encoding: gzip\r\n"),
+            tok,
+            false,
+        );
+        assert!(
+            non_chunked.starts_with("HTTP/1.1 501"),
+            "non-identity transfer encoding: {non_chunked:.100}"
+        );
+
+        let duplicate_host = serve_roundtrip(
+            &health_req(&format!(
+                "Host: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\n"
+            )),
+            tok,
+            false,
+        );
+        assert!(
+            duplicate_host.starts_with("HTTP/1.1 400"),
+            "duplicate Host: {duplicate_host:.100}"
+        );
+    }
+
+    #[test]
+    fn serve_rejects_invalid_crawl_numbers() {
+        let tok = "tok123";
+        for parameter in ["depth=nope", "max_pages=nope"] {
+            let request = format!(
+                "GET /crawl?url=http%3A%2F%2F127.0.0.1%3A9%2F&{} HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\n\r\n",
+                parameter
+            );
+            let response = serve_roundtrip(&request, tok, false);
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "{} must be rejected: {response:.120}",
+                parameter
+            );
+        }
     }
 
     #[test]
