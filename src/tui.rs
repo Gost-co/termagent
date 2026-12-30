@@ -491,13 +491,15 @@ impl Tui<'_> {
 
     fn rewrap(&mut self, force: bool) {
         let (w, _) = term_size();
-        if (force || w != self.width) && self.current.is_some() {
-            self.width = w;
-            let md = self.current.as_ref().unwrap().1.markdown.clone();
-            self.lines = wrap_markdown(&md, w);
+        if force || w != self.width {
+            if let Some(cur) = self.current.as_ref() {
+                self.width = w;
+                let md = cur.1.markdown.clone();
+                self.lines = wrap_markdown(&md, w);
+            }
         }
-        if self.current.is_some() {
-            let page = &self.current.as_ref().unwrap().1;
+        if let Some(cur) = self.current.as_ref() {
+            let page = &cur.1;
             self.refs = refs_in_text(&page.markdown, page);
             if self.selected >= self.refs.len() {
                 self.selected = 0;
