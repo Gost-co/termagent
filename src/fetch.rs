@@ -34,7 +34,9 @@ impl Default for FetchOpts {
     fn default() -> Self {
         FetchOpts {
             timeout_secs: 20,
-            user_agent: "termagent/1.11.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)".to_string(),
+            user_agent:
+                "termagent/2.0.0 (AI-agent terminal browser; +https://github.com/Gost-co/termagent)"
+                    .to_string(),
             cache_dir: None,
             no_cache: false,
             ignore_robots: false,
@@ -98,7 +100,7 @@ pub fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .redirects(0) // we follow redirects ourselves so final_url is exact
         .max_idle_connections(8)
         .max_idle_connections_per_host(4)
-        .user_agent("termagent/1.11.0 (AI-agent terminal browser; no-js)")
+        .user_agent("termagent/2.0.0 (AI-agent terminal browser; no-js)")
         .build()
 }
 

@@ -31,7 +31,7 @@ use util::{
     truncate_to_tokens, window_start_for_tokens, strip_fragment,
 };
 
-pub(crate) const VERSION: &str = "1.11.0";
+pub(crate) const VERSION: &str = "2.0.0";
 pub(crate) const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone)]
