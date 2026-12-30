@@ -65,6 +65,10 @@ pub struct ExtractOpts {
     pub full: bool,
     pub inline_links: bool,
     pub include_images: bool,
+    /// `--no-links`: drop link refs, the link table AND the URL text that
+    /// icon-only anchors (e.g. doc "play" buttons) would otherwise leak
+    /// into prose — a pure-text reading mode.
+    pub no_links: bool,
 }
 
 impl Default for ExtractOpts {
@@ -73,6 +77,7 @@ impl Default for ExtractOpts {
             full: false,
             inline_links: false,
             include_images: true,
+            no_links: false,
         }
     }
 }
@@ -272,6 +277,9 @@ impl Renderer<'_> {
     }
 
     fn link_ref(&mut self, url: &str, text: &str) -> String {
+        if self.opts.no_links {
+            return String::new();
+        }
         if let Some(id) = self.link_ids.get(url) {
             return id.clone();
         }
@@ -387,6 +395,14 @@ impl Renderer<'_> {
                     // Logo/file image anchor with long alt text: keep the
                     // words as prose, keep the file out of the link table.
                     if !text.is_empty() {
+                        cur.push_str(&text);
+                    }
+                    return;
+                }
+                if self.opts.no_links {
+                    // Pure-text mode: keep anchor text, drop URL text and
+                    // refs (an icon-only anchor leaks nothing at all).
+                    if !text.is_empty() && text != url {
                         cur.push_str(&text);
                     }
                     return;
@@ -4006,5 +4022,31 @@ mod tests_deep {
         );
         let doc = crate::html::parse(&html);
         let _ = extract_structured(&doc); // must return, not abort
+    }
+}
+
+#[cfg(test)]
+mod tests_nolinks {
+    use super::*;
+
+    #[test]
+    fn no_links_drops_icon_only_url_text() {
+        // Icon-only anchors (docs "play" buttons) used to leak the URL as
+        // prose even with --no-links; with opts.no_links they must vanish.
+        let html = "<html><body><main><h1>Docs</h1><p>Para.</p>\
+            <a href=\"https://play.rust-lang.org/?code=verylongpayload\"><svg><path d=\"M0\"/></svg></a>\
+            <a href=\"https://example.com/x\">Visible text</a>\
+            <p>After.</p></main></body></html>";
+        let doc = crate::html::parse(html);
+        let opts = ExtractOpts { no_links: true, ..ExtractOpts::default() };
+        let page = extract(&doc, "https://ex.com/", &opts);
+        assert!(!page.markdown.contains("play.rust-lang.org"), "URL leaked: {}", page.markdown);
+        assert!(!page.markdown.contains("example.com"), "URL leaked: {}", page.markdown);
+        assert!(page.markdown.contains("Visible text"), "anchor text lost: {}", page.markdown);
+        assert!(page.links.is_empty(), "links table should stay empty: {:?}", page.links.len());
+        // Default (links on) still emits refs for clickable navigation.
+        let page2 = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(page2.markdown.contains("[L1]"), "refs missing: {}", page2.markdown);
+        assert!(!page2.links.is_empty());
     }
 }

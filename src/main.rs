@@ -140,6 +140,7 @@ impl FetchParams {
             full: self.full,
             inline_links: self.inline_links,
             include_images: self.include_images,
+            no_links: self.no_links,
         }
     }
     fn resolved_format(&self) -> String {

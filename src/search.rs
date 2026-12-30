@@ -247,16 +247,13 @@ pub fn unwrap_bing(href: &str) -> Option<String> {
     }
 }
 
-fn ancestors(doc: &Document, parent: &[usize], mut id: usize, stop: usize) -> bool {
+/// True when some ancestor of `id` strictly between `id` and `stop`
+/// (exclusive of both) is an <h2>. Used to pick the Bing result title
+/// anchor over site-icon or auxiliary links inside the same li.b_algo.
+fn in_h2_before(doc: &Document, parent: &[usize], mut id: usize, stop: usize) -> bool {
     loop {
-        if id == stop {
-            return true;
-        }
-        if id == usize::MAX {
-            return false;
-        }
         id = parent[id];
-        if id == usize::MAX {
+        if id == usize::MAX || id == stop {
             return false;
         }
         if &*doc.nodes[id].tag == "h2" {
@@ -305,16 +302,43 @@ pub fn parse_bing(doc: &Document, max: usize) -> Vec<SearchResult> {
         let mut title = String::new();
         let mut url = String::new();
         let mut snippet = String::new();
+        // Prefer the h2 title link. Modern Bing SERPs put a site-icon
+        // anchor <a class="tilk"> earlier in the block; its subtree text
+        // is the site name glued to a URL breadcrumb
+        // ("rust-lang.org" + "https://doc.rust-lang.org › stable › book"),
+        // which used to become the title because it was the first
+        // unwrappable anchor. Candidates: h2 title anchors first, then
+        // any other unwrappable anchor except the tilk icon link.
+        let mut title_candidates: Vec<usize> = Vec::new();
+        let mut other_candidates: Vec<usize> = Vec::new();
         for &nid in &order[start..end] {
-            let tag = &*doc.nodes[nid].tag;
-            if url.is_empty() && tag == "a" && ancestors(doc, &parent, nid, li) {
-                if let Some(href) = doc.attr(nid, "href") {
-                    if let Some(u) = unwrap_bing(href) {
-                        url = u;
-                        title = trunc(&node_text(doc, nid), 160);
-                    }
+            if &*doc.nodes[nid].tag != "a" {
+                continue;
+            }
+            let href = doc.attr(nid, "href").unwrap_or("");
+            if unwrap_bing(href).is_none() {
+                continue;
+            }
+            if class_contains(doc, nid, "tilk") {
+                continue; // site-icon anchor, not a title
+            }
+            if in_h2_before(doc, &parent, nid, li) {
+                title_candidates.push(nid);
+            } else {
+                other_candidates.push(nid);
+            }
+        }
+        title_candidates.extend(other_candidates);
+        for nid in title_candidates {
+            if let Some(href) = doc.attr(nid, "href") {
+                if let Some(u) = unwrap_bing(href) {
+                    url = u;
+                    title = trunc(&node_text(doc, nid), 160);
+                    break;
                 }
             }
+        }
+        for &nid in &order[start..end] {
             if snippet.is_empty()
                 && (class_contains(doc, nid, "b_caption")
                     || class_contains(doc, nid, "b_lineclamp"))
@@ -555,5 +579,46 @@ mod tests {
             r[0].snippet
         );
         assert_eq!(r[1].url, "https://direct.example/two");
+    }
+}
+
+#[cfg(test)]
+mod tests_bing_tilk {
+    use super::*;
+
+    /// Regression: modern Bing SERPs place a site-icon anchor
+    /// `<a class="tilk" aria-label="site">` (site name + URL breadcrumb
+    /// as subtree text) before the real <h2> title link inside
+    /// li.b_algo. parse_bing used to take the FIRST unwrappable anchor,
+    /// yielding titles like "rust-lang.orghttps://doc.rust-lang.org › ...".
+    #[test]
+    fn bing_title_prefers_h2_over_tilk_icon_anchor() {
+        // Minimal base64url of "https://doc.rust-lang.org/stable/book/"
+        let u1 = "aHR0cHM6Ly9kb2MucnVzdC1sYW5nLm9yZy9zdGFibGUvYm9vay8";
+        let html = format!(
+            r#"<ol id="b_results"><li class="b_algo"><div class="b_tpcn"><a class="tilk" href="https://www.bing.com/ck/a?!&amp;u=a1{}&amp;ntb=1"><div class="tpic">rust-lang.org</div><div>https://doc.rust-lang.org &#8250; stable &#8250; book</div></a></div><h2><a href="https://www.bing.com/ck/a?!&amp;u=a1{}&amp;ntb=1">The <strong>Rust</strong> Programming Language</a></h2><div class="b_caption"><p class="b_lineclamp2">Snippet here.</p></div></li></ol>"#,
+            u1, u1
+        );
+        let doc = crate::html::parse(&html);
+        let r = parse_bing(&doc, 10);
+        assert_eq!(r.len(), 1, "results={:?}", r.len());
+        assert_eq!(r[0].title, "The Rust Programming Language");
+        assert_eq!(r[0].url, "https://doc.rust-lang.org/stable/book/");
+        assert!(!r[0].title.contains("https://"), "glued title: {}", r[0].title);
+    }
+
+    /// A block whose only anchor is the tilk icon link must not produce a
+    /// result (no title), instead of a garbage title.
+    #[test]
+    fn bing_tilk_only_block_is_skipped() {
+        let u1 = "aHR0cHM6Ly9leC5jb20vcGFnZQ";
+        let html = format!(
+            r#"<ol><li class="b_algo"><a class="tilk" href="https://www.bing.com/ck/a?!&amp;u=a1{}&amp;ntb=1">ex.com https://ex.com &#8250; page</a></li><li class="b_algo"><h2><a href="https://direct.example/ok">Good Title</a></h2><p class="b_lineclamp1">s</p></li></ol>"#,
+            u1
+        );
+        let doc = crate::html::parse(&html);
+        let r = parse_bing(&doc, 10);
+        assert_eq!(r.len(), 1, "results={:?}", r.iter().map(|x| &x.title).collect::<Vec<_>>());
+        assert_eq!(r[0].title, "Good Title");
     }
 }
