@@ -1145,6 +1145,24 @@ fn build_multipart(parts: &[FormPart], boundary: &str) -> Vec<u8> {
     out
 }
 
+pub(crate) fn sensitive_submission_values(
+    page: &Page,
+    fills: &HashMap<String, String>,
+) -> Vec<String> {
+    page.controls
+        .iter()
+        .filter(|control| control_value_is_masked(control))
+        .filter_map(|control| {
+            let value = fills.get(&control.id).unwrap_or(&control.value);
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.clone())
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn build_form_submission(
     page: &Page,
     page_url: &str,
@@ -1308,6 +1326,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     }
     let agent = fetch::make_agent(params.timeout);
     let mut notes: Vec<String> = Vec::new();
+    let mut secrets: Vec<String> = Vec::new();
     let mut working_url = params.url.clone();
     let mut request = Request::get();
 
@@ -1315,6 +1334,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
         let (res1, page1) = fetch_page(&agent, &params.url, params, &Request::get())?;
         if let Some(submit_id) = &params.submit {
             let fills: HashMap<String, String> = params.fills.iter().cloned().collect();
+            secrets = sensitive_submission_values(&page1, &fills);
             let (url2, req2) = build_form_submission(&page1, &res1.final_url, submit_id, &fills)?;
             notes.push(format!("submitted {} -> {}", submit_id, url2));
             working_url = url2;
@@ -1337,7 +1357,7 @@ pub(crate) fn execute_fetch(params: &FetchParams) -> Result<String, String> {
     }
 
     let (res, page) = fetch_page(&agent, &working_url, params, &request)?;
-    render_output(params, &res, &page, &notes)
+    render_output_with_secrets(params, &res, &page, &notes, &secrets)
 }
 
 /// Remove "[L#]" link markers (and one preceding space) from text.
@@ -1620,7 +1640,97 @@ fn js_shell_hint(page: &Page, res: &FetchResult) -> Option<String> {
     }
 }
 
+pub(crate) fn control_value_is_masked(control: &extract::Control) -> bool {
+    matches!(control.kind.as_str(), "hidden" | "password")
+}
+
+pub(crate) fn redact_sensitive_text(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.is_empty() || secret == "[hidden]" {
+            continue;
+        }
+        // Forms use '+' for spaces, while URLs commonly use %20. Include
+        // both encodings, plus the literal value for interaction notes.
+        let mut needles = vec![
+            secret.clone(),
+            pct_encode(secret, true),
+            pct_encode(secret, false),
+        ];
+        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        needles.dedup();
+        for needle in needles {
+            out = out.replace(&needle, "[hidden]");
+        }
+    }
+    out
+}
+
+/// Render with sensitive form values removed from display data only. The
+/// caller's page and result are deliberately left intact for submissions,
+/// relative-link resolution, and subsequent requests.
+pub(crate) fn render_output_with_secrets(
+    params: &FetchParams,
+    res: &FetchResult,
+    page: &Page,
+    notes: &[String],
+    extra_secrets: &[String],
+) -> Result<String, String> {
+    let mut secrets = extra_secrets.to_vec();
+    for control in &page.controls {
+        if !control_value_is_masked(control) {
+            continue;
+        }
+        let value = params
+            .fills
+            .iter()
+            .find(|(id, _)| id == &control.id)
+            .map(|(_, value)| value)
+            .unwrap_or(&control.value);
+        if !value.is_empty() {
+            secrets.push(value.clone());
+        }
+    }
+    secrets.retain(|secret| !secret.is_empty());
+
+    let mut display_params = params.clone();
+    let mut display_res = res.clone();
+    let mut display_page = page.clone();
+    display_params.url = redact_sensitive_text(&display_params.url, &secrets);
+    display_res.requested_url = redact_sensitive_text(&display_res.requested_url, &secrets);
+    display_res.final_url = redact_sensitive_text(&display_res.final_url, &secrets);
+    let display_notes: Vec<String> = notes
+        .iter()
+        .map(|note| redact_sensitive_text(note, &secrets))
+        .collect();
+    for control in &mut display_page.controls {
+        if control_value_is_masked(control) {
+            control.value = "[hidden]".to_string();
+        }
+        if let Some(action) = &mut control.action {
+            *action = redact_sensitive_text(action, &secrets);
+        }
+    }
+    let rendered =
+        render_output_inner(&display_params, &display_res, &display_page, &display_notes)
+            .map_err(|e| redact_sensitive_text(&e, &secrets))?;
+    // Extraction can reflect a submitted value into ordinary page text (or
+    // into a link/table/JSON field), not just into a control value. Redact
+    // the completed display as a final boundary while leaving `page` and
+    // `res` untouched for subsequent submissions and navigation.
+    Ok(redact_sensitive_text(&rendered, &secrets))
+}
+
 pub(crate) fn render_output(
+    params: &FetchParams,
+    res: &FetchResult,
+    page: &Page,
+    notes: &[String],
+) -> Result<String, String> {
+    render_output_with_secrets(params, res, page, notes, &[])
+}
+
+fn render_output_inner(
     params: &FetchParams,
     res: &FetchResult,
     page: &Page,
@@ -1957,7 +2067,7 @@ pub(crate) fn render_output(
                     let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
                     // Hidden control values (e.g. CSRF tokens) stay in the
                     // Page for submission building but are never printed.
-                    let shown_value = if c.kind == "hidden" { "[hidden]" } else { c.value.as_str() };
+                    let shown_value = if control_value_is_masked(c) { "[hidden]" } else { c.value.as_str() };
                     let base = format!(
                         "{{\"id\":{},\"kind\":{},\"name\":{},\"label\":{},\"value\":{},\"checked\":{},\"options\":[{}],\"method\":{},\"action\":{},\"form\":{}}}",
                         json_str(&c.id),
@@ -2135,7 +2245,7 @@ pub(crate) fn render_output(
                     .iter()
                     .map(|c| {
                         let opts: Vec<String> = c.options.iter().map(|o| json_str(o)).collect();
-                        let shown = if c.kind == "hidden" {
+                        let shown = if control_value_is_masked(c) {
                             "[hidden]"
                         } else {
                             c.value.as_str()
@@ -3833,6 +3943,27 @@ mod tests5 {
             "body={:?}",
             s
         );
+    }
+
+    #[test]
+    fn password_values_are_masked_but_submission_keeps_them() {
+        let html = "<form action='/login' method='post'><input type='password' name='pw' value='s3cr3t'><input type='submit' value='Log in'></form>";
+        let params = FetchParams {
+            format: "json".into(),
+            full_json: true,
+            ..Default::default()
+        };
+        let (mut res, page) = source_page(html, "https://ex.com/", &params, "https://ex.com/");
+        res.final_url = "https://ex.com/login?pw=s3cr3t".to_string();
+        let notes = vec!["submitted C2 -> https://ex.com/login?pw=s3cr3t".to_string()];
+        let out = render_output(&params, &res, &page, &notes).unwrap();
+        assert!(!out.contains("s3cr3t"), "password leaked: {}", out);
+        assert!(out.contains("[hidden]"), "missing mask: {}", out);
+
+        let fills = HashMap::new();
+        let (_, request) = build_form_submission(&page, "https://ex.com/", "C2", &fills).unwrap();
+        let body = String::from_utf8(request.body.unwrap()).unwrap();
+        assert!(body.contains("pw=s3cr3t"), "submission changed: {}", body);
     }
 
     #[test]
