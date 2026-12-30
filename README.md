@@ -66,7 +66,7 @@ written in **Rust**, compiled with `lto="fat"`, `codegen-units=1`,
 Local parse + extract of the test page: **~0.5 ms** (`termagent bench`). An
 end-to-end live fetch of the 1.09 MB Wikipedia page took ~180 ms in the
 build sandbox — network-bound; extraction itself is tens of ms and never
-the bottleneck. The release binary is **3.6 MB** (3,561,776 bytes, stripped).
+the bottleneck. The release binary is **3.5 MB** (3,548,560 bytes, stripped).
 
 ### Token cost measured with a real BPE tokenizer (cl100k_base, this sandbox)
 
@@ -274,7 +274,9 @@ curl http://127.0.0.1:8787/health
 
 Routes: `GET /health`, `GET|POST /fetch?url=…&format=json|md|text&max_tokens=&chunk=&query=&section=&tables_only=&compact=&diff=&full=&links_only=&outline_only=&click=&submit=&fill=C1:value`. `GET /search?q=...&max=N&open=R#` runs the search pipeline (opens hit R# when
 given); `GET /source?q=...&top=N&max_tokens=N` runs the full sourcing
-pipeline under one token budget. `GET /crawl?url=…&depth=&max_pages=&query=&filter=GLOB&jar=` returns the crawl JSONL (same rules as the CLI; token auth applies). The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** If you must expose it: `--serve-token <t>` requires `Authorization: Bearer <t>` (or `X-Termagent-Token: <t>`) on every request; if no token is supplied a random one is generated and printed to stderr. The token is compared **case-sensitively**. The server rejects requests with an unexpected `Host` header (Host-header injection / DNS-rebinding at the HTTP layer) and cross-site `Origin` headers. Serve mode refuses to fetch any host that resolves to a non-public address — loopback, private, link-local (cloud metadata, 169.254.0.0/16), unique-local IPv6 and unspecified — including IPv4-mapped IPv6, and re-checks on every redirect; `--serve-allow-private` opts back in. The serve API never reads local files: `@`-prefixed `fill` values (the CLI file-upload shorthand) are rejected on every route. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
+pipeline under one token budget. `GET /crawl?url=…&depth=&max_pages=&query=&filter=GLOB&jar=` returns the crawl JSONL (same rules as the CLI; token auth applies). The server is threaded (one thread per connection). POST bodies may be form-encoded **or JSON**: `{"url":"…","max_tokens":1500,"fills":{"C1":"x"}}` or **pasted page HTML** (`Content-Type: text/html` body, query params still apply). **Keep the default localhost binding.** If you must expose it: `--serve-token <t>` requires `Authorization: Bearer <t>` (or `X-Termagent-Token: <t>`) on every request; if no token is supplied a random one is generated from the OS CSPRNG
+(`/dev/urandom`) and printed to stderr; if no OS randomness is available the
+server refuses to start rather than fall back to a predictable token. The token is compared **case-sensitively**. The server rejects requests with an unexpected `Host` header (Host-header injection / DNS-rebinding at the HTTP layer) and cross-site `Origin` headers. Serve mode refuses to fetch any host that resolves to a non-public address — loopback, private, link-local (cloud metadata, 169.254.0.0/16), unique-local IPv6 and unspecified — including IPv4-mapped IPv6, and re-checks on every redirect; `--serve-allow-private` opts back in. The serve API never reads local files: `@`-prefixed `fill` values (the CLI file-upload shorthand) are rejected on every route. Cookies live in the cache dir (the cookie file is `0600`) — still treat that directory as sensitive on shared machines.
 
 ## Command reference
 
@@ -306,7 +308,7 @@ Search flags: `--engine auto|ddg|bing|marginalia`, `--page N` (best-effort),
 ## Unreleased changes (Phase 2 hardening)
 
 Security/correctness pass over the fetch, budget, extraction, serve, and
-REPL paths (138 tests green):
+REPL paths (138 tests green at the time; 149 after Phase 3 — see below):
 
 - **SSRF guard**: full non-public range table (CGNAT, documentation,
   benchmarking, Teredo, 6to4/NAT64/v4-mapped embedded-address checks,
@@ -339,6 +341,37 @@ REPL paths (138 tests green):
   truncated and drained, never buffered whole or executed piecemeal).
 - Cache keys are 128-bit (FNV-1a ‖ FNV-1): existing on-disk cache files
   are orphaned on upgrade (one-time miss, by design).
+
+## Unreleased changes (Phase 3 audit)
+
+Follow-up audit of the serve HTTP layer, fetch redirects, CSS hiding, and
+resource bounds (149 tests green):
+
+- **Serve token casing (security fix)**: request headers are split on the
+  first `:` and only the header NAME is lowercased — token values keep
+  their casing, so `AbC` and `abc` are different tokens again. (Whole-line
+  lowercasing had silently accepted wrong-case tokens since Stage 1.2.)
+  Token comparison is constant-time.
+- **Serve request strictness**: conflicting/unparsable `Content-Length`
+  → 400, chunked bodies → 501 (never silently dropped), short bodies →
+  400, and JSON bodies are fully parsed — invalid JSON is a 400, and a
+  `"url"` forged inside a string value or nested object can no longer
+  shadow a real parameter. Remote `timeout`/`max_bytes`/`chunk_size` are
+  clamped, and `/crawl` output is byte-capped (4 MiB) with a 120 s
+  deadline. Proper reason phrases (403/411/501) are sent.
+- **Fetch**: robots.txt is re-checked when a redirect crosses origins;
+  cookie `Path=`/`Domain=` values with control characters are rejected
+  (no TSV jar forgery); cache-meta values have CR/LF stripped; body
+  reads no longer spawn a thread per fetch.
+- **CSS hidden-content**: `clip: rect(0,0,0,0)`, `clip-path: inset(100%)`,
+  `text-indent ≤ -1000px`, `color: transparent`, and huge positive
+  off-screen offsets now hide; braces inside quoted strings and
+  unterminated comments no longer corrupt rule parsing.
+- **PDF**: a document-wide 128 MiB cumulative inflation budget bounds
+  total decoded bytes across all streams (per-stream caps unchanged).
+- The committed `./termagent` binary was removed from the repo root
+  (gitignored), and the code was modularized without behaviour change:
+  `src/serve.rs`, `src/repl.rs`, `src/css.rs`.
 
 ## v1.11.0 changes
 
@@ -559,7 +592,7 @@ skills/agent.md          one-read learn card you can drop into an agent's contex
 ## Tests
 
 ```bash
-cargo test        # 138 tests: URL resolution (incl. query-only/userinfo),
+cargo test        # 149 tests: URL resolution (incl. query-only/userinfo),
                   # entities, charset sniffing, truncated UTF-8, robots
                   # specificity, SSRF range/aton/DNS-pinning rules, cookie
                   # Domain/host-only/Max-Age rules, stacked Content-Encoding

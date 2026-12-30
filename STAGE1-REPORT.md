@@ -38,6 +38,13 @@ and allowed form submission via GET.
 - **Token (always required):** `run_serve` generates a 64-hex-char token if the
   user did not pass `--serve-token`. `serve_token_ok` compares case-sensitively;
   the `Bearer` scheme keyword is matched case-insensitively.
+  > **Phase 3 correction (2026-12-30):** the case-sensitive comparison above
+  > was undermined in practice — the header parser lowercased entire header
+  > lines, values included, so wrong-case tokens were silently accepted.
+  > Fixed in Phase 3: only header names are lowercased, values keep their
+  > casing, and the comparison is constant-time (`src/serve.rs`). See
+  > PHASE3-REPORT.md §3.1. Token generation is also now CSPRNG-or-refuse
+  > (no predictable time/pid fallback).
 - **Host header:** `host_header_ok` validates the Host header matches the
   bound address/port; rejects with **400** otherwise.
 - **Origin header:** `origin_ok` rejects cross-site Origins with **403**
