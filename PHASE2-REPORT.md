@@ -12,7 +12,7 @@
 | Compile | `cargo check` | **exit 0** |
 | Lint | `cargo clippy --all-targets --all-features --offline -- -D warnings` | **exit 0** |
 | Tests | `cargo test --offline` | **138 passed, 0 failed** |
-| Release build | `cargo build --release --offline` | **exit 0** (3,560,960 bytes) |
+| Release build | `cargo build --release --offline` | **exit 0** (3,561,776 bytes) |
 | Bench | `termagent bench examples/testpage.html /tmp/bigpage.html` | testpage 582→190 tok (67%), 0.5 ms; 226 KB synthetic page 59,058→4,620 tok (92%), 2.9 ms |
 
 Tests were run in an offline sandbox against a vendored copy of the
