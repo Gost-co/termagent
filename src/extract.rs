@@ -244,9 +244,7 @@ fn declarations_hide(decls: &str) -> bool {
             "opacity" if parse_css_number(val) == Some(0.0) => return true,
             "font-size" if parse_css_number(val) == Some(0.0) => return true,
             // clip rect(0,0,0,0) / clip-path collapsing the box to nothing.
-            "clip" if val.replace([' ', '\t', '\n', '\r'], "") == "rect(0,0,0,0)" => {
-                return true
-            }
+            "clip" if val.replace([' ', '\t', '\n', '\r'], "") == "rect(0,0,0,0)" => return true,
             "clip-path"
                 if val.replace([' ', '\t', '\n', '\r'], "") == "inset(100%)"
                     || val.replace([' ', '\t', '\n', '\r'], "") == "inset(50%)" =>
@@ -254,9 +252,7 @@ fn declarations_hide(decls: &str) -> bool {
                 return true
             }
             // Text pushed far off the left edge (image-replacement trick).
-            "text-indent" if parse_css_number(val).is_some_and(|n| n <= -1000.0) => {
-                return true
-            }
+            "text-indent" if parse_css_number(val).is_some_and(|n| n <= -1000.0) => return true,
             // Invisible text colour (content still in the DOM/feed).
             "color" if val == "transparent" => return true,
             _ => {}
@@ -405,8 +401,8 @@ fn parse_style_rules(css: &str) -> Vec<(String, String)> {
         }
         let selector = css[sel_start..i].trim().to_string();
         i += 1; // skip '{'
-        // Read declarations up to the matching '}' (string-aware, so
-        // content:"}" cannot close the block early).
+                // Read declarations up to the matching '}' (string-aware, so
+                // content:"}" cannot close the block early).
         let decl_start = i;
         let mut depth = 1usize;
         while i < n && depth > 0 {
@@ -2110,7 +2106,7 @@ fn add_embedded_para(
 // ------------------------------------------------------------ JSON-LD structured data
 
 #[derive(Debug, Clone)]
-enum JVal {
+pub(crate) enum JVal {
     Null,
     Bool(bool),
     Num(String),
@@ -2282,6 +2278,23 @@ fn parse_json(s: &str) -> Option<JVal> {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
     j_parse_value(&chars, &mut i, 0)
+}
+
+/// Strict variant for API request bodies (serve mode): the whole input
+/// must be exactly one JSON value (trailing whitespace allowed). The
+/// structural parser already rejects repeated/trailing commas and
+/// missing colons; this adds the end-of-input check so a body like
+/// `{"url":"x"} garbage` cannot smuggle a second document past.
+pub(crate) fn parse_json_strict(s: &str) -> Option<JVal> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let v = j_parse_value(&chars, &mut i, 0)?;
+    j_skip_ws(&chars, &mut i);
+    if i == chars.len() {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 fn jval_write(v: &JVal, out: &mut String) {

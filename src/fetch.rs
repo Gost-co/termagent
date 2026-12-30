@@ -181,7 +181,10 @@ fn write_meta(dir: &Path, url: &str, m: &CacheMeta) {
     if let Some(l) = &m.last_modified {
         s.push_str(&format!("last_modified={}\n", meta_send_safe(l)));
     }
-    s.push_str(&format!("content_type={}\n", meta_send_safe(&m.content_type)));
+    s.push_str(&format!(
+        "content_type={}\n",
+        meta_send_safe(&m.content_type)
+    ));
     s.push_str(&format!("status={}\n", m.status));
     // Atomic replace: a concurrent reader must never see a torn meta file
     // (and a crash must not leave a half-written record behind).
@@ -1331,7 +1334,10 @@ pub fn fetch(
                 // Robots must hold at every origin: only the first hop's
                 // origin was checked above, so re-check whenever the
                 // redirect lands on a different origin.
-                if !opts.ignore_robots && next_parts.origin() != parts.origin() && !robots_allows(agent, &next, opts, cache_dir.as_deref()) {
+                if !opts.ignore_robots
+                    && next_parts.origin() != parts.origin()
+                    && !robots_allows(agent, &next, opts, cache_dir.as_deref())
+                {
                     return Err(format!("blocked by {}robots.txt (cross-origin redirect; use --ignore-robots to override)", next_parts.origin()));
                 }
                 // 303 always switches to GET; 301/302 switch POST->GET (form flows)
@@ -1905,12 +1911,7 @@ mod patchd_tests {
             "value-injection refused; tainted Path ignored; host match is case-insensitive"
         );
         // Domain cookie from a mixed-case setter still matches subdomains.
-        store_cookie(
-            &dir,
-            "WWW.Example.COM",
-            "dom=9; Domain=.example.com",
-            None,
-        );
+        store_cookie(&dir, "WWW.Example.COM", "dom=9; Domain=.example.com", None);
         assert_eq!(
             load_cookies(&dir, "api.example.com", "https", "/", None),
             "dom=9"
@@ -1932,31 +1933,31 @@ mod patchd_tests {
         // Every range the audit requires must be blocked (spot-checked at
         // representative addresses); public controls must stay allowed.
         for h in [
-            "100.64.0.1",          // CGNAT 100.64/10
-            "100.127.255.254",     // CGNAT top
-            "192.0.0.1",           // 192.0.0/24 (IETF special)
-            "192.0.2.1",           // TEST-NET-1 documentation
-            "198.18.0.1",          // benchmarking 198.18/15
-            "198.51.100.1",        // TEST-NET-2
-            "203.0.113.1",         // TEST-NET-3
-            "224.0.0.251",         // multicast 224/4
-            "240.0.0.1",           // reserved 240/4
-            "255.255.255.255",     // broadcast
-            "0.0.0.0",             // unspecified
-            "169.254.169.254",     // link-local cloud metadata
-            "10.0.0.1",            // RFC1918
-            "172.31.255.255",      // RFC1918 top
-            "192.168.1.1",         // RFC1918
-            "100::1",              // discard-only 100::/64
-            "2001:db8::1",         // documentation 2001:db8::/32
-            "2001:2::1",           // benchmarking 2001:2::/48
-            "2001::1",             // Teredo 2001::/32
-            "fec0::1",             // site-local fec0::/10
-            "fe80::1",             // link-local
-            "fd00::1",             // ULA
-            "::1",                 // loopback
-            "::",                  // unspecified
-            "ff02::1",             // multicast
+            "100.64.0.1",           // CGNAT 100.64/10
+            "100.127.255.254",      // CGNAT top
+            "192.0.0.1",            // 192.0.0/24 (IETF special)
+            "192.0.2.1",            // TEST-NET-1 documentation
+            "198.18.0.1",           // benchmarking 198.18/15
+            "198.51.100.1",         // TEST-NET-2
+            "203.0.113.1",          // TEST-NET-3
+            "224.0.0.251",          // multicast 224/4
+            "240.0.0.1",            // reserved 240/4
+            "255.255.255.255",      // broadcast
+            "0.0.0.0",              // unspecified
+            "169.254.169.254",      // link-local cloud metadata
+            "10.0.0.1",             // RFC1918
+            "172.31.255.255",       // RFC1918 top
+            "192.168.1.1",          // RFC1918
+            "100::1",               // discard-only 100::/64
+            "2001:db8::1",          // documentation 2001:db8::/32
+            "2001:2::1",            // benchmarking 2001:2::/48
+            "2001::1",              // Teredo 2001::/32
+            "fec0::1",              // site-local fec0::/10
+            "fe80::1",              // link-local
+            "fd00::1",              // ULA
+            "::1",                  // loopback
+            "::",                   // unspecified
+            "ff02::1",              // multicast
             "[64:ff9b::a9fe:a9fe]", // NAT64 -> 169.254.169.254
             "[2002:0a00:0001::1]",  // 6to4 -> 10.0.0.1
         ] {

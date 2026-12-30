@@ -3758,7 +3758,7 @@ fn run_crawl(cli: &Cli) -> i32 {
     };
     let params = cli.params.clone();
     let mut stdout = std::io::stdout().lock();
-    crawl_core(&params, &seed, &mut |line: &str| {
+    crawl_core(&params, &seed, None, &mut |line: &str| {
         writeln!(stdout, "{}", line).is_ok()
     });
     0
@@ -3766,7 +3766,12 @@ fn run_crawl(cli: &Cli) -> i32 {
 
 /// Shared crawl engine (CLI JSONL + serve /crawl). `emit` receives one
 /// JSON line per page and returns false to stop early (broken pipe).
-fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &mut F) {
+fn crawl_core<F: FnMut(&str) -> bool>(
+    params: &FetchParams,
+    seed: &str,
+    deadline: Option<std::time::Instant>,
+    emit: &mut F,
+) {
     let seed_origin = origin_of(seed);
     let query_terms = crawl_terms(&params.query);
     let mut visited: HashSet<String> = HashSet::new();
@@ -3777,6 +3782,11 @@ fn crawl_core<F: FnMut(&str) -> bool>(params: &FetchParams, seed: &str, emit: &m
     let mut broken_pipe = false;
     for depth in 0..=params.depth {
         if level.is_empty() || budget == 0 {
+            break;
+        }
+        // Overall deadline (serve mode): stop starting new levels once
+        // it passes; lines already emitted are kept.
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
         let this_level: Vec<String> = level.into_iter().take(budget).collect();
@@ -4001,6 +4011,71 @@ fn query_usize(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, 
     }
 }
 
+/// Split a `fill=` value on UNESCAPED commas, keeping escape sequences
+/// intact for `unescape_fill` (the colon split happens on the raw pair,
+/// where an escaped `\:` in the value part is preserved by the same
+/// scan: the FIRST unescaped ':' separates ref from value).
+fn split_fill_pairs(v: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for c in v.chars() {
+        if escaped {
+            cur.push('\\');
+            cur.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ',' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    out.push(cur);
+    out
+}
+
+/// Split "Ref:value" on the first UNESCAPED ':' (a ref never contains
+/// one; values may, escaped). Returns the whole string when none found.
+/// (Kept tiny on purpose; see split_fill_pairs.)
+fn fill_split_once(pair: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (idx, c) in pair.char_indices() {
+        match c {
+            '\\' => escaped = !escaped,
+            ':' if !escaped => return Some((&pair[..idx], &pair[idx + 1..])),
+            _ => escaped = false,
+        }
+    }
+    None
+}
+
+/// Resolve fill escapes: `\,` -> `,`, `\:` -> `:`, `\\` -> `\`.
+/// A backslash before any other character is kept literally.
+fn unescape_fill(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(n @ (',' | ':' | '\\')) => out.push(n),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn params_from_query(
     base: &FetchParams,
     q: &HashMap<String, String>,
@@ -4016,14 +4091,21 @@ fn params_from_query(
     }
     p.max_tokens = query_usize(q, "max_tokens")?;
     p.chunk = query_usize(q, "chunk")?;
+    // Serve mode: remotely supplied resource knobs are clamped so one
+    // client cannot pin a worker (huge timeout), force unbounded memory
+    // (max_bytes), or wedge chunking (chunk_size=1 over a huge page
+    // yields millions of chunks). Operator CLI values are untouched —
+    // this map only carries remote input.
     if let Some(n) = query_usize(q, "chunk_size")? {
-        p.chunk_size = n;
+        // 0 keeps its downstream meaning ("default 1000"); other values
+        // clamp to [1, 100_000].
+        p.chunk_size = if n == 0 { 0 } else { n.clamp(1, 100_000) };
     }
     if let Some(n) = query_usize(q, "timeout")? {
-        p.timeout = n as u64;
+        p.timeout = (n as u64).clamp(1, 300);
     }
     if let Some(n) = query_usize(q, "max_bytes")? {
-        p.max_bytes = n;
+        p.max_bytes = n.clamp(1, 32 * 1024 * 1024);
     }
     if let Some(v) = q.get("query") {
         p.query = Some(v.clone());
@@ -4079,10 +4161,12 @@ fn params_from_query(
         p.submit = Some(v.clone());
     }
     if let Some(v) = q.get("fill") {
-        // fill=C1:value,C2:value (comma separated, colon split)
-        for pair in v.split(',') {
-            if let Some((k, val)) = pair.split_once(':') {
-                p.fills.push((k.trim().to_string(), val.to_string()));
+        // fill=C1:value,C2:value (comma separated, colon split).
+        // A backslash escapes the separators (\, \: \\) so values may
+        // contain literal commas/colons: fill=C1:a\,b\:c,C2:x.
+        for pair in split_fill_pairs(v) {
+            if let Some((k, val)) = fill_split_once(&pair) {
+                p.fills.push((unescape_fill(k.trim()), unescape_fill(val)));
             }
         }
     }
@@ -4110,178 +4194,92 @@ fn params_from_query(
     Ok(p)
 }
 
-// ------------------------------------------------------------ minimal JSON body reading (for POST /fetch)
+// ------------------------------------------------------------ strict JSON body reading (for POST /fetch)
 
-/// Parse a JSON string starting at the opening quote in `s`.
-/// Returns (value, byte index just past the closing quote).
-fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
-    let b = s.as_bytes();
-    if b.first() != Some(&b'"') {
-        return None;
+/// Merge a JSON request body into the query map. The body must be
+/// exactly one JSON object (`extract::parse_json_strict`): invalid JSON,
+/// trailing garbage, repeated commas, or a non-object top level are an
+/// error (caller answers 400). Fields keep the historical acceptance
+/// matrix — strings for string params, numbers-or-numeric-strings for
+/// numeric params, booleans-or-boolean-strings for flags, and a nested
+/// "fills" object of string values (`fill__<ref>` keys). Lookup is by
+/// parsed key, so a `"url"` inside a string value or a nested object can
+/// never shadow the real top-level member.
+fn serve_json_into_query(body: &str, query: &mut HashMap<String, String>) -> Result<(), String> {
+    use extract::JVal;
+    let parsed = extract::parse_json_strict(body).ok_or_else(|| "invalid JSON body".to_string())?;
+    let obj = match &parsed {
+        JVal::Obj(m) => m,
+        _ => return Err("JSON body must be an object".to_string()),
+    };
+    let get = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    for key in [
+        "url", "format", "query", "section", "click", "submit", "fill", "q", "engine", "jar",
+        "filter",
+    ] {
+        if let Some(JVal::Str(v)) = get(key) {
+            query.entry(key.to_string()).or_insert_with(|| v.clone());
+        }
     }
-    let mut out = String::new();
-    let mut i = 1usize;
-    while i < b.len() {
-        match b[i] {
-            b'"' => return Some((out, i + 1)),
-            b'\\' => {
-                let e = *b.get(i + 1)?;
-                match e {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{08}'),
-                    b'f' => out.push('\u{0c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = s.get(i + 2..i + 6)?;
-                        let mut code = u32::from_str_radix(hex, 16).ok()?;
-                        i += 6;
-                        // surrogate pair?
-                        if (0xD800..0xDC00).contains(&code) {
-                            let pair = s
-                                .get(i..i + 6)
-                                .filter(|p| p.starts_with("\\u"))
-                                .and_then(|p| u32::from_str_radix(&p[2..], 16).ok());
-                            if let Some(low) = pair.filter(|l| (0xDC00..0xE000).contains(l)) {
-                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                i += 6;
-                            } else {
-                                code = 0xFFFD;
-                            }
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                        continue;
-                    }
-                    _ => return None,
-                }
-                i += 2;
+    for key in [
+        "max_tokens",
+        "chunk",
+        "chunk_size",
+        "timeout",
+        "max_bytes",
+        "max",
+        "open",
+        "top",
+        "page",
+        "depth",
+        "max_pages",
+    ] {
+        // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
+        let v = match get(key) {
+            Some(JVal::Num(n)) => Some(n.clone()),
+            Some(JVal::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(v) = v {
+            query.entry(key.to_string()).or_insert(v);
+        }
+    }
+    for key in [
+        "diff",
+        "full",
+        "links_only",
+        "outline_only",
+        "no_cache",
+        "ignore_robots",
+        "inline_links",
+        "no_images",
+        "compact",
+        "tables_only",
+        "min",
+        "full_json",
+        "no_links",
+        "structured_only",
+        "tables_json",
+    ] {
+        let v = match get(key) {
+            Some(JVal::Bool(b)) => Some(b.to_string()),
+            Some(JVal::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(v) = v {
+            query.entry(key.to_string()).or_insert(v);
+        }
+    }
+    if let Some(JVal::Obj(fills)) = get("fills") {
+        for (k, v) in fills {
+            if let JVal::Str(sv) = v {
+                query
+                    .entry(format!("fill__{}", k))
+                    .or_insert_with(|| sv.clone());
             }
-            _ => {
-                let ch_len = util::utf8_len(b[i]);
-                let end = (i + ch_len).min(b.len());
-                out.push_str(&s[i..end]);
-                i = end;
-            }
         }
     }
-    None
-}
-
-fn json_value_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let b = body.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    if b.get(i) != Some(&b'{') {
-        // Not a JSON object: legacy substring fallback (tolerates bodies
-        // that are fragments or arrays).
-        let pat = format!("\"{}\"", key);
-        let s = body.find(&pat)?;
-        let rest = &body[s + pat.len()..];
-        let colon = rest.find(':')?;
-        return Some(rest[colon + 1..].trim_start());
-    }
-    // Scan the outermost object member-by-member, respecting string
-    // escapes and nesting, so `"key"` appearing inside a string value or
-    // a nested object cannot shadow the real top-level member.
-    i += 1;
-    loop {
-        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
-            i += 1;
-        }
-        if i >= b.len() || b[i] == b'}' {
-            return None;
-        }
-        let (k, n) = parse_json_string_at(&body[i..])?;
-        i += n;
-        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        if b.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        let vstart = i;
-        let mut depth = 0i32;
-        let mut in_str = false;
-        while i < b.len() {
-            match b[i] {
-                b'\\' if in_str => {
-                    i += 2;
-                    continue;
-                }
-                b'"' => in_str = !in_str,
-                b'{' | b'[' if !in_str => depth += 1,
-                b'}' | b']' if !in_str => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                b',' if !in_str && depth == 0 => break,
-                _ => {}
-            }
-            i += 1;
-        }
-        if k == key {
-            return Some(body[vstart..i.min(b.len())].trim());
-        }
-    }
-}
-
-fn json_string_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    parse_json_string_at(rest).map(|(v, _)| v)
-}
-
-fn json_number_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        Some(digits)
-    }
-}
-
-fn json_bool_value(body: &str, key: &str) -> Option<String> {
-    let rest = json_value_str(body, key)?;
-    if rest.starts_with("true") {
-        Some("true".to_string())
-    } else if rest.starts_with("false") {
-        Some("false".to_string())
-    } else {
-        None
-    }
-}
-
-fn json_object_pairs(body: &str, key: &str) -> Option<Vec<(String, String)>> {
-    let rest = json_value_str(body, key)?;
-    let mut s = rest;
-    s = s.strip_prefix('{')?;
-    let mut pairs = Vec::new();
-    loop {
-        s = s.trim_start().trim_start_matches(',');
-        let s_trim = s.trim_start();
-        if s_trim.starts_with('}') {
-            break;
-        }
-        s = s_trim;
-        let (k, n1) = parse_json_string_at(s)?;
-        let after_key = s[n1..].trim_start();
-        let after_colon = after_key.strip_prefix(':')?.trim_start();
-        let (v, n2) = parse_json_string_at(after_colon)?;
-        pairs.push((k, v));
-        s = &after_colon[n2..];
-    }
-    Some(pairs)
+    Ok(())
 }
 
 /// Map internal error strings to HTTP status: client errors (bad params,
@@ -4304,8 +4302,11 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
         400 => "Bad Request",
         401 => "Unauthorized",
         405 => "Method Not Allowed",
+        403 => "Forbidden",
         404 => "Not Found",
+        411 => "Length Required",
         413 => "Payload Too Large",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "OK",
@@ -4320,24 +4321,42 @@ fn http_response(code: u16, ctype: &str, body: &str) -> String {
     )
 }
 
-const MAXHTTP_BODY: usize = 1_000_000;
+const MAX_HTTP_BODY: usize = 1_000_000;
+
+/// Constant-time byte equality for token comparison: no early exit on
+/// the first mismatching byte (length difference is folded into the
+/// accumulator; serve tokens are fixed-length hex in practice).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u32;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= (x ^ y) as u32;
+    }
+    diff == 0
+}
 
 /// `serve` auth: when a token is configured, require it as
 /// `Authorization: Bearer <t>` or `X-Termagent-Token: <t>`. The header
-/// parser lowercases values and the configured token is lowercased to
-/// match, so comparison is case-insensitive.
+/// parser preserves value casing; only header NAMES are lowercased.
 fn serve_token_ok(auth: &str, xtok: &str, expected: &str) -> bool {
     // The Authorization scheme "Bearer" is case-insensitive (RFC 7235),
     // but the token VALUE is compared case-sensitively (Stage 1.2 — it is
-    // never lowercased, so "AbC" and "abc" are different tokens).
+    // never lowercased, so "AbC" and "abc" are different tokens), in
+    // constant time.
     let bearer = auth
-        .strip_prefix("bearer ")
-        .or_else(|| auth.strip_prefix("Bearer "))
-        .or_else(|| auth.strip_prefix("BEARER "))
-        .map(|s| s.trim())
+        .split_once(' ')
+        .and_then(|(scheme, rest)| {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(rest.trim())
+            } else {
+                None
+            }
+        })
         .unwrap_or("");
-    (!bearer.is_empty() && bearer == expected)
-        || (!xtok.trim().is_empty() && xtok.trim() == expected)
+    (!bearer.is_empty() && ct_eq(bearer.as_bytes(), expected.as_bytes()))
+        || (!xtok.trim().is_empty() && ct_eq(xtok.trim().as_bytes(), expected.as_bytes()))
 }
 
 /// Split a Host header value into (host, port). Handles IPv6 literals in
@@ -4371,10 +4390,7 @@ fn split_host_port(host_header: &str) -> (String, Option<u16>) {
 /// Used to accept the common loopback aliases (127.0.0.1 / localhost / ::1)
 /// regardless of which one the server was bound to.
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host,
-        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0"
-    )
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 /// Validate the Host header against the address the server is bound to.
@@ -4385,6 +4401,12 @@ fn host_header_ok(host_header: &str, bound_host: &str, bound_port: u16) -> bool 
     if host_header.trim().is_empty() {
         return false;
     }
+    // Hostnames are case-insensitive (RFC 4343); header values otherwise
+    // keep their casing (serve tokens are case-sensitive).
+    let host_header = host_header.trim().to_ascii_lowercase();
+    let bound_host = bound_host.trim().to_ascii_lowercase();
+    let host_header = host_header.as_str();
+    let bound_host = bound_host.as_str();
     let (h, port) = split_host_port(host_header);
     // A missing port means the default HTTP port (80).
     let port_ok = match port {
@@ -4425,7 +4447,7 @@ fn origin_ok(origin: &str, host_header: &str) -> bool {
     let authority = without_scheme.split('/').next().unwrap_or("");
     let (oh, op) = split_host_port(authority);
     let (hh, hp) = split_host_port(host_header);
-    oh == hh && op == hp
+    oh.eq_ignore_ascii_case(&hh) && op == hp
 }
 
 /// Read one HTTP line with a hard cap (bytes). Returns None on EOF/error.
@@ -4476,7 +4498,9 @@ fn handle_client(
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut content_length_bad = false;
+    let mut chunked_body = false;
     let mut header_count: usize = 0;
     let mut content_type_hdr = String::new();
     let mut auth_hdr = String::new();
@@ -4494,8 +4518,8 @@ fn handle_client(
                     );
                     return;
                 }
-                let t = h.trim().to_ascii_lowercase();
-                if t.is_empty() {
+                let line = h.trim();
+                if line.is_empty() {
                     break;
                 }
                 header_count += 1;
@@ -4506,27 +4530,65 @@ fn handle_client(
                     );
                     return;
                 }
-                if let Some(v) = t.strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                }
-                if let Some(v) = t.strip_prefix("content-type:") {
-                    content_type_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("authorization:") {
-                    auth_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("x-termagent-token:") {
-                    token_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("host:") {
-                    host_hdr = v.trim().to_string();
-                }
-                if let Some(v) = t.strip_prefix("origin:") {
-                    origin_hdr = v.trim().to_string();
+                // Split on the FIRST ':': lowercase the header NAME only.
+                // Values keep their original casing — the serve token is
+                // compared case-sensitively, and lowercasing whole lines
+                // (the old behaviour) silently accepted wrong-case tokens.
+                // Host values are case-normalized at their comparison
+                // sites (host_header_ok / origin_ok).
+                let (name, value) = match line.split_once(':') {
+                    Some((n, v)) => (n.trim().to_ascii_lowercase(), v.trim()),
+                    None => continue,
+                };
+                match name.as_str() {
+                    "content-length" => match value.parse::<usize>() {
+                        Ok(n) => match content_length {
+                            None => content_length = Some(n),
+                            Some(prev) if prev != n => content_length_bad = true,
+                            _ => {} // identical duplicate: harmless
+                        },
+                        Err(_) => content_length_bad = true,
+                    },
+                    "transfer-encoding" => {
+                        if value.to_ascii_lowercase().contains("chunked") {
+                            chunked_body = true;
+                        }
+                    }
+                    "content-type" => content_type_hdr = value.to_string(),
+                    "authorization" => auth_hdr = value.to_string(),
+                    "x-termagent-token" => token_hdr = value.to_string(),
+                    "host" => host_hdr = value.to_string(),
+                    "origin" => origin_hdr = value.to_string(),
+                    _ => {}
                 }
             }
         }
     }
+    if chunked_body {
+        // 501: chunked request bodies are not implemented; silently
+        // dropping the body and processing an empty one would be wrong.
+        let _ = stream.write_all(
+            http_response(
+                501,
+                "application/json",
+                "{\"error\":\"chunked request body not supported; send Content-Length\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+    if content_length_bad {
+        let _ = stream.write_all(
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":\"bad request: invalid or conflicting Content-Length\"}",
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+    let content_length: usize = content_length.unwrap_or(0);
     if let Some(tok) = base_params.serve_token.as_deref() {
         if !serve_token_ok(&auth_hdr, &token_hdr, tok) {
             let _ = stream.write_all(http_response(401, "application/json", "{\"error\":\"unauthorized: pass Authorization: Bearer <token> or X-Termagent-Token: <token>\"}").as_bytes());
@@ -4570,7 +4632,7 @@ fn handle_client(
         );
         return;
     }
-    if content_length > MAXHTTP_BODY {
+    if content_length > MAX_HTTP_BODY {
         let _ = stream.write_all(
             http_response(
                 413,
@@ -4582,8 +4644,16 @@ fn handle_client(
         return;
     }
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        let _ = reader.read_exact(&mut body_bytes);
+    if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        let _ = stream.write_all(
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":\"failed reading request body\"}",
+            )
+            .as_bytes(),
+        );
+        return;
     }
     let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
 
@@ -4596,67 +4666,25 @@ fn handle_client(
     if method == "POST" && !body_str.is_empty() {
         let trimmed = body_str.trim_start();
         if trimmed.starts_with('<')
-            || (content_type_hdr.contains("text/html") && looks_like_html(&body_str))
+            || (content_type_hdr.to_ascii_lowercase().contains("text/html")
+                && looks_like_html(&body_str))
         {
             // Pasted page source (agent paste API): extract like `paste`.
             paste_source = Some(body_str.clone());
         } else if trimmed.starts_with('{') {
-            // JSON body: pull the known fields out of the flat object.
-            for key in [
-                "url", "format", "query", "section", "click", "submit", "fill", "q", "engine",
-                "jar", "filter",
-            ] {
-                if let Some(v) = json_string_value(&body_str, key) {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            for key in [
-                "max_tokens",
-                "chunk",
-                "chunk_size",
-                "timeout",
-                "max_bytes",
-                "max",
-                "open",
-                "top",
-                "page",
-                "depth",
-                "max_pages",
-            ] {
-                // Accept numbers or numeric strings ("chunk":"999" ≡ ?chunk=999).
-                if let Some(v) =
-                    json_number_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
-                {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            for key in [
-                "diff",
-                "full",
-                "links_only",
-                "outline_only",
-                "no_cache",
-                "ignore_robots",
-                "inline_links",
-                "no_images",
-                "compact",
-                "tables_only",
-                "min",
-                "full_json",
-                "no_links",
-                "structured_only",
-                "tables_json",
-            ] {
-                if let Some(v) =
-                    json_bool_value(&body_str, key).or_else(|| json_string_value(&body_str, key))
-                {
-                    query.entry(key.to_string()).or_insert(v);
-                }
-            }
-            if let Some(pairs) = json_object_pairs(&body_str, "fills") {
-                for (k, v) in pairs {
-                    query.entry(format!("fill__{}", k)).or_insert(v);
-                }
+            // JSON body: strict-parse the whole document and merge the
+            // known fields by parsed key. Invalid JSON (or a non-object
+            // top level) is a 400 — never a substring guess.
+            if let Err(e) = serve_json_into_query(&body_str, &mut query) {
+                let _ = stream.write_all(
+                    http_response(
+                        400,
+                        "application/json",
+                        &format!("{{\"error\":{}}}", json_str(&e)),
+                    )
+                    .as_bytes(),
+                );
+                return;
             }
         } else {
             for (k, v) in parse_query(&body_str) {
@@ -4908,11 +4936,34 @@ fn handle_client(
                             .filter(|s| !s.is_empty())
                             .collect();
                     }
+                    // Serve mode buffers the NDJSON before answering:
+                    // cap both the bytes held (4 MiB) and the wall-clock
+                    // (120 s) so one client cannot grow memory or pin a
+                    // worker with an endless crawl. (The CLI crawl streams
+                    // to stdout and needs no cap.)
+                    const CRAWL_SERVE_MAX_BYTES: usize = 4 * 1024 * 1024;
+                    let crawl_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(120);
                     let mut lines: Vec<String> = Vec::new();
-                    crawl_core(&p, &url, &mut |line: &str| {
+                    let mut buffered: usize = 0;
+                    let mut truncated = false;
+                    crawl_core(&p, &url, Some(crawl_deadline), &mut |line: &str| {
+                        if buffered + line.len() + 1 > CRAWL_SERVE_MAX_BYTES {
+                            truncated = true;
+                            return false;
+                        }
+                        buffered += line.len() + 1;
                         lines.push(line.to_string());
                         true
                     });
+                    if truncated {
+                        lines.push(format!(
+                            "{{\"error\":\"crawl output truncated at {} bytes\"}}",
+                            CRAWL_SERVE_MAX_BYTES
+                        ));
+                    } else if std::time::Instant::now() >= crawl_deadline {
+                        lines.push("{\"error\":\"crawl timed out after 120s\"}".to_string());
+                    }
                     (200, "application/x-ndjson", lines.join("\n"))
                 }
             }
@@ -4924,48 +4975,56 @@ fn handle_client(
     let _ = stream.flush();
 }
 
-/// Generate a random 256-bit serve token as 64 lowercase hex chars.
-/// Reads /dev/urandom on Unix; falls back to a time+pid+address mix on
-/// other platforms. Never used for anything but an unguessable bearer
-/// token, so a cryptographically-strong source is the right call.
-fn generate_serve_token() -> String {
+/// RAII decrement for the serve active-connection counter: dropping the
+/// guard (normal return OR panic unwind) releases the slot, so a worker
+/// that dies mid-request can never leak capacity.
+struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Generate a random 256-bit serve token as 64 lowercase hex chars from
+/// the OS CSPRNG (`/dev/urandom`). Returns None when no OS randomness is
+/// available: the caller must then REFUSE to serve rather than fall back
+/// to a predictable time/pid-derived token.
+fn generate_serve_token() -> Option<String> {
     let mut buf = [0u8; 32];
     #[cfg(unix)]
     {
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            if f.read_exact(&mut buf).is_ok() {
-                return buf.iter().fold(String::new(), |mut acc, b| {
-                    use std::fmt::Write;
-                    write!(acc, "{:02x}", b).unwrap();
-                    acc
-                });
-            }
-        }
+        use std::io::Read as _;
+        let mut f = std::fs::File::open("/dev/urandom").ok()?;
+        f.read_exact(&mut buf).ok()?;
     }
-    // Fallback (non-Unix or /dev/urandom unavailable): mix time, pid and
-    // a per-process counter. Not cryptographic, but the token is still
-    // unpredictable to a network peer without local access.
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ (std::process::id() as u64)
-        ^ 0x9e37_79b9_7f4a_7c15;
-    for b in buf.iter_mut() {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *b = (seed >> 33) as u8;
+    #[cfg(not(unix))]
+    {
+        return None;
     }
-    buf.iter().fold(String::new(), |mut acc, b| {
-        use std::fmt::Write;
+    Some(buf.iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write as _;
         write!(acc, "{:02x}", b).unwrap();
         acc
-    })
+    }))
 }
 
 fn run_serve(cli: &Cli) -> i32 {
+    // Stage 1.2: a token is always required in serve mode. Resolve it
+    // BEFORE binding or announcing anything: if the operator did not
+    // supply one and the OS CSPRNG is unavailable, refuse to start —
+    // a predictable token would be worse than no server. The token is
+    // compared case-sensitively (it is NOT lowercased anywhere).
+    let (serve_token, token_generated) = match cli.serve_token.as_deref() {
+        Some(t) if !t.trim().is_empty() => (t.to_string(), false),
+        _ => match generate_serve_token() {
+            Some(t) => (t, true),
+            None => {
+                eprintln!("error: no --serve-token given and OS randomness (/dev/urandom) is unavailable; refusing to start serve with a predictable token. Pass --serve-token explicitly.");
+                return 1;
+            }
+        },
+    };
     let addr = format!("{}:{}", cli.host, cli.port);
     let listener = match std::net::TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -4974,18 +5033,20 @@ fn run_serve(cli: &Cli) -> i32 {
             return 1;
         }
     };
+    // Actual bound port (matters when --port 0 lets the OS choose):
+    // Host-header validation must use the port clients really reach.
+    let bound = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error reading bound address: {}", e);
+            return 1;
+        }
+    };
+    let bound_port = bound.port();
     eprintln!(
         "termagent serve listening on http://{} (bound to {}; agents: GET /health, GET /fetch?url=...&format=json; threaded, one connection per thread)",
-        addr, cli.host
+        bound, cli.host
     );
-    // Stage 1.2: a token is always required in serve mode. If the operator
-    // did not supply one, generate a random one so the port is never an
-    // open fetch proxy. The token is compared case-sensitively (it is NOT
-    // lowercased), so "AbC" and "abc" are different tokens.
-    let (serve_token, token_generated) = match cli.serve_token.as_deref() {
-        Some(t) if !t.trim().is_empty() => (t.to_string(), false),
-        _ => (generate_serve_token(), true),
-    };
     if token_generated {
         eprintln!(
             "serve token: no --serve-token given; generated a random one: {} (pass it as Authorization: Bearer <token> or X-Termagent-Token: <token>)",
@@ -5012,20 +5073,38 @@ fn run_serve(cli: &Cli) -> i32 {
             Ok(s) => s,
             Err(_) => continue,
         };
-        if active.load(std::sync::atomic::Ordering::SeqCst) >= 64 {
+        // Atomic reservation (CAS): increment only below the cap; on
+        // contention retry with the fresh value — no load-then-add race.
+        let reserved = loop {
+            let n = active.load(std::sync::atomic::Ordering::SeqCst);
+            if n >= 64 {
+                break false;
+            }
+            match active.compare_exchange(
+                n,
+                n + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(_) => continue,
+            }
+        };
+        if !reserved {
             let _ = stream.write_all(
                 http_response(503, "application/json", "{\"error\":\"too busy\"}").as_bytes(),
             );
             continue;
         }
-        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bp = base_params.clone();
         let counter = active.clone();
         let bh = cli.host.clone();
-        let bp_port = cli.port;
         std::thread::spawn(move || {
-            handle_client(stream, bp, bh.as_str(), bp_port);
-            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            // RAII: the slot is released when the guard drops — including
+            // on panic unwind — never by a manual decrement that a dead
+            // thread could skip.
+            let _guard = ConnGuard(counter);
+            handle_client(stream, bp, bh.as_str(), bound_port);
         });
     }
     0
@@ -5526,49 +5605,54 @@ mod tests9 {
 mod tests10 {
     use super::*;
     #[test]
-    fn serve_json_top_level_lookup_ignores_nested_and_strings() {
-        // nested object must not shadow the top-level member
-        assert_eq!(
-            json_string_value(r#"{"a":{"url":"inner"},"url":"outer"}"#, "url").as_deref(),
-            Some("outer")
-        );
-        // "url" appearing inside a string value must not shadow either
-        assert_eq!(
-            json_string_value(r#"{"note":"see \"url\" here","url":"real"}"#, "url").as_deref(),
-            Some("real")
-        );
-        // braces/commas inside strings don't end the value scan
-        assert_eq!(
-            json_string_value(r#"{"x":"} , { brace","url":"ok"}"#, "url").as_deref(),
-            Some("ok")
-        );
-        assert_eq!(
-            json_number_value(r#"{"url":"u1","n":42}"#, "n").as_deref(),
-            Some("42")
-        );
-        assert_eq!(
-            json_bool_value(r#"{"url":"u1","full":true}"#, "full").as_deref(),
-            Some("true")
-        );
-        assert_eq!(json_string_value(r#"{"a":1}"#, "missing"), None);
-        // fills object with escaped quote inside a value
-        let pairs = json_object_pairs(
-            r#"{"fills":{"C1":"v1","C2":"v \"quoted\""},"url":"x"}"#,
-            "fills",
+    fn serve_json_strict_parse_and_forged_key_immunity() {
+        // A "url" inside a nested object or a string value must not
+        // shadow the real top-level member (parsed-key lookup).
+        let mut q: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(
+            r#"{"a":{"url":"inner"},"note":"see \"url\" here","url":"outer"}"#,
+            &mut q,
         )
         .unwrap();
-        assert_eq!(
-            pairs,
-            vec![
-                ("C1".to_string(), "v1".to_string()),
-                ("C2".to_string(), "v \"quoted\"".to_string())
-            ]
-        );
-        // non-object body keeps the legacy substring fallback
-        assert_eq!(
-            json_string_value(r#"[{"url":"arr"}]"#, "url").as_deref(),
-            Some("arr")
-        );
+        assert_eq!(q.get("url").map(|s| s.as_str()), Some("outer"));
+        // A nested-only "url" is NOT a top-level parameter.
+        let mut q2: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(r#"{"a":{"url":"inner"}}"#, &mut q2).unwrap();
+        assert!(!q2.contains_key("url"));
+        // Invalid JSON is refused wholesale (caller answers 400) — no
+        // substring fallback, no repeated/trailing commas, no trailing
+        // garbage smuggling a second document.
+        for bad in [
+            r#"{"url":"x""#,          // truncated
+            r#"{"url":"x"} garbage"#, // trailing content
+            r#"{"url":"x",,}"#,       // repeated comma
+            r#"{,"url":"x"}"#,        // leading comma
+            r#"{"url":"x",}"#,        // trailing comma
+            r#"{"url" "x"}"#,         // missing colon
+            r#"[1,2]"#,               // non-object top level
+            r#""just a string""#,
+            "",
+        ] {
+            let mut qq: HashMap<String, String> = HashMap::new();
+            assert!(
+                serve_json_into_query(bad, &mut qq).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+        // Numbers, bools, numeric strings and the fills object merge.
+        let mut q3: HashMap<String, String> = HashMap::new();
+        serve_json_into_query(
+            r#"{"url":"u1","max_tokens":42,"chunk":"7","full":true,"min":"1","fills":{"C1":"v1","C2":"v \"q\""}}"#,
+            &mut q3,
+        )
+        .unwrap();
+        assert_eq!(q3.get("url").map(|s| s.as_str()), Some("u1"));
+        assert_eq!(q3.get("max_tokens").map(|s| s.as_str()), Some("42"));
+        assert_eq!(q3.get("chunk").map(|s| s.as_str()), Some("7"));
+        assert_eq!(q3.get("full").map(|s| s.as_str()), Some("true"));
+        assert_eq!(q3.get("min").map(|s| s.as_str()), Some("1"));
+        assert_eq!(q3.get("fill__C1").map(|s| s.as_str()), Some("v1"));
+        assert_eq!(q3.get("fill__C2").map(|s| s.as_str()), Some("v \"q\""));
     }
 
     #[test]
@@ -6008,12 +6092,224 @@ mod stage1_security {
     // ---- Stage 1.3: token generation -------------------------------
 
     #[test]
+    #[cfg(unix)]
     fn generated_token_is_nonempty_hex() {
-        let t = generate_serve_token();
+        // OS-CSPRNG backed; None (refuse to serve) only when unavailable.
+        let t = generate_serve_token().expect("unix /dev/urandom");
         assert_eq!(t.len(), 64, "256-bit hex token");
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "hex only: {}", t);
         // Two generations differ (randomness).
-        let t2 = generate_serve_token();
+        let t2 = generate_serve_token().expect("unix /dev/urandom");
         assert_ne!(t, t2);
+    }
+}
+
+#[cfg(test)]
+mod serve_live_tests {
+    use super::*;
+
+    /// Serve one raw HTTP request through the real `handle_client` on a
+    /// loopback socket and return the raw response. `{PORT}` in the
+    /// template is replaced with the actual bound port (as a Host header
+    /// would need). `half_close` shuts down the write side after sending
+    /// (for short-body tests).
+    fn serve_roundtrip(template: &str, token: &str, half_close: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let raw = template.replace("{PORT}", &port.to_string());
+        let params = FetchParams {
+            serve_token: Some(token.to_string()),
+            block_non_public: true,
+            ..Default::default()
+        };
+        let host = "127.0.0.1".to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, params, &host, port);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(raw.as_bytes()).unwrap();
+        if half_close {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        let _ = server.join();
+        resp
+    }
+
+    fn health_req(extra_headers: &str) -> String {
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\n{extra_headers}\r\n")
+    }
+
+    #[test]
+    fn serve_token_value_casing_preserved_end_to_end() {
+        // Unit level: scheme case-insensitive, value case-sensitive.
+        assert!(serve_token_ok("BEARER AbC-Tok", "", "AbC-Tok"));
+        assert!(serve_token_ok("bearer AbC-Tok", "", "AbC-Tok"));
+        assert!(!serve_token_ok("bearer abc-tok", "", "AbC-Tok"));
+        assert!(!serve_token_ok("", "abc-tok", "AbC-Tok"));
+        assert!(serve_token_ok("", "AbC-Tok", "AbC-Tok"));
+        // End to end over a socket: header VALUES keep their casing
+        // (regression: whole-line lowercasing accepted wrong-case tokens).
+        let ok = serve_roundtrip(
+            &health_req("Authorization: Bearer AbC-Tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "exact-case token: {ok:.80}");
+        let bad = serve_roundtrip(
+            &health_req("Authorization: Bearer abc-tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            bad.starts_with("HTTP/1.1 401 Unauthorized"),
+            "wrong-case token must be 401: {bad:.80}"
+        );
+        // X- token header: NAME casing irrelevant, VALUE case-sensitive.
+        let ok2 = serve_roundtrip(
+            &health_req("X-TERMAGENT-TOKEN: AbC-Tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            ok2.starts_with("HTTP/1.1 200"),
+            "X- header exact: {ok2:.80}"
+        );
+        let bad2 = serve_roundtrip(
+            &health_req("x-termagent-token: abc-tok-123\r\n"),
+            "AbC-Tok-123",
+            false,
+        );
+        assert!(
+            bad2.starts_with("HTTP/1.1 401"),
+            "X- wrong case: {bad2:.80}"
+        );
+    }
+
+    #[test]
+    fn serve_rejects_bad_content_length_chunked_and_short_bodies() {
+        let tok = "tok123";
+        // Conflicting duplicate Content-Length -> 400
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "conflicting CL: {r:.80}");
+        // Identical duplicate Content-Length is harmless -> 200
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "identical CL dup: {r:.80}");
+        // Unparsable Content-Length -> 400
+        let r = serve_roundtrip(
+            &format!(
+                "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: abc\r\n\r\n"
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "garbage CL: {r:.80}");
+        // Chunked request body -> 501 (never silently dropped)
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+            tok,
+            false,
+        );
+        assert!(
+            r.starts_with("HTTP/1.1 501 Not Implemented"),
+            "chunked: {r:.80}"
+        );
+        // Body shorter than Content-Length (EOF mid-body) -> 400, never a
+        // zero-padded partial body processed as complete
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Length: 100\r\n\r\nshort"
+            ),
+            tok,
+            true,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "short body: {r:.80}");
+    }
+
+    #[test]
+    fn serve_json_body_strict_over_socket() {
+        let tok = "tok123";
+        // Invalid JSON -> 400 (no substring recovery)
+        let body = "{\"url\":xxx}";
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "invalid JSON: {r:.120}");
+        assert!(r.contains("invalid JSON body"), "resp: {r:.160}");
+        // A forged "url" inside a string value is NOT a parameter: the
+        // request has no top-level url and must fail as missing-url
+        // rather than fetching the forged target.
+        let body2 = r#"{"note":"\"url\":\"http://127.0.0.1:9/x\"","format":"json"}"#;
+        let r = serve_roundtrip(
+            &format!(
+                "POST /fetch HTTP/1.1\r\nHost: 127.0.0.1:{{PORT}}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body2.len(),
+                body2
+            ),
+            tok,
+            false,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "forged key: {r:.120}");
+        assert!(r.contains("missing url"), "resp: {r:.160}");
+        assert!(!r.contains("127.0.0.1:9"), "forged target leaked: {r:.160}");
+    }
+
+    #[test]
+    fn serve_origin_rejection_has_reason_phrase() {
+        let r = serve_roundtrip(
+            &health_req("Authorization: Bearer tok123\r\nOrigin: http://evil.example:9999\r\n"),
+            "tok123",
+            false,
+        );
+        assert!(
+            r.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-origin: {r:.80}"
+        );
+    }
+
+    #[test]
+    fn serve_params_clamped_and_fill_escapes() {
+        let base = FetchParams::default();
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("timeout".into(), "99999".into());
+        q.insert("max_bytes".into(), "999999999999".into());
+        q.insert("chunk_size".into(), "999999999".into());
+        let p = params_from_query(&base, &q).unwrap();
+        assert_eq!(p.timeout, 300);
+        assert_eq!(p.max_bytes, 32 * 1024 * 1024);
+        assert_eq!(p.chunk_size, 100_000);
+        // fill escapes: \, and \: are literal separators inside values
+        let mut q2: HashMap<String, String> = HashMap::new();
+        q2.insert("fill".into(), r"C1:a\,b\:c,C2:x\\y".to_string());
+        let p2 = params_from_query(&base, &q2).unwrap();
+        assert_eq!(
+            p2.fills,
+            vec![
+                ("C1".to_string(), "a,b:c".to_string()),
+                ("C2".to_string(), "x\\y".to_string()),
+            ]
+        );
     }
 }
