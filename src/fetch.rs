@@ -162,18 +162,26 @@ fn read_meta(dir: &Path, url: &str) -> Option<CacheMeta> {
     }
 }
 
+/// Strip CR/LF from a cache-meta value before writing: a hostile server
+/// can put newlines in ETag/Last-Modified/Content-Type (or the URL itself),
+/// forging extra meta lines that `read_meta` would parse as authentic
+/// fields (cache poisoning). One value per line is the format invariant.
+fn meta_send_safe(v: &str) -> String {
+    v.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
 fn write_meta(dir: &Path, url: &str, m: &CacheMeta) {
     let _ = std::fs::create_dir_all(dir);
     let mut s = String::new();
-    s.push_str(&format!("url={}\n", url));
-    s.push_str(&format!("final_url={}\n", m.final_url));
+    s.push_str(&format!("url={}\n", meta_send_safe(url)));
+    s.push_str(&format!("final_url={}\n", meta_send_safe(&m.final_url)));
     if let Some(e) = &m.etag {
-        s.push_str(&format!("etag={}\n", e));
+        s.push_str(&format!("etag={}\n", meta_send_safe(e)));
     }
     if let Some(l) = &m.last_modified {
-        s.push_str(&format!("last_modified={}\n", l));
+        s.push_str(&format!("last_modified={}\n", meta_send_safe(l)));
     }
-    s.push_str(&format!("content_type={}\n", m.content_type));
+    s.push_str(&format!("content_type={}\n", meta_send_safe(&m.content_type)));
     s.push_str(&format!("status={}\n", m.status));
     // Atomic replace: a concurrent reader must never see a torn meta file
     // (and a crash must not leave a half-written record behind).
@@ -253,6 +261,13 @@ fn parse_set_cookie(header: &str) -> Option<ParsedCookie> {
     if name.is_empty() || name.chars().any(|c| c.is_control() || c == '\t') {
         return None;
     }
+    // TSV guard: name/value/path/domain are all written tab-separated, so
+    // any control character (tab, CR, LF, NUL, ...) in them would corrupt
+    // or forge jar rows. The value check alone used to miss Path= (and
+    // other controls), letting a server inject rows via a crafted path.
+    if value.chars().any(|c| c.is_control() || c == '\t') {
+        return None;
+    }
     let mut secure = false;
     let mut cookie_path = "/".to_string();
     let mut domain: Option<String> = None;
@@ -265,8 +280,13 @@ fn parse_set_cookie(header: &str) -> Option<ParsedCookie> {
         };
         match k.as_str() {
             "secure" => secure = true,
-            "path" if v.starts_with('/') => cookie_path = v.to_string(),
-            "domain" if !v.is_empty() => {
+            "path"
+                if v.starts_with('/')
+                    && !v.chars().any(|c| c.is_control() || c == '\t' || c == ';') =>
+            {
+                cookie_path = v.to_string()
+            }
+            "domain" if !v.is_empty() && !v.chars().any(|c| c.is_control() || c == '\t') => {
                 let d = v.trim_start_matches('.').to_ascii_lowercase();
                 if !d.is_empty() {
                     domain = Some(d);
@@ -626,49 +646,40 @@ fn robots_allows(
 /// from fetch start. Returns (bytes, completed_cleanly). On abort the
 /// reader thread stays blocked at most one ureq read-timeout, then
 /// exits when its send fails.
-fn read_until<R>(reader: R, limit: u64, deadline: std::time::Instant) -> (Vec<u8>, bool)
+/// Read up to `limit` bytes from `reader`, returning `(bytes, complete)`.
+/// `complete` is false on read error or deadline expiry; callers must not
+/// cache partial bodies.
+///
+/// Boundedness: the underlying ureq stream already carries the agent's
+/// read/write timeouts (typically `timeout_secs`), so a blocking read
+/// returns with an error well before any deadline here. NO extra reader
+/// thread is spawned: the previous channel design stranded one OS thread
+/// per timed-out body until its socket timeout fired, letting slow-loris
+/// peers pile up threads under serve/crawl. The deadline is therefore a
+/// backstop checked between reads — with the socket timeout underneath,
+/// deadline expiry can only lag by one in-flight read (bounded by the
+/// agent timeout).
+fn try_read<R>(reader: R, limit: u64, deadline: std::time::Instant) -> (Vec<u8>, bool)
 where
-    R: std::io::Read + Send + 'static,
+    R: std::io::Read,
 {
     use std::io::Read as _;
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
-    std::thread::spawn(move || {
-        let mut r = reader.take(limit);
-        let mut chunk = [0u8; 8192];
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if tx.send(Some(chunk[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let _ = tx.send(None);
-                    break;
-                }
-            }
-        }
-    });
+    let mut r = reader.take(limit);
     let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
     let mut ok = true;
     loop {
-        let remain = deadline.saturating_duration_since(std::time::Instant::now());
-        if remain.is_zero() {
+        if std::time::Instant::now() >= deadline {
             ok = false;
             break;
         }
-        match rx.recv_timeout(remain) {
-            Ok(Some(bytes)) => buf.extend_from_slice(&bytes),
-            Ok(None) => {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => {
                 ok = false;
                 break;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                ok = false;
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     (buf, ok)
@@ -704,7 +715,7 @@ fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
         Ok(r) => {
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_secs(opts.timeout_secs.max(1));
-            let (buf, _ok) = read_until(r.into_reader(), ROBOTS_MAX_BYTES, deadline);
+            let (buf, _ok) = try_read(r.into_reader(), ROBOTS_MAX_BYTES, deadline);
             decode_charset(&buf, None)
         }
         Err(ureq::Error::Status(_, _)) => String::new(), // no robots file => allow
@@ -1317,6 +1328,12 @@ pub fn fetch(
                         next_parts.scheme
                     ));
                 }
+                // Robots must hold at every origin: only the first hop's
+                // origin was checked above, so re-check whenever the
+                // redirect lands on a different origin.
+                if !opts.ignore_robots && next_parts.origin() != parts.origin() && !robots_allows(agent, &next, opts, cache_dir.as_deref()) {
+                    return Err(format!("blocked by {}robots.txt (cross-origin redirect; use --ignore-robots to override)", next_parts.origin()));
+                }
                 // 303 always switches to GET; 301/302 switch POST->GET (form flows)
                 if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                     method = "GET".to_string();
@@ -1336,7 +1353,7 @@ pub fn fetch(
         let last_modified = resp.header("Last-Modified").map(|s| s.to_string());
         let limit = (opts.max_bytes as u64).saturating_add(1);
         let deadline = t0 + std::time::Duration::from_secs(opts.timeout_secs.max(1));
-        let (mut buf, read_ok) = read_until(resp.into_reader(), limit, deadline);
+        let (mut buf, read_ok) = try_read(resp.into_reader(), limit, deadline);
         if !read_ok {
             return Err(format!("failed reading body from {}", current_url));
         }
@@ -1398,7 +1415,7 @@ pub fn fetch(
             status,
             content_type,
             body: body_text,
-            body_bytes: buf.clone(),
+            body_bytes: buf,
             from_cache: false,
             elapsed_ms: t0.elapsed().as_millis(),
             redirects,
@@ -1867,5 +1884,94 @@ mod patchd_tests {
             "dom=2"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_tsv_injection_rejected_and_host_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("ta-cookie-inj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Values with CR/LF/tab would forge extra TSV rows in the jar:
+        // such a cookie is refused whole.
+        store_cookie(&dir, "example.com", "a=1\r\nevil.com\tinjected=2", None);
+        // A Path attribute carrying a tab/newline is ignored (cookie kept
+        // with the default path) — the tainted value never reaches the jar.
+        store_cookie(&dir, "example.com", "b=2; Path=/\tforged", None);
+        store_cookie(&dir, "example.com", "c=3; Path=/x\nforged", None);
+        // A well-formed cookie still stores fine, under mixed-case host.
+        store_cookie(&dir, "ExAmPle.Com", "ok=1", None);
+        assert_eq!(
+            load_cookies(&dir, "example.com", "https", "/", None),
+            "b=2; c=3; ok=1",
+            "value-injection refused; tainted Path ignored; host match is case-insensitive"
+        );
+        // Domain cookie from a mixed-case setter still matches subdomains.
+        store_cookie(
+            &dir,
+            "WWW.Example.COM",
+            "dom=9; Domain=.example.com",
+            None,
+        );
+        assert_eq!(
+            load_cookies(&dir, "api.example.com", "https", "/", None),
+            "dom=9"
+        );
+        // Host-only cookie must NOT leak to a subdomain even with case games.
+        assert!(!load_cookies(&dir, "sub.EXAMPLE.com", "https", "/", None).contains("ok=1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_meta_values_cannot_forge_lines() {
+        // CR/LF are stripped so a hostile ETag cannot inject meta fields.
+        assert_eq!(meta_send_safe("a\rb\nc\r\nd"), "abcd");
+        assert_eq!(meta_send_safe("clean/value"), "clean/value");
+    }
+
+    #[test]
+    fn ssrf_blocked_ranges_table() {
+        // Every range the audit requires must be blocked (spot-checked at
+        // representative addresses); public controls must stay allowed.
+        for h in [
+            "100.64.0.1",          // CGNAT 100.64/10
+            "100.127.255.254",     // CGNAT top
+            "192.0.0.1",           // 192.0.0/24 (IETF special)
+            "192.0.2.1",           // TEST-NET-1 documentation
+            "198.18.0.1",          // benchmarking 198.18/15
+            "198.51.100.1",        // TEST-NET-2
+            "203.0.113.1",         // TEST-NET-3
+            "224.0.0.251",         // multicast 224/4
+            "240.0.0.1",           // reserved 240/4
+            "255.255.255.255",     // broadcast
+            "0.0.0.0",             // unspecified
+            "169.254.169.254",     // link-local cloud metadata
+            "10.0.0.1",            // RFC1918
+            "172.31.255.255",      // RFC1918 top
+            "192.168.1.1",         // RFC1918
+            "100::1",              // discard-only 100::/64
+            "2001:db8::1",         // documentation 2001:db8::/32
+            "2001:2::1",           // benchmarking 2001:2::/48
+            "2001::1",             // Teredo 2001::/32
+            "fec0::1",             // site-local fec0::/10
+            "fe80::1",             // link-local
+            "fd00::1",             // ULA
+            "::1",                 // loopback
+            "::",                  // unspecified
+            "ff02::1",             // multicast
+            "[64:ff9b::a9fe:a9fe]", // NAT64 -> 169.254.169.254
+            "[2002:0a00:0001::1]",  // 6to4 -> 10.0.0.1
+        ] {
+            assert!(host_is_non_public(h), "{} must be blocked", h);
+        }
+        for h in [
+            "100.63.255.255", // just below CGNAT
+            "100.128.0.0",    // just above CGNAT
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34", // example.com
+            "[2606:4700:4700::1111]",
+            "[2001:4860:4860::8888]",
+        ] {
+            assert!(!host_is_non_public(h), "{} must stay allowed", h);
+        }
     }
 }

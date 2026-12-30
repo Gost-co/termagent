@@ -243,6 +243,22 @@ fn declarations_hide(decls: &str) -> bool {
             "visibility" if val == "hidden" => return true,
             "opacity" if parse_css_number(val) == Some(0.0) => return true,
             "font-size" if parse_css_number(val) == Some(0.0) => return true,
+            // clip rect(0,0,0,0) / clip-path collapsing the box to nothing.
+            "clip" if val.replace([' ', '\t', '\n', '\r'], "") == "rect(0,0,0,0)" => {
+                return true
+            }
+            "clip-path"
+                if val.replace([' ', '\t', '\n', '\r'], "") == "inset(100%)"
+                    || val.replace([' ', '\t', '\n', '\r'], "") == "inset(50%)" =>
+            {
+                return true
+            }
+            // Text pushed far off the left edge (image-replacement trick).
+            "text-indent" if parse_css_number(val).is_some_and(|n| n <= -1000.0) => {
+                return true
+            }
+            // Invisible text colour (content still in the DOM/feed).
+            "color" if val == "transparent" => return true,
             _ => {}
         }
     }
@@ -267,27 +283,29 @@ fn declarations_hide(decls: &str) -> bool {
                 // `-9999px` on any element is the classic screen-reader-only
                 // hide; requiring position:absolute/fixed missed the
                 // position:static + margin variants and SR-only utilities.
+                // Huge POSITIVE offsets (>=10000px) push the box just as
+                // far off-screen in the other direction.
                 if let Some(n) = parse_css_number(val_trim) {
-                    if n <= -1000.0 {
+                    if n <= -1000.0 || n >= 10000.0 {
                         return true;
                     }
                 }
             }
             "transform" => {
                 if let Some(n) = extract_translate_x(val_trim) {
-                    if n <= -1000.0 {
+                    if n <= -1000.0 || n >= 10000.0 {
                         return true;
                     }
                 }
                 if let Some(n) = extract_translate_y(val_trim) {
-                    if n <= -1000.0 {
+                    if n <= -1000.0 || n >= 10000.0 {
                         return true;
                     }
                 }
             }
             "margin-left" | "margin-top" => {
                 if let Some(n) = parse_css_number(val_trim) {
-                    if n <= -1000.0 {
+                    if n <= -1000.0 || n >= 10000.0 {
                         return true;
                     }
                 }
@@ -307,6 +325,20 @@ fn parse_style_rules(css: &str) -> Vec<(String, String)> {
     let bytes = css.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
+    // Advance past a quoted string starting at `i` (css[i] is '"' or '\'').
+    // Braces inside strings (content:"}") must not affect block matching.
+    fn skip_string(bytes: &[u8], mut i: usize) -> usize {
+        let quote = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b if b == quote => return i + 1,
+                _ => i += 1,
+            }
+        }
+        i
+    }
     while i < n {
         // Skip whitespace and /* comments */.
         while i < n {
@@ -315,7 +347,11 @@ fn parse_style_rules(css: &str) -> Vec<(String, String)> {
             } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
                 match css[i + 2..].find("*/") {
                     Some(end) => i += 2 + end + 2,
-                    None => break,
+                    // Unclosed comment: the rest of the sheet is comment
+                    // text. Break the OUTER loop (return what we have);
+                    // merely breaking the inner skip loop used to re-enter
+                    // it forever, hanging on unterminated comments.
+                    None => return rules,
                 }
             } else {
                 break;
@@ -327,13 +363,21 @@ fn parse_style_rules(css: &str) -> Vec<(String, String)> {
         // Skip at-rules (@media, @keyframes, ...) by matching braces.
         if bytes[i] == b'@' {
             while i < n && bytes[i] != b'{' {
-                i += 1;
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    i = skip_string(bytes, i);
+                } else {
+                    i += 1;
+                }
             }
             if i >= n {
                 break;
             }
             let mut depth = 0usize;
             while i < n {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    i = skip_string(bytes, i);
+                    continue;
+                }
                 if bytes[i] == b'{' {
                     depth += 1;
                 } else if bytes[i] == b'}' {
@@ -347,20 +391,29 @@ fn parse_style_rules(css: &str) -> Vec<(String, String)> {
             }
             continue;
         }
-        // Read selector up to '{'.
+        // Read selector up to '{' (string-aware: [attr="{"] is legal).
         let sel_start = i;
         while i < n && bytes[i] != b'{' {
-            i += 1;
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                i = skip_string(bytes, i);
+            } else {
+                i += 1;
+            }
         }
         if i >= n {
             break;
         }
         let selector = css[sel_start..i].trim().to_string();
         i += 1; // skip '{'
-                // Read declarations up to the matching '}'.
+        // Read declarations up to the matching '}' (string-aware, so
+        // content:"}" cannot close the block early).
         let decl_start = i;
         let mut depth = 1usize;
         while i < n && depth > 0 {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                i = skip_string(bytes, i);
+                continue;
+            }
             if bytes[i] == b'{' {
                 depth += 1;
             } else if bytes[i] == b'}' {
@@ -3727,6 +3780,92 @@ mod integration_tests {
             "md: {}",
             page.markdown
         );
+    }
+
+    #[test]
+    fn hidden_clip_clip_path_transparent_and_positive_offscreen() {
+        // clip/clip-path collapses, transparent colour, text-indent push,
+        // and huge positive offsets all hide an element.
+        let doc = html::parse(
+            "<html><head><style>\
+             .clip { clip: rect(0,0,0,0) }\
+             .cpath { clip-path: inset(100%) }\
+             .trans { color: transparent }\
+             </style></head><body><main><p>visible text</p>\
+             <p class='clip'>clip secret</p>\
+             <p class='cpath'>clip-path secret</p>\
+             <p class='trans'>transparent secret</p>\
+             <p style='text-indent:-9999px'>text-indent secret</p>\
+             <p style='left:20000px'>positive left secret</p>\
+             <p style='transform:translateY(20000px)'>positive ty secret</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        for banned in [
+            "clip secret",
+            "clip-path secret",
+            "transparent secret",
+            "text-indent secret",
+            "positive left secret",
+            "positive ty secret",
+        ] {
+            assert!(
+                !page.markdown.contains(banned),
+                "{} must be hidden; md: {}",
+                banned,
+                page.markdown
+            );
+        }
+        assert!(page.markdown.contains("visible text"));
+    }
+
+    #[test]
+    fn hidden_uppercase_tag_selector_and_quoted_brace() {
+        // Tag selectors are case-insensitive (HTML), and a '}' inside a
+        // quoted string must not terminate the declaration block early
+        // (which would misparse the FOLLOWING hiding rule).
+        let doc = html::parse(
+            "<html><head><style>\
+             DIV { display:none }\
+             </style></head><body><main><p>visible text</p>\
+             <div>uppercase tag secret</div>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("uppercase tag secret"),
+            "md: {}",
+            page.markdown
+        );
+
+        let doc = html::parse(
+            "<html><head><style>\
+             .weird { content:\"}\" }\
+             .gone { display:none }\
+             </style></head><body><main><p>visible text</p>\
+             <p class='gone'>after quoted brace secret</p>\
+             <p class='weird'>quoted brace content kept</p>\
+             </main></body></html>",
+        );
+        let page = extract(&doc, "https://ex.com/", &ExtractOpts::default());
+        assert!(
+            !page.markdown.contains("after quoted brace secret"),
+            "md: {}",
+            page.markdown
+        );
+        assert!(page.markdown.contains("quoted brace content kept"));
+    }
+
+    #[test]
+    fn style_rules_unclosed_comment_terminates() {
+        // An unterminated /* comment ends the sheet (it must not hang, and
+        // rules parsed before it still apply).
+        let rules = parse_style_rules(".a { display:none } /* never closed .b { opacity:0 }");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, ".a");
+        // A comment-only sheet parses to nothing, without looping.
+        assert!(parse_style_rules("/* unterminated").is_empty());
+        assert!(parse_style_rules("").is_empty());
     }
 
     #[test]
