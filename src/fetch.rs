@@ -629,7 +629,10 @@ fn robots_allows(
         if let Some(t) = cached {
             t
         } else {
-            let fetched = fetch_robots(agent, &origin, opts);
+            let fetched = match fetch_robots(agent, &origin, opts) {
+                Some(text) => text,
+                None => return false,
+            };
             let _ = std::fs::create_dir_all(dir);
             // Write-then-rename so concurrent crawl workers never observe
             // (or interleave) a half-written robots.txt.
@@ -649,7 +652,10 @@ fn robots_allows(
             fetched
         }
     } else {
-        fetch_robots(agent, &origin, opts)
+        match fetch_robots(agent, &origin, opts) {
+            Some(text) => text,
+            None => return false,
+        }
     };
     let parts = match parse_url(url) {
         Some(p) => p,
@@ -734,7 +740,9 @@ fn binary_junk_note(text: &str, nbytes: usize) -> Option<String> {
     }
 }
 
-fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
+/// Fetch robots.txt. `None` means a server error (5xx), which fails closed;
+/// `Some("")` means no usable rules (including 4xx and transport errors).
+fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> Option<String> {
     let url = format!("{}/robots.txt", origin);
     let req = agent.get(&url).set("User-Agent", &opts.user_agent);
     match req.call() {
@@ -742,17 +750,58 @@ fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_secs(opts.timeout_secs.max(1));
             let (buf, _ok) = try_read(r.into_reader(), ROBOTS_MAX_BYTES, deadline);
-            decode_charset(&buf, None)
+            Some(decode_charset(&buf, None))
         }
-        Err(ureq::Error::Status(_, _)) => String::new(), // no robots file => allow
-        Err(_) => String::new(),
+        Err(ureq::Error::Status(code, _)) if (500..600).contains(&code) => None,
+        Err(ureq::Error::Status(_, _)) => Some(String::new()),
+        Err(_) => Some(String::new()),
     }
+}
+
+/// Match an RFC 9309 robots rule against a path (including its query).
+/// `*` matches any sequence, including empty; a trailing `$` requires the
+/// whole path to match. Without `$`, an implicit trailing `*` gives the
+/// usual prefix-rule behaviour.
+fn robots_rule_matches(rule: &str, path: &str) -> bool {
+    let (pattern, anchored) = match rule.strip_suffix('$') {
+        Some(pattern) => (pattern, true),
+        None => (rule, false),
+    };
+    let mut expanded = pattern.to_string();
+    if !anchored {
+        expanded.push('*');
+    }
+    let pattern: Vec<char> = expanded.chars().collect();
+    let text: Vec<char> = path.chars().collect();
+    let (mut p, mut s) = (0usize, 0usize);
+    let mut star = None;
+    let mut star_text = 0usize;
+    while s < text.len() {
+        if p < pattern.len() && pattern[p] == text[s] {
+            p += 1;
+            s += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            star_text = s;
+        } else if let Some(star_index) = star {
+            p = star_index + 1;
+            star_text += 1;
+            s = star_text;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 /// Small robots.txt evaluator: consecutive User-agent lines form one group;
 /// the group naming this agent (termagent) wins over `*` regardless of order;
-/// among equally specific groups rules merge. Prefix rules only, longest
-/// match wins, Allow beats Disallow on a tie (RFC 9309 style).
+/// among equally specific groups rules merge. RFC 9309 `*`/`$` matching,
+/// longest match wins, Allow beats Disallow on a tie.
 fn parse_robots(txt: &str, path_q: &str) -> bool {
     struct Group {
         agents: Vec<String>,
@@ -822,7 +871,7 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
     let mut best_len: i64 = -1;
     let mut allowed = true;
     for (allow, prefix) in &rules {
-        if path_q.starts_with(prefix.as_str()) {
+        if robots_rule_matches(prefix, path_q) {
             let l = prefix.len() as i64;
             if l > best_len || (l == best_len && *allow) {
                 best_len = l;
@@ -1357,14 +1406,12 @@ pub fn fetch(
                         next_parts.scheme
                     ));
                 }
-                // Robots must hold at every origin: only the first hop's
-                // origin was checked above, so re-check whenever the
-                // redirect lands on a different origin.
+                // Robots rules apply to every redirect hop, including a
+                // same-origin redirect to a different path.
                 if !opts.ignore_robots
-                    && next_parts.origin() != parts.origin()
                     && !robots_allows(agent, &next, opts, cache_dir.as_deref())
                 {
-                    return Err(format!("blocked by {}robots.txt (cross-origin redirect; use --ignore-robots to override)", next_parts.origin()));
+                    return Err(format!("blocked by {}robots.txt (redirect; use --ignore-robots to override)", next_parts.origin()));
                 }
                 // 303 always switches to GET; 301/302 switch POST->GET (form flows)
                 if status == 303 || ((status == 301 || status == 302) && method == "POST") {
@@ -1489,6 +1536,15 @@ pub fn clear_cache(dir: &Path) -> usize {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    fn fetch_local(url: &str) -> Result<FetchResult, String> {
+        let opts = FetchOpts {
+            no_cache: true,
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        fetch(&make_agent(2), url, &opts, &Request::get())
+    }
 
     fn gz(data: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1615,6 +1671,89 @@ mod tests {
         let txt = "User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nDisallow: /tmp/\n";
         assert!(parse_robots(txt, "/index"));
         assert!(!parse_robots(txt, "/tmp/x"));
+    }
+
+    #[test]
+    fn robots_wildcards_and_end_anchor() {
+        let txt = "User-agent: *\nDisallow: /*.secret$\nDisallow: /tmp*/x\n";
+        assert!(!parse_robots(txt, "/foo.secret"));
+        assert!(parse_robots(txt, "/foo.secret/more"));
+        assert!(!parse_robots(txt, "/tmp/x"));
+        assert!(!parse_robots(txt, "/tmp/abc/x"));
+        assert!(parse_robots(txt, "/tmp/abc/y"));
+    }
+
+    #[test]
+    fn robots_same_origin_redirect_is_rechecked() {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let response = match path {
+                    "/robots.txt" => {
+                        let body = "User-agent: *\nDisallow: /private\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(), body
+                        )
+                    }
+                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/private" => "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate".to_string(),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let result = fetch_local(&format!("http://127.0.0.1:{}/start", port));
+        server.join().unwrap();
+        assert!(
+            result.is_err() && result.as_ref().unwrap_err().contains("robots.txt"),
+            "same-origin redirect must be robots-checked: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn robots_server_error_does_not_allow_fetch() {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let result = fetch_local(&format!("http://127.0.0.1:{}/private", port));
+        server.join().unwrap();
+        assert!(
+            result.is_err() && result.as_ref().unwrap_err().contains("robots.txt"),
+            "robots 5xx must fail closed: {:?}",
+            result
+        );
     }
 }
 
