@@ -2390,6 +2390,50 @@ fn render_output(
 
 // ---------------------------------------------------------------- repl
 
+/// Read one REPL line with a hard byte cap. Returns None only on clean
+/// EOF with no data. A line over `cap` bytes is truncated to `cap` and
+/// the remainder of the line is drained (never buffered, never executed
+/// as commands); the bool reports truncation. Lossy UTF-8: a multi-byte
+/// char cut by the cap becomes U+FFFD instead of failing the line.
+fn read_repl_line<R: std::io::BufRead>(reader: &mut R, cap: u64) -> Option<(String, bool)> {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    let mut buf: Vec<u8> = Vec::new();
+    // cap content bytes + newline + 1 slack so an exactly-cap line still
+    // arrives newline-terminated.
+    let n = reader
+        .by_ref()
+        .take(cap + 2)
+        .read_until(b'\n', &mut buf)
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    let terminated = buf.last() == Some(&b'\n');
+    let content_len = if terminated { buf.len() - 1 } else { buf.len() };
+    if content_len as u64 <= cap {
+        return Some((String::from_utf8_lossy(&buf).into_owned(), false));
+    }
+    // Over cap: drain through the newline in bounded chunks.
+    if !terminated {
+        let mut sink: Vec<u8> = Vec::new();
+        loop {
+            sink.clear();
+            match reader.by_ref().take(8192).read_until(b'\n', &mut sink) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if sink.last() == Some(&b'\n') {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    buf.truncate(cap as usize);
+    Some((String::from_utf8_lossy(&buf).into_owned(), true))
+}
+
 fn run_repl(cli: &Cli) -> i32 {
     let mut params = cli.params.clone();
     if params.format.is_empty() || params.format == "json" {
@@ -2399,6 +2443,7 @@ fn run_repl(cli: &Cli) -> i32 {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     let mut reader = BufReader::new(stdin);
+    let line_cap = params.max_bytes.max(1024) as u64;
 
     let mut history: Vec<String> = Vec::new();
     let mut hist_pos: usize = 0; // index of current in history (len = past end)
@@ -2463,12 +2508,10 @@ fn run_repl(cli: &Cli) -> i32 {
             print!("{}> ", label);
             let _ = std::io::stdout().flush();
         }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+        let line = match read_repl_line(&mut reader, line_cap) {
+            None => break,
+            Some((l, _truncated)) => l,
+        };
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -2696,23 +2739,25 @@ fn run_repl(cli: &Cli) -> i32 {
                     }
                 } else {
                     loop {
-                        let mut l = String::new();
-                        match reader.read_line(&mut l) {
-                            Ok(0) => break,
-                            Ok(_) => {
+                        match read_repl_line(&mut reader, line_cap) {
+                            None => break,
+                            Some((l, truncated)) => {
                                 if l.trim() == "." {
                                     break;
                                 }
-                                if src.len() <= params.max_bytes {
+                                if truncated {
+                                    // Over-cap line: discard content but keep
+                                    // consuming until "." so leftover lines
+                                    // are never executed as REPL commands.
+                                    if paste_err.is_none() {
+                                        paste_err = Some(format!(
+                                            "paste: line over --max-bytes {}",
+                                            params.max_bytes
+                                        ));
+                                    }
+                                } else if paste_err.is_none() && src.len() <= params.max_bytes {
                                     src.push_str(&l);
                                 }
-                                // Over the cap: keep consuming (discarding)
-                                // until the "." terminator so leftover lines
-                                // are never executed as REPL commands.
-                            }
-                            Err(e) => {
-                                paste_err = Some(format!("error reading pasted input: {}", e));
-                                break;
                             }
                         }
                     }
@@ -5422,6 +5467,39 @@ mod tests9 {
 #[cfg(test)]
 mod tests10 {
     use super::*;
+    #[test]
+    fn repl_line_reader_caps_and_drains() {
+        let mut r: &[u8] = b"short line\nabcdefghij\nnext\n";
+        assert_eq!(read_repl_line(&mut r, 5), Some(("short".to_string(), true)));
+        // second over-cap line likewise truncated + drained
+        assert_eq!(read_repl_line(&mut r, 5), Some(("abcde".to_string(), true)));
+        assert_eq!(
+            read_repl_line(&mut r, 5),
+            Some(("next\n".to_string(), false))
+        );
+        assert_eq!(read_repl_line(&mut r, 5), None);
+
+        let mut r: &[u8] = b"abcde\n";
+        assert_eq!(
+            read_repl_line(&mut r, 5),
+            Some(("abcde\n".to_string(), false))
+        );
+        let mut r: &[u8] = b"eof-no-newline";
+        assert_eq!(
+            read_repl_line(&mut r, 100),
+            Some(("eof-no-newline".to_string(), false))
+        );
+        let mut r: &[u8] = b"";
+        assert_eq!(read_repl_line(&mut r, 5), None);
+        // cap cutting a multibyte char: lossy replacement, truncated=true
+        let mut r: &[u8] = "héllo\n".as_bytes();
+        let (s, trunc) = read_repl_line(&mut r, 2).unwrap();
+        assert!(
+            trunc && s.starts_with('h') && s.contains('\u{fffd}'),
+            "s={s:?}"
+        );
+    }
+
     #[test]
     fn nul_bytes_stripped_from_text() {
         let doc = crate::html::parse("<p>a\0b\0c</p>");

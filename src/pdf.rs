@@ -1734,7 +1734,9 @@ pub fn extract_pdf(bytes: &[u8]) -> (String, String) {
             continue;
         }
         let content: Vec<u8> = decode_stream_data(&data, mydict).unwrap_or_default();
-        if content.is_empty() || !latin1(&content).contains("BT") {
+        // Byte-level "BT" search (identical to the old latin1-view test,
+        // without copying the whole stream into a String first).
+        if content.is_empty() || find_subslice(&content, b"BT", 0).is_none() {
             continue;
         }
         candidates += 1;
