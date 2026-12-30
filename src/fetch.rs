@@ -175,7 +175,13 @@ fn write_meta(dir: &Path, url: &str, m: &CacheMeta) {
     }
     s.push_str(&format!("content_type={}\n", m.content_type));
     s.push_str(&format!("status={}\n", m.status));
-    let _ = std::fs::write(meta_path(dir, url), s);
+    // Atomic replace: a concurrent reader must never see a torn meta file
+    // (and a crash must not leave a half-written record behind).
+    let target = meta_path(dir, url);
+    let tmp = tmp_sibling(&target);
+    if std::fs::write(&tmp, &s).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
 }
 
 // ------------------------------------------------------------ cookies
@@ -204,6 +210,7 @@ pub fn clear_jar(dir: &Path, jar: Option<&str>) -> bool {
 /// A single stored cookie with its RFC 6265 attributes that affect sending.
 #[derive(Debug, Clone)]
 struct StoredCookie {
+    /// Stored domain: the setting host, or the (validated) Domain attribute.
     host: String,
     name: String,
     value: String,
@@ -211,12 +218,29 @@ struct StoredCookie {
     secure: bool,
     /// `Path` attribute: only send to matching request paths.
     path: String,
+    /// True when no Domain attribute was present (RFC 6265 host-only
+    /// cookie): send only to the exact host, never to subdomains.
+    host_only: bool,
+    /// Expiry (unix seconds) from Max-Age; 0 = never expires (jar cookies
+    /// are long-lived by design so login flows survive process restarts).
+    expires: u64,
+}
+
+struct ParsedCookie {
+    name: String,
+    value: String,
+    secure: bool,
+    path: String,
+    domain: Option<String>,
+    max_age: Option<i64>,
 }
 
 /// Parse a `Set-Cookie` header into name/value plus the attributes we track.
-/// Only the attributes that change whether/where a cookie is sent are
-/// captured; HttpOnly, SameSite, Max-Age, Expires affect other layers.
-fn parse_set_cookie(header: &str) -> Option<(String, String, bool, String)> {
+/// Only the attributes that change whether/where a cookie is sent (or
+/// whether it lives) are captured; HttpOnly/SameSite/Expires do not affect
+/// a non-scripted client. A Path not starting with '/' is ignored per
+/// RFC 6265 §5.2.4.
+fn parse_set_cookie(header: &str) -> Option<ParsedCookie> {
     let parts: Vec<&str> = header.split(';').collect();
     let first = parts[0].trim();
     if first.is_empty() || !first.contains('=') {
@@ -226,11 +250,13 @@ fn parse_set_cookie(header: &str) -> Option<(String, String, bool, String)> {
         Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
         None => return None,
     };
-    if name.is_empty() {
+    if name.is_empty() || name.chars().any(|c| c.is_control() || c == '\t') {
         return None;
     }
     let mut secure = false;
     let mut cookie_path = "/".to_string();
+    let mut domain: Option<String> = None;
+    let mut max_age: Option<i64> = None;
     for attr in &parts[1..] {
         let attr = attr.trim();
         let (k, v) = match attr.split_once('=') {
@@ -239,11 +265,29 @@ fn parse_set_cookie(header: &str) -> Option<(String, String, bool, String)> {
         };
         match k.as_str() {
             "secure" => secure = true,
-            "path" if !v.is_empty() => cookie_path = v.to_string(),
+            "path" if v.starts_with('/') => cookie_path = v.to_string(),
+            "domain" if !v.is_empty() => {
+                let d = v.trim_start_matches('.').to_ascii_lowercase();
+                if !d.is_empty() {
+                    domain = Some(d);
+                }
+            }
+            "max-age" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    max_age = Some(n);
+                }
+            }
             _ => {}
         }
     }
-    Some((name, value, secure, cookie_path))
+    Some(ParsedCookie {
+        name,
+        value,
+        secure,
+        path: cookie_path,
+        domain,
+        max_age,
+    })
 }
 
 /// Path-match per RFC 6265 §5.1.4: a request path matches a cookie path when
@@ -276,33 +320,51 @@ fn load_cookies(
         Err(_) => return String::new(),
     };
     let is_https = scheme.eq_ignore_ascii_case("https");
+    let now = unix_now();
     let mut pairs: Vec<String> = Vec::new();
     for line in txt.lines() {
         if line.is_empty() {
             continue;
         }
-        // New format: host\tname\tvalue\tsecure\tpath
-        // Old format (pre-stage2): host\tname=value  — treated as non-secure, path "/".
+        // New format: host\tname\tvalue\tsecure\tpath\thost_only\texpires
+        // (trailing fields optional, padded for older jars: 5-field lines
+        // are domain cookies that may go to subdomains, as before).
+        // Oldest format: host\tname=value — non-secure, path "/".
         let fields: Vec<&str> = line.split('\t').collect();
-        let (chost, cname, cvalue, csecure, cpath) = if fields.len() >= 5 {
+        let (chost, cname, cvalue, csecure, cpath, chost_only, cexpires) = if fields.len() >= 5 {
             (
                 fields[0],
                 fields[1],
                 fields[2],
                 fields[3] == "1",
                 fields[4].to_string(),
+                fields.get(5).map(|v| *v == "1").unwrap_or(false),
+                fields
+                    .get(6)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0),
             )
         } else if fields.len() == 2 {
-            // Legacy: host\tname=value
             let (n, v) = match fields[1].split_once('=') {
                 Some((n, v)) => (n, v),
                 None => continue,
             };
-            (fields[0], n, v, false, "/".to_string())
+            (fields[0], n, v, false, "/".to_string(), true, 0)
         } else {
             continue;
         };
-        if chost == host || host.ends_with(&format!(".{}", chost)) {
+        if cexpires != 0 && cexpires <= now {
+            continue; // expired (Max-Age elapsed while jar persisted)
+        }
+        let host_matches = if chost_only {
+            chost.eq_ignore_ascii_case(host)
+        } else {
+            chost.eq_ignore_ascii_case(host)
+                || host
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", chost.to_ascii_lowercase()))
+        };
+        if host_matches {
             // Secure cookies must not cross to plain HTTP.
             if csecure && !is_https {
                 continue;
@@ -315,11 +377,55 @@ fn load_cookies(
     pairs.join("; ")
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Maximum cookies kept per jar: a hostile server must not be able to grow
+/// the jar (and every rewrite) without bound. Oldest entries are evicted.
+const MAX_JAR_COOKIES: usize = 512;
+
 fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
-    let (name, value, secure, path) = match parse_set_cookie(header) {
+    let ParsedCookie {
+        name,
+        value,
+        secure,
+        path,
+        domain: domain_attr,
+        max_age,
+    } = match parse_set_cookie(header) {
         Some(v) => v,
         None => return,
     };
+    // Tab/newline in a value would corrupt the TSV jar format; refuse such
+    // cookies rather than store a mangled copy (real session tokens never
+    // contain raw control characters).
+    if value.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
+        return;
+    }
+    let now = unix_now();
+    // Domain attribute (RFC 6265 §5.3): must domain-match the setting host;
+    // a server may not plant cookies for unrelated domains. Without a
+    // Domain attribute the cookie is host-only.
+    let (stored_host, host_only) = match &domain_attr {
+        Some(d) => {
+            let h = host.to_ascii_lowercase();
+            if !(h == *d || h.ends_with(&format!(".{}", d))) {
+                return;
+            }
+            (d.clone(), false)
+        }
+        None => (host.to_ascii_lowercase(), true),
+    };
+    let expires: u64 = match max_age {
+        Some(n) if n <= 0 => 0, // deletion marker, handled below
+        Some(n) => now.saturating_add(n as u64).min(u64::MAX / 2),
+        None => 0,
+    };
+    let deleting = max_age.is_some_and(|n| n <= 0);
     let path_file = cookie_file(dir, jar);
     let mut cookies: Vec<StoredCookie> = std::fs::read_to_string(&path_file)
         .unwrap_or_default()
@@ -333,30 +439,39 @@ fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
                     value: f[2].to_string(),
                     secure: f[3] == "1",
                     path: f[4].to_string(),
+                    host_only: f.get(5).map(|v| *v == "1").unwrap_or(false),
+                    expires: f.get(6).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
                 })
-            } else if f.len() == 2 {
-                // Legacy line — drop it (will be replaced by the new entry).
-                None
             } else {
+                // Legacy lines are dropped on rewrite (replaced by new entries).
                 None
             }
         })
+        .filter(|c| c.expires == 0 || c.expires > now)
         .collect();
-    // Replace any existing cookie with the same host+name.
-    cookies.retain(|c| !(c.host == host && c.name == name));
-    cookies.push(StoredCookie {
-        host: host.to_string(),
-        name,
-        value,
-        secure,
-        path,
-    });
+    // Replace any existing cookie with the same host+name (and path).
+    cookies.retain(|c| !(c.host == stored_host && c.name == name && c.path == path));
+    if !deleting {
+        if cookies.len() >= MAX_JAR_COOKIES {
+            let drop_n = cookies.len() + 1 - MAX_JAR_COOKIES;
+            cookies.drain(..drop_n.min(cookies.len()));
+        }
+        cookies.push(StoredCookie {
+            host: stored_host,
+            name,
+            value,
+            secure,
+            path,
+            host_only,
+            expires,
+        });
+    }
     let out: String = cookies
         .iter()
         .map(|c| {
             format!(
-                "{}\t{}\t{}\t{}\t{}",
-                c.host, c.name, c.value, c.secure as u8, c.path
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.host, c.name, c.value, c.secure as u8, c.path, c.host_only as u8, c.expires
             )
         })
         .collect::<Vec<_>>()
@@ -365,12 +480,50 @@ fn store_cookie(dir: &Path, host: &str, header: &str, jar: Option<&str>) {
     if let Some(parent) = path_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path_file, out);
+    // Atomic replace (tmp + rename): concurrent workers never observe a
+    // torn jar, and the temp file is created owner-only where supported.
+    let tmp = tmp_sibling(&path_file);
+    write_owner_only(&tmp, out.as_bytes());
+    let _ = std::fs::rename(&tmp, &path_file);
     restrict_perms(&path_file);
 }
 
+/// `path` with a unique `.tmp<pid>-<nanos>` suffix in the same directory.
+fn tmp_sibling(path: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut s = path.as_os_str().to_os_string();
+    s.push(format!(".tmp{}-{}", std::process::id(), nanos));
+    PathBuf::from(s)
+}
+
+#[cfg(unix)]
+fn write_owner_only(path: &Path, bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path);
+    match f {
+        Ok(mut f) => f.write_all(bytes).is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn write_owner_only(path: &Path, bytes: &[u8]) -> bool {
+    std::fs::write(path, bytes).is_ok()
+}
+
 /// Cookie files hold session credentials: owner-only (0600) on Unix, so
-/// other users on a shared machine cannot read them.
+/// other users on a shared machine cannot read them. Enforced at creation
+/// time in `write_owner_only`; this post-write chmod covers a pre-existing
+/// jar file that was created with looser permissions by an older build.
 #[cfg(unix)]
 fn restrict_perms(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -381,6 +534,12 @@ fn restrict_perms(path: &Path) {
 fn restrict_perms(_path: &Path) {}
 
 // ------------------------------------------------------------ robots.txt
+
+/// How long a cached robots.txt is honoured before re-fetching.
+const ROBOTS_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+/// Cap on robots.txt bytes read from cache or network (fetch_robots
+/// already caps the network read at the same bound).
+const ROBOTS_MAX_BYTES: u64 = 64 * 1024;
 
 fn robots_allows(
     agent: &ureq::Agent,
@@ -395,10 +554,29 @@ fn robots_allows(
     if origin.is_empty() {
         return true;
     }
-    // cached robots file (re-fetched when missing; robots rarely changes)
+    // Cached robots file, reused for ROBOTS_CACHE_TTL_SECS (robots rarely
+    // changes; an unbounded cache would honour a stale or planted file
+    // forever, and an unbounded read could blow memory on a huge file).
     let robots_txt: String = if let Some(dir) = cache_dir {
         let p = dir.join(format!("robots-{}.txt", fnv_hex(&origin)));
-        if let Ok(t) = std::fs::read_to_string(&p) {
+        let fresh = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|d| d.as_secs() < ROBOTS_CACHE_TTL_SECS).unwrap_or(false))
+            .unwrap_or(false);
+        let cached = if fresh {
+            use std::io::Read as _;
+            std::fs::File::open(&p)
+                .and_then(|mut f| {
+                    let mut buf = Vec::new();
+                    f.by_ref().take(ROBOTS_MAX_BYTES).read_to_end(&mut buf)?;
+                    Ok(buf)
+                })
+                .map(|buf| decode_charset(&buf, None))
+                .ok()
+        } else {
+            None
+        };
+        if let Some(t) = cached {
             t
         } else {
             let fetched = fetch_robots(agent, &origin, opts);
@@ -522,7 +700,7 @@ fn fetch_robots(agent: &ureq::Agent, origin: &str, opts: &FetchOpts) -> String {
         Ok(r) => {
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_secs(opts.timeout_secs.max(1));
-            let (buf, _ok) = read_until(r.into_reader(), 64 * 1024, deadline);
+            let (buf, _ok) = read_until(r.into_reader(), ROBOTS_MAX_BYTES, deadline);
             decode_charset(&buf, None)
         }
         Err(ureq::Error::Status(_, _)) => String::new(), // no robots file => allow
@@ -615,56 +793,210 @@ fn parse_robots(txt: &str, path_q: &str) -> bool {
 }
 
 /// True when an IP is not routable on the public internet and must be
-/// blocked by the serve-mode SSRF guard. Covers:
-///   * IPv4 loopback        127.0.0.0/8
-///   * IPv4 private         10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-///   * IPv4 link-local      169.254.0.0/16  (cloud metadata lives here)
-///   * IPv4 unspecified     0.0.0.0
+/// blocked by the serve-mode SSRF guard. Covers, beyond loopback/private/
+/// link-local/unspecified (RFC 6598 CGNAT 100.64/10, documentation and
+/// benchmarking ranges, 0.0.0.0/8, 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4
+/// reserved, multicast/broadcast):
 ///   * IPv6 loopback        ::1
 ///   * IPv6 unique-local    fc00::/7
 ///   * IPv6 link-local      fe80::/10
-///   * IPv6 unspecified     ::
-///   * IPv4-mapped IPv6     any ::ffff:a.b.c.d whose v4 is blocked above
-///     IPv4 multicast/broadcast and the IPv6 multicast/other special ranges
-///     are left alone: they are not SSRF targets a fetch can meaningfully
-///     reach, and blocking them would risk false positives.
+///   * IPv6 unspecified/multicast
+///   * IPv6 documentation 2001:db8::/32, discard 100::/64, benchmarking
+///     2001:2::/48, Teredo 2001::/32, deprecated site-local fec0::/10
+///   * IPv4-embedding IPv6 forms whose embedded v4 is blocked:
+///     v4-mapped ::ffff:a.b.c.d, 6to4 2002:<v4>::/16, NAT64
+///     64:ff9b::/96 (+ local-use 64:ff9b:1::/48), and deprecated
+///     v4-compatible ::a.b.c.d. Cloud metadata endpoints are reachable
+///     through several of these embeddings, so they are re-checked.
 fn ip_is_non_public(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // 0.0.0.0/8 "this host on this network" (some resolvers route
+                // 0.x to loopback-side services).
+                || o[0] == 0
+                // 100.64.0.0/10 carrier-grade NAT shared space: ISP/cloud
+                // internal addressing, not publicly routable destinations.
+                || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
+                // 192.0.0.0/24 IETF special-purpose (incl. NAT64/DNS64
+                // well-known addresses inside it).
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 198.18.0.0/15 benchmarking.
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                // 240.0.0.0/4 reserved (255.255.255.255 broadcast covered too).
+                || o[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
             if v6.is_loopback()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || v6.is_unspecified()
+                || v6.is_multicast()
             {
                 return true;
             }
+            let seg = v6.segments();
+            // Documentation 2001:db8::/32, discard-only 100::/64,
+            // benchmarking 2001:2::/48, Teredo 2001::/32 (embeds a v4
+            // server/client), deprecated site-local fec0::/10.
+            if (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0)
+                || (seg[0] & 0xffc0) == 0xfec0
+            {
+                return true;
+            }
+            let embedded_v4 = |hi: u16, lo: u16| {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    (hi & 0xff) as u8,
+                    (lo >> 8) as u8,
+                    (lo & 0xff) as u8,
+                ))
+            };
             // IPv4-mapped IPv6 (::ffff:a.b.c.d): re-check the embedded v4.
             if let Some(m) = v6.to_ipv4_mapped() {
                 return ip_is_non_public(&std::net::IpAddr::V4(m));
+            }
+            // 6to4 2002:<v4>::/16 — the next 32 bits are a v4 address.
+            if seg[0] == 0x2002 {
+                return ip_is_non_public(&embedded_v4(seg[1], seg[2]));
+            }
+            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48 —
+            // the low 32 bits are a v4 address routed via the translator.
+            if (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 && seg[3] == 0)
+            {
+                return ip_is_non_public(&embedded_v4(seg[6], seg[7]));
+            }
+            // Deprecated IPv4-compatible ::a.b.c.d (/96; ::1 and :: were
+            // handled above): re-check the embedded v4.
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                return ip_is_non_public(&embedded_v4(seg[6], seg[7]));
             }
             false
         }
     }
 }
 
+/// Parse an IPv4 address written in inet_aton / WHATWG-URL numeric forms:
+/// decimal, octal (leading 0), hex (0x) parts, 1–4 parts (`127.1`,
+/// `2130706433`, `0x7f000001`). Browsers and `url`-crate based transports
+/// accept these and connect to the resulting IPv4 address, so the SSRF
+/// guard must recognise them too — `IpAddr::from_str` alone does not.
+/// Returns None for anything that is not purely numeric in this grammar.
+fn parse_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let h = host.trim_end_matches('.');
+    if h.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (i, &p) in parts.iter().enumerate() {
+        if p.is_empty() {
+            return None;
+        }
+        let (radix, digits) = if let Some(x) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X"))
+        {
+            (16, x)
+        } else if p.len() > 1 && p.starts_with('0') {
+            (8, p)
+        } else {
+            (10, p)
+        };
+        if digits.is_empty() {
+            return None;
+        }
+        vals[i] = u64::from_str_radix(digits, radix).ok()?;
+    }
+    let v = &vals[..parts.len()];
+    let bytes: [u8; 4] = match v.len() {
+        1 => {
+            if v[0] > 0xffff_ffff {
+                return None;
+            }
+            [
+                (v[0] >> 24) as u8,
+                (v[0] >> 16) as u8,
+                (v[0] >> 8) as u8,
+                v[0] as u8,
+            ]
+        }
+        2 => {
+            if v[0] > 255 || v[1] > 0x00ff_ffff {
+                return None;
+            }
+            [
+                v[0] as u8,
+                (v[1] >> 16) as u8,
+                (v[1] >> 8) as u8,
+                v[1] as u8,
+            ]
+        }
+        3 => {
+            if v[0] > 255 || v[1] > 255 || v[2] > 0xffff {
+                return None;
+            }
+            [v[0] as u8, v[1] as u8, (v[2] >> 8) as u8, v[2] as u8]
+        }
+        _ => {
+            if v.iter().any(|x| *x > 255) {
+                return None;
+            }
+            [v[0] as u8, v[1] as u8, v[2] as u8, v[3] as u8]
+        }
+    };
+    Some(std::net::Ipv4Addr::from(bytes))
+}
+
 /// True when a host is (or resolves to) a non-public address. Cloud
 /// metadata endpoints (169.254.169.254 & friends) and loopback/private
 /// hosts all live here, so `serve` uses this as its SSRF guard.
 ///
-/// DNS-rebinding note: a hostname that resolves to a public IP at check
-/// time can still rebound to a private IP by the time the connection is
-/// made. This function is re-checked on every redirect hop in `fetch`
-/// (and the connection itself resolves fresh), which closes the common
-/// rebinding window; a fully airtight guard would pin the resolved IP
-/// for the whole request, which ureq's transport does not expose here.
-/// DNS failure does not block (the fetch itself will fail honestly).
+/// DNS-rebinding note: this pre-flight check alone is a TOCTOU window (a
+/// TTL-0 hostname can answer public here and private to the transport).
+/// `fetch` therefore also routes through a validating ureq Resolver when
+/// blocking is on, which pins the exact addresses ureq connects to; this
+/// function remains as the fast, well-labelled first line and is
+/// re-checked on every redirect hop. DNS failure does not block here
+/// (the guarded resolver fails closed at connect time instead).
 fn host_is_non_public(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return true;
+    }
+    // IPv6 zone id ([fe80::1%25eth0] / [fe80::1%eth0]): classify the
+    // address part — a zone suffix must not smuggle a link-local literal
+    // past the guard. `IpAddr` rejects zones, and resolvers accept them.
+    let host = match host.split_once('%') {
+        Some((addr, _zone)) if addr.contains(':') => addr,
+        _ => host,
+    };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return ip_is_non_public(&ip);
+    }
+    // inet_aton / WHATWG numeric IPv4 forms (127.1, 0x7f000001,
+    // 2130706433, 0177.0.0.1): URL parsers and some resolvers accept
+    // these, so the guard must classify them too.
+    if let Some(v4) = parse_aton_ipv4(host) {
+        return ip_is_non_public(&std::net::IpAddr::V4(v4));
     }
     use std::net::ToSocketAddrs;
     match (host, 0u16).to_socket_addrs() {
@@ -682,6 +1014,42 @@ pub fn fetch(
     req: &Request,
 ) -> Result<FetchResult, String> {
     let t0 = std::time::Instant::now();
+    // SSRF guard (serve mode): pin DNS answers. A pre-flight
+    // `host_is_non_public` check alone is a TOCTOU hole — an attacker
+    // hostname with TTL 0 can answer "public" to the check and the
+    // metadata address to the transport's own resolution moments later.
+    // When blocking is on, fetch through an agent whose resolver
+    // validates the exact address set ureq connects to and refuses the
+    // connection if any member is non-public. The agent is built per
+    // fetch (the resolver is stateless; pooling is sacrificed for a
+    // guarantee that survives rebinding). robots.txt uses it too.
+    let guarded_agent: Option<ureq::Agent> = if opts.block_non_public {
+        use std::net::ToSocketAddrs as _;
+        let resolver = |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| ip_is_non_public(&a.ip())) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked: host resolves to a non-public address (serve SSRF guard)",
+                ));
+            }
+            Ok(addrs)
+        };
+        Some(
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(opts.timeout_secs.max(1)))
+                .timeout_read(Duration::from_secs(opts.timeout_secs.max(1)))
+                .timeout_write(Duration::from_secs(opts.timeout_secs.max(10)))
+                .redirects(0)
+                .max_idle_connections(8)
+                .max_idle_connections_per_host(4)
+                .resolver(resolver)
+                .build(),
+        )
+    } else {
+        None
+    };
+    let agent: &ureq::Agent = guarded_agent.as_ref().unwrap_or(agent);
     let clean_url = strip_fragment(url);
     let parts = parse_url(&clean_url).ok_or_else(|| format!("invalid URL: {}", url))?;
     if !matches!(parts.scheme.as_str(), "http" | "https") {
@@ -1219,19 +1587,123 @@ mod patchd_tests {
     #[test]
     fn parse_set_cookie_attributes() {
         // Secure + Path extracted correctly.
-        let (name, value, secure, path) =
-            parse_set_cookie("sid=abc; Secure; Path=/app; HttpOnly").unwrap();
-        assert_eq!(name, "sid");
-        assert_eq!(value, "abc");
-        assert!(secure);
-        assert_eq!(path, "/app");
+        let c = parse_set_cookie("sid=abc; Secure; Path=/app; HttpOnly").unwrap();
+        assert_eq!(c.name, "sid");
+        assert_eq!(c.value, "abc");
+        assert!(c.secure);
+        assert_eq!(c.path, "/app");
+        assert_eq!(c.domain, None);
+        assert_eq!(c.max_age, None);
         // No Secure attribute -> not secure.
-        let (_, _, secure2, path2) = parse_set_cookie("x=1; Path=/").unwrap();
-        assert!(!secure2);
-        assert_eq!(path2, "/");
+        let c2 = parse_set_cookie("x=1; Path=/").unwrap();
+        assert!(!c2.secure);
+        assert_eq!(c2.path, "/");
         // Default path when absent.
-        let (_, _, secure3, path3) = parse_set_cookie("y=2").unwrap();
-        assert!(!secure3);
-        assert_eq!(path3, "/");
+        let c3 = parse_set_cookie("y=2").unwrap();
+        assert!(!c3.secure);
+        assert_eq!(c3.path, "/");
+        // Path not starting with '/' is ignored (RFC 6265), Domain is
+        // dot-stripped + lowercased, Max-Age parsed.
+        let c4 = parse_set_cookie("z=3; Path=app; Domain=.Example.COM; Max-Age=60").unwrap();
+        assert_eq!(c4.path, "/");
+        assert_eq!(c4.domain.as_deref(), Some("example.com"));
+        assert_eq!(c4.max_age, Some(60));
+    }
+
+    #[test]
+    fn ssrf_ranges_and_aton_forms() {
+        // CGNAT shared space, documentation, benchmarking, reserved,
+        // "this network", multicast: all non-public for SSRF purposes.
+        for h in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.0.1",
+            "198.19.255.1",
+            "240.0.0.1",
+            "0.1.2.3",
+            "224.0.0.1",
+        ] {
+            assert!(host_is_non_public(h), "{}", h);
+        }
+        // Just outside CGNAT /10 is public again.
+        assert!(!host_is_non_public("100.128.0.1"));
+        assert!(!host_is_non_public("100.63.0.1"));
+        // IPv6 embeddings of the metadata address must be blocked.
+        assert!(host_is_non_public("[64:ff9b::a9fe:a9fe]"), "NAT64 metadata");
+        assert!(host_is_non_public("[2002:a9fe:a9fe::1]"), "6to4 metadata");
+        assert!(
+            host_is_non_public("[::a9fe:a9fe]"),
+            "v4-compatible metadata"
+        );
+        assert!(host_is_non_public("[2001:db8::1]"), "v6 documentation");
+        assert!(host_is_non_public("[ff02::1]"), "v6 multicast");
+        // Embeddings of a public v4 stay allowed.
+        assert!(!host_is_non_public("[64:ff9b::808:808]"));
+        assert!(!host_is_non_public("[2002:0808:0808::1]"));
+        // inet_aton / WHATWG numeric IPv4 forms.
+        for h in [
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.1",
+            "0177.0.0.1",
+            "2852039166", // 169.254.169.254 as one number
+        ] {
+            assert!(host_is_non_public(h), "aton {}", h);
+        }
+        assert_eq!(
+            parse_aton_ipv4("127.1"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_aton_ipv4("0x7f.1"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        // IPv6 zone ids must not smuggle a link-local literal through.
+        assert!(host_is_non_public("[fe80::1%25eth0]"), "zone-id link-local");
+        assert!(host_is_non_public("[fe80::1%eth0]"), "zone-id link-local");
+        assert!(!host_is_non_public(
+            "[2606:2800:220:1:248:1893:25c8:1946%25eth0]"
+        ));
+        assert_eq!(parse_aton_ipv4("example.com"), None);
+        assert_eq!(parse_aton_ipv4("256.0.0.1"), None);
+        assert_eq!(parse_aton_ipv4("1.2.3.4.5"), None);
+    }
+
+    #[test]
+    fn cookie_domain_and_host_only_rules() {
+        let dir = std::env::temp_dir().join(format!("ta-domcookie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No Domain attribute: host-only — NOT sent to subdomains.
+        store_cookie(&dir, "example.com", "hostonly=1", None);
+        assert_eq!(
+            load_cookies(&dir, "sub.example.com", "https", "/", None),
+            ""
+        );
+        assert_eq!(
+            load_cookies(&dir, "example.com", "https", "/", None),
+            "hostonly=1"
+        );
+        // Domain attribute matching the setting host: sent to subdomains.
+        store_cookie(&dir, "www.example.com", "dom=2; Domain=.example.com", None);
+        assert_eq!(
+            load_cookies(&dir, "api.example.com", "https", "/", None),
+            "dom=2"
+        );
+        // Domain attribute for an unrelated domain: rejected outright.
+        store_cookie(&dir, "example.com", "evil=3; Domain=other.com", None);
+        assert_eq!(load_cookies(&dir, "other.com", "https", "/", None), "");
+        // Max-Age=0 deletes the cookie (logout flows rely on this); the
+        // unrelated domain cookie for example.com remains.
+        store_cookie(&dir, "example.com", "hostonly=gone; Max-Age=0", None);
+        assert_eq!(
+            load_cookies(&dir, "example.com", "https", "/", None),
+            "dom=2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

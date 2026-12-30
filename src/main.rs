@@ -15,7 +15,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use util::{
     collapse_ws, decode_charset, est_tokens, fnv_hex, json_str, origin_of, pct_decode, pct_encode,
-    strip_fragment,
+    truncate_to_tokens, window_start_for_tokens, strip_fragment,
 };
 
 const VERSION: &str = "1.11.0";
@@ -1678,6 +1678,11 @@ fn render_output(
     // Chunk count without building the chunks (built only for chunk/budget).
     let mut total_chunks = extract::count_chunks(working, params.chunk_size);
 
+    // Tokens the md/text header (title + final URL lines) will occupy:
+    // reserved inside --max-tokens so the whole printed body fits. JSON
+    // reserves nothing here — the envelope is documented as extra.
+    let budget_reserve = md_header_reserve(&format, page, res);
+
     if !params.sections.is_empty() && !section_found {
         kind = "section".into();
         content = Some(working.to_string());
@@ -1785,34 +1790,44 @@ fn render_output(
         kind = "budget".into();
         let chunks = chunk_markdown(working, params.chunk_size);
         total_chunks = chunks.len();
+        // Budget semantics (see README): --max-tokens bounds the estimated
+        // tokens of the returned CONTENT (the `content` field in JSON; the
+        // whole body including title/URL header in md/text) under the
+        // built-in estimator — not the JSON envelope (links/controls/title
+        // metadata rides along, minimized by the min wire format). Cuts are
+        // token-accurate: no chars-per-token guessing (that overshot ~4x
+        // on CJK text). The final fit pass below re-enforces this for
+        // every content kind, so --max-tokens also caps --query/--section
+        // output instead of being silently ignored there.
+        let cbudget = budget.saturating_sub(budget_reserve);
         let mut picked: Vec<String> = Vec::new();
         let mut used = 0usize;
-        for (idx, c) in chunks.iter().enumerate() {
-            if budget == 0 {
-                // Zero budget means zero tokens: emit nothing (the
-                // first-chunk exemption below would otherwise return one).
-                truncated = !working.trim().is_empty();
-                break;
+        if cbudget == 0 {
+            // Zero budget (or header alone eats it): zero content tokens.
+            truncated = !working.trim().is_empty();
+        } else {
+            for (idx, c) in chunks.iter().enumerate() {
+                let t = est_tokens(c);
+                if used + t > cbudget {
+                    truncated = true;
+                    break;
+                }
+                used += t;
+                picked.push(c.clone());
+                if idx + 1 < chunks.len() && used >= cbudget {
+                    truncated = true;
+                    break;
+                }
             }
-            let t = est_tokens(c);
-            if idx > 0 && used + t > budget {
+            if picked.is_empty() && !chunks.is_empty() {
+                // The first chunk alone exceeds the budget: emit it
+                // token-truncated (final fit pass) instead of nothing —
+                // and instead of the old unbounded first-chunk exemption.
+                picked.push(chunks[0].clone());
                 truncated = true;
-                break;
-            }
-            used += t;
-            picked.push(c.clone());
-            if idx + 1 < chunks.len() && used >= budget {
-                truncated = true;
-                break;
             }
         }
-        let mut joined = picked.join("\n\n");
-        if est_tokens(&joined) > budget && budget > 0 {
-            let max_chars = budget.saturating_mul(4);
-            joined = joined.chars().take(max_chars).collect();
-            truncated = true;
-        }
-        content = Some(joined);
+        content = Some(picked.join("\n\n"));
     } else {
         if !params.sections.is_empty() {
             kind = "section".into();
@@ -1824,6 +1839,28 @@ fn render_output(
         content.map(|c| strip_link_refs(&c))
     } else {
         content
+    };
+
+    // Final budget fit for every content kind (budget kind already picked
+    // within budget; query/section/tables/full arrive here unfitted —
+    // --max-tokens must cap those too rather than be silently ignored).
+    // Measured on the JSON-escaped form for json output so escape
+    // inflation cannot push the content payload over budget.
+    let content = match (content, params.max_tokens) {
+        (Some(c), Some(b)) => {
+            let cb = b.saturating_sub(budget_reserve);
+            if cb == 0 {
+                truncated = truncated || !c.trim().is_empty();
+                Some(String::new())
+            } else {
+                let fitted = fit_content_budget(&c, cb, format == "json");
+                if fitted.len() != c.len() {
+                    truncated = true;
+                }
+                Some(fitted)
+            }
+        }
+        (c, _) => c,
     };
 
     let full_est = est_tokens(source);
@@ -2300,18 +2337,49 @@ fn render_output(
                 out.push('\n');
             }
             if truncated && kind == "budget" {
-                out.push_str(&format!(
+                let note = format!(
                     "\n[truncated at ~{} tokens; {} chunks total — fetch --chunk N for the rest]\n",
                     params.max_tokens.unwrap_or(0),
                     total_chunks
-                ));
+                );
+                // The footer is part of the printed body: keep the whole
+                // output inside --max-tokens (shorter marker if the full
+                // note would overshoot).
+                match params.max_tokens {
+                    Some(b) if b > 0 && est_tokens(&format!("{}{}", out, note)) > b => {
+                        let short = "\n[truncated]\n";
+                        if est_tokens(&format!("{}{}", out, short)) <= b {
+                            out.push_str(short);
+                        }
+                    }
+                    _ => out.push_str(&note),
+                }
             }
             if format == "md" && kind != "links" {
                 let refs = refs_in_text(c, page);
                 if !refs.is_empty() {
-                    out.push_str("\nRefs:\n");
+                    // Under --max-tokens the appendix must fit too: stop
+                    // appending ref lines once the running estimate would
+                    // exceed the budget (header reserve already counted
+                    // in `content`'s fit; the running total here is a
+                    // conservative per-line sum of ceil'd estimates).
+                    let cap = params.max_tokens;
+                    let mut running = cap.map(|_| est_tokens(&out));
+                    let mut shown = String::new();
                     for l in &refs {
-                        out.push_str(&format!("{} <{}>\n", l.id, l.url));
+                        let line = format!("{} <{}>\n", l.id, l.url);
+                        if let (Some(b), Some(r)) = (cap, running.as_mut()) {
+                            let lt = est_tokens(&line);
+                            if *r + lt > b {
+                                break;
+                            }
+                            *r += lt;
+                        }
+                        shown.push_str(&line);
+                    }
+                    if !shown.is_empty() {
+                        out.push_str("\nRefs:\n");
+                        out.push_str(&shown);
                     }
                 }
             }
@@ -3276,13 +3344,14 @@ fn window_around(s: &str, needle: &str, max_tokens: usize) -> String {
     let n = needle.to_ascii_lowercase();
     if !n.is_empty() {
         if let Some(pos) = s.to_ascii_lowercase().find(&n) {
-            let char_pos = s[..pos].chars().count();
-            let start = char_pos.saturating_sub(max_tokens);
-            let mut win: String = s.chars().skip(start).take(max_tokens * 4).collect();
-            while est_tokens(&win) > max_tokens && win.chars().count() > 8 {
-                let keep = (win.chars().count() * 9 / 10).max(1);
-                win = win.chars().take(keep).collect();
-            }
+            // Token-cost window: up to ~half the budget before the match,
+            // the rest after it — measured in tokens, not characters
+            // (a chars-based window could cut the needle off entirely
+            // on CJK text). `pos` is a byte index into the lowercased
+            // copy; ASCII-lowering preserves byte offsets for the
+            // ASCII needle case this searches for.
+            let start = window_start_for_tokens(s, pos, max_tokens / 2);
+            let win = truncate_to_tokens(&s[start..], max_tokens);
             return win.trim().to_string();
         }
     }
@@ -3312,13 +3381,70 @@ fn trunc_to_est(s: &str, max_tokens: usize) -> String {
     if est_tokens(s) <= max_tokens {
         return s.to_string();
     }
-    // Estimator-aware shrink: chars/4 is only the first approximation.
-    let mut cut: String = s.chars().take(max_tokens * 4).collect();
-    while est_tokens(&cut) > max_tokens && !cut.is_empty() {
-        let keep = (cut.chars().count() * 9 / 10).max(1);
-        cut = cut.chars().take(keep).collect();
+    truncate_to_tokens(s, max_tokens).trim_end().to_string()
+}
+
+/// Estimated tokens of the md/text header lines render_output prepends
+/// (title + final URL), reserved inside --max-tokens. Must mirror the
+/// header construction in the md/text tail of render_output.
+fn md_header_reserve(format: &str, page: &Page, res: &FetchResult) -> usize {
+    let mut h = String::new();
+    if format == "md" {
+        if !page.title.is_empty() {
+            h.push_str(&format!("# {}\n", page.title.trim()));
+        }
+        h.push_str(&format!("{}\n\n", res.final_url));
+    } else if format == "text" && !page.title.is_empty() {
+        h.push_str(&format!("{}\n{}\n\n", page.title.trim(), res.final_url));
     }
-    cut.trim_end().to_string()
+    est_tokens(&h)
+}
+
+/// Fit `content` into `budget` estimated tokens. With `json_escape`, the
+/// measurement is taken on the JSON-escaped form so escape inflation
+/// (\n, \", \\) cannot push the shipped payload over budget. Two shrink
+/// passes (90%, then 80% of budget) converge in O(n) instead of the old
+/// take(4*budget)-then-shrink-by-9/10 loop, which was O(n^2) in
+/// estimator rescans and overshot on CJK until the loop ground it down.
+fn fit_content_budget(content: &str, budget: usize, json_escape: bool) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let measure = |s: &str| -> usize {
+        if json_escape {
+            est_tokens(&json_str(s))
+        } else {
+            est_tokens(s)
+        }
+    };
+    if measure(content) <= budget {
+        return content.to_string();
+    }
+    // Ratio iteration: escape inflation (escaped_est / raw_est) is roughly
+    // content-stable, so target_raw = budget * raw / measured converges
+    // in 1-3 O(n) passes even for newline-dense text (inflation ~2.4x),
+    // where fixed 90%/80% passes still overshoot.
+    let mut cur = content.to_string();
+    for _ in 0..6 {
+        let m = measure(&cur);
+        if m <= budget {
+            break;
+        }
+        let raw = est_tokens(&cur).max(1);
+        let target = ((budget as f64 * raw as f64 / m as f64) * 0.97) as usize;
+        let next = truncate_to_tokens(&cur, target.max(1));
+        if next.len() >= cur.len() {
+            // No progress (target already >= current raw size): force a
+            // one-char drop so the loop always terminates.
+            cur.pop();
+        } else {
+            cur = next;
+        }
+        if cur.is_empty() {
+            break;
+        }
+    }
+    cur
 }
 
 /// Allocate the total token budget across sources in rank order. Each page
@@ -5358,6 +5484,80 @@ mod tests10 {
             "zero budget leaked content: {}",
             out
         );
+    }
+    #[test]
+    fn budget_mode_cjk_and_escape_overshoot() {
+        // Regression: the old char-based cut (budget*4 chars) overshot the
+        // token budget ~4x on CJK text, and the first-chunk exemption let
+        // one oversized chunk through unbounded. The content payload must
+        // now fit the budget in both md and (escaped) json modes.
+        let md = "日本語のテキストですこれは予算テストです。".repeat(60);
+        let page = Page {
+            title: "T".to_string(),
+            description: String::new(),
+            markdown: md,
+            plain: String::new(),
+            outline: Vec::new(),
+            links: Vec::new(),
+            controls: Vec::new(),
+            main_tag: "body(fallback)".to_string(),
+            dropped_dup_lines: 0,
+            tables: 0,
+            structured: String::new(),
+            tables_data: Vec::new(),
+        };
+        let res = FetchResult {
+            requested_url: "https://ex.com/".to_string(),
+            final_url: "https://ex.com/".to_string(),
+            status: 200,
+            content_type: "text/html".to_string(),
+            body: "<p>x</p>".to_string(),
+            body_bytes: b"<p>x</p>".to_vec(),
+            from_cache: false,
+            elapsed_ms: 0,
+            redirects: 0,
+        };
+        for fmt in ["md", "json"] {
+            let params = FetchParams {
+                max_tokens: Some(80),
+                format: fmt.to_string(),
+                ..Default::default()
+            };
+            let out = render_output(&params, &res, &page, &[]).unwrap();
+            // Extract the content payload (md: whole body; json: "c":"...").
+            let content_est = if fmt == "json" {
+                // The escaped content must itself fit: measure the raw
+                // "c" payload by finding it between markers.
+                let start = out.find("\"c\":\"").expect("json content field");
+                let payload = &out[start + 5..];
+                // payload runs to the closing quote before } — escaped
+                // quotes inside are \" so the field ends at an unescaped ".
+                let mut end = payload.len();
+                let bytes = payload.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                        end = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                est_tokens(&payload[..end])
+            } else {
+                est_tokens(&out)
+            };
+            assert!(
+                content_est <= 80,
+                "{} mode content est {} > budget 80 (out starts {:?})",
+                fmt,
+                content_est,
+                &out[..out.len().min(120)]
+            );
+        }
+        // fit_content_budget escape awareness direct check.
+        let with_newlines = "line\n".repeat(200);
+        let fitted = fit_content_budget(&with_newlines, 40, true);
+        assert!(est_tokens(&json_str(&fitted)) <= 40);
     }
     #[test]
     fn plain_page_strips_controls() {
