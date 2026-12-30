@@ -3,6 +3,7 @@ mod css;
 mod extract;
 mod fetch;
 mod html;
+mod mcp;
 mod pdf;
 mod repl;
 mod search;
@@ -190,6 +191,7 @@ pub(crate) struct Cli {
     pub(crate) search_page: usize,
     pub(crate) serve_token: Option<String>,
     pub(crate) serve_allow_private: bool,
+    pub(crate) mcp_block_private: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -211,6 +213,7 @@ fn parse_cli() -> Result<Cli, String> {
         search_page: 1,
         serve_token: None,
         serve_allow_private: false,
+        mcp_block_private: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -352,6 +355,7 @@ fn parse_cli() -> Result<Cli, String> {
             "--host" => cli.host = take_val(&mut i, &inline_val, &flag)?,
             "--serve-token" => cli.serve_token = Some(take_val(&mut i, &inline_val, &flag)?),
             "--serve-allow-private" | "--serve-allow-linklocal" => cli.serve_allow_private = true,
+            "--block-private" | "--mcp-block-private" => cli.mcp_block_private = true,
             "--jar" => {
                 let name = take_val(&mut i, &inline_val, &flag)?;
                 fetch::validate_jar_name(&name).map_err(|e| format!("bad --jar: {}", e))?;
@@ -396,6 +400,7 @@ fn parse_cli() -> Result<Cli, String> {
         "search",
         "source",
         "serve",
+        "mcp",
         "view",
         "tui",
         "cheatsheet",
@@ -488,6 +493,7 @@ fn run(cli: Cli) -> i32 {
         "search" => run_search(&cli),
         "source" => run_source(&cli),
         "serve" => run_serve(&cli),
+        "mcp" => mcp::run_mcp(&cli),
         "view" | "tui" => {
             let mut params = cli.params.clone();
             if let Some(u) = cli.positional.first() {
@@ -3610,7 +3616,7 @@ fn run_bench(cli: &Cli) -> i32 {
 
 // ---------------------------------------------------------------- texts
 
-const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent source <words> --top 3 | termagent cheatsheet | termagent repl";
+const SHORT_HELP: &str = "termagent — terminal browser for AI agents. Try: termagent fetch <url> --json --max-tokens 2000 | termagent view <url> (TUI) | termagent search <words> --open 1 | termagent source <words> --top 3 | termagent mcp (stdio MCP server) | termagent cheatsheet | termagent repl";
 
 const HELP: &str = "termagent — a from-scratch terminal browser built only for AI agents
 
@@ -3630,6 +3636,8 @@ Usage:
   termagent bench <url-or-file...>       measure ms + tokens saved
   termagent serve --port 8787 [--serve-token T] [--serve-allow-private]
                                            local HTTP API for agents (Bearer auth; non-public IPs blocked)
+  termagent mcp [--block-private]        MCP server over stdio (Claude Desktop/Cursor/Cline/etc.):
+                                           tools fetch/search/source/crawl/links/batch_fetch
   termagent cheatsheet                   one-page agent learn card
 
 Fetch options:
