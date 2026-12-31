@@ -93,12 +93,13 @@
 </script>
 <style>
   :root {
-    --fg: #f2f5fa;
-    --muted: rgba(226, 232, 245, 0.66);
-    --faint: rgba(226, 232, 245, 0.42);
-    --accent: #7cc4ff;
-    --accent-2: #7cc4ff;   /* single accent — no second hue */
-    --green: #7cc4ff;      /* soft highlight reuses the accent */
+    --fg: #f7f5f5;
+    --muted: rgba(247, 245, 245, 0.68);
+    --faint: rgba(247, 245, 245, 0.55);
+    --accent: #f87171;     /* soft red — AAA text accent on near-black (7.06:1) */
+    --accent-2: #f87171;
+    --green: #f87171;      /* single hue: highlights reuse the accent */
+    --solid: #c81e1e;      /* deep red for solid buttons with white text (5.74:1) */
     --glass: rgba(255, 255, 255, 0.07);
     --glass-strong: rgba(255, 255, 255, 0.12);
     --stroke: rgba(255, 255, 255, 0.16);
@@ -111,15 +112,15 @@
     margin: 0;
     color: var(--fg);
     font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
-    background: #05070f;
+    background: #0b0a0a;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
   }
 
   /* ---------- liquid background ---------- */
   .bg { position: fixed; inset: 0; z-index: -2; overflow: hidden; background:
-    radial-gradient(1200px 800px at 50% -20%, rgba(124, 196, 255, 0.14), transparent 62%),
-    linear-gradient(180deg, #0a1220 0%, #070d19 100%); }
+    radial-gradient(1200px 800px at 50% -20%, rgba(248, 113, 113, 0.13), transparent 62%),
+    linear-gradient(180deg, #0e0c0c 0%, #0b0a0a 55%, #060505 100%); }
   .blob { display: none; }   /* single flat tone — no drifting color blobs */
   @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
@@ -152,13 +153,13 @@
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; text-decoration: none; color: var(--fg); }
   .logo { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center;
-    background: var(--accent);
-    box-shadow: 0 4px 14px rgba(124,196,255,.4), inset 0 1px 0 rgba(255,255,255,.5);
-    font-size: 15px; font-weight: 800; color: #04101f; }
+    background: var(--solid);
+    box-shadow: 0 4px 14px rgba(200, 30, 30, .45), inset 0 1px 0 rgba(255,255,255,.3);
+    font-size: 15px; font-weight: 800; color: #ffffff; }
   .navlinks { display: flex; gap: 4px; margin-left: auto; flex-wrap: wrap; }
   .navlinks a { color: var(--muted); text-decoration: none; font-size: .92rem; padding: 7px 12px; border-radius: 999px; transition: .18s; }
   .navlinks a:hover { color: var(--fg); background: rgba(255,255,255,.08); }
-  .navlinks a.cta-nav { color: #06131f; background: var(--accent); font-weight: 700; }
+  .navlinks a.cta-nav { color: #ffffff; background: var(--solid); font-weight: 700; }
   @media (max-width: 760px) { .navlinks a:not(.cta-nav) { display: none; } }
 
   /* ---------- hero ---------- */
@@ -175,14 +176,14 @@
     line-height: 1.08; letter-spacing: -0.03em; margin: 0 0 18px; font-weight: 800;
   }
   h1 .grad {
-    background: linear-gradient(100deg, #a9d9ff 0%, #7cc4ff 100%);
+    background: linear-gradient(100deg, #ffffff 0%, #f87171 100%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
   .sub { max-width: 720px; margin: 0 auto 34px; color: var(--muted); font-size: clamp(1rem, 1.6vw, 1.18rem); }
   .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-bottom: 16px; }
   .btn { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; font-weight: 700; padding: 13px 26px; border-radius: 999px; transition: .18s; }
-  .btn.primary { color: #06131f; background: var(--accent); box-shadow: 0 10px 30px rgba(124, 196, 255, .28), inset 0 1px 0 rgba(255,255,255,.5); }
-  .btn.primary:hover { transform: translateY(-2px); box-shadow: 0 14px 36px rgba(124, 196, 255, .38), inset 0 1px 0 rgba(255,255,255,.5); }
+  .btn.primary { color: #ffffff; background: var(--accent); box-shadow: 0 10px 30px rgba(248, 113, 113, .28), inset 0 1px 0 rgba(255,255,255,.5); }
+  .btn.primary:hover { transform: translateY(-2px); box-shadow: 0 14px 36px rgba(248, 113, 113, .38), inset 0 1px 0 rgba(255,255,255,.5); }
   .btn.ghost { color: var(--fg); background: var(--glass-strong); border: 1px solid var(--stroke); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
   .btn.ghost:hover { background: rgba(255,255,255,.18); transform: translateY(-2px); }
 
@@ -196,9 +197,9 @@
   .term { text-align: left; margin: 26px auto 0; max-width: 780px; border-radius: var(--radius); }
   .term-bar { display: flex; gap: 7px; padding: 13px 16px; border-bottom: 1px solid var(--stroke-soft); }
   .term-bar i { width: 11px; height: 11px; border-radius: 50%; display: block; }
-  .term-bar i { background: rgba(124, 196, 255, .55); } .term-bar i:nth-child(2) { opacity: .6; } .term-bar i:nth-child(3) { opacity: .35; }
-  .term pre { margin: 0; padding: 18px 20px 22px; font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; color: #dbe4ff; }
-  .term .c { color: #7cc4ff; } .term .g { color: #cfe6ff; } .term .o { color: #8b98b3; } .term .y { color: #a9d9ff; }
+  .term-bar i { background: rgba(247, 245, 245, .5); } .term-bar i:nth-child(2) { opacity: .6; } .term-bar i:nth-child(3) { opacity: .35; }
+  .term pre { margin: 0; padding: 18px 20px 22px; font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; color: #f5eded; }
+  .term .c { color: #f87171; } .term .g { color: #ffd9d9; } .term .o { color: #9c9696; } .term .y { color: #ffb3b3; }
 
   /* ---------- sections ---------- */
   section { padding: 72px 0 8px; }
@@ -215,20 +216,20 @@
   .card { padding: 22px 22px 20px; border-radius: 20px; transition: transform .2s, box-shadow .2s; }
   .card:hover { transform: translateY(-3px); box-shadow: 0 24px 60px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.26); }
   .icon { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 14px;
-    background: rgba(124,196,255,.14);
+    background: rgba(248,113,113,.13);
     border: 1px solid rgba(255,255,255,.16); box-shadow: inset 0 1px 0 rgba(255,255,255,.2); }
-  .icon svg { width: 21px; height: 21px; stroke: #9ecbff; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .icon svg { width: 21px; height: 21px; stroke: #f87171; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .card h3 { margin: 0 0 6px; font-size: 1.02rem; letter-spacing: -0.01em; }
   .card p { margin: 0; color: var(--muted); font-size: .92rem; }
   .card code { font-size: .84em; }
 
   code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(255,255,255,.09); border: 1px solid var(--stroke-soft); padding: 1px 6px; border-radius: 6px; font-size: .9em; }
-  pre.block { margin: 0; padding: 16px 18px; font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; color: #dbe4ff; }
+  pre.block { margin: 0; padding: 16px 18px; font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; color: #f5eded; }
 
   /* steps */
   .steps { counter-reset: s; display: grid; gap: 12px; }
   .step { display: flex; gap: 16px; padding: 18px 20px; border-radius: 18px; align-items: flex-start; }
-  .step::before { counter-increment: s; content: counter(s); flex: 0 0 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; color: #04101f; background: var(--accent); box-shadow: 0 4px 14px rgba(124,196,255,.3); }
+  .step::before { counter-increment: s; content: counter(s); flex: 0 0 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; color: #ffffff; background: var(--solid); box-shadow: 0 4px 14px rgba(200, 30, 30, .35); }
   .step h3 { margin: 2px 0 2px; font-size: .98rem; }
   .step p { margin: 0; color: var(--muted); font-size: .92rem; }
 
@@ -268,8 +269,10 @@
   .diagram svg { display: block; width: 100%; height: auto; min-width: 860px; border-radius: 16px; }
   .legend { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; color: var(--faint); font-size: .84rem; align-items: center; }
   .legend .sw { display: inline-block; width: 26px; height: 0; margin-right: 7px; vertical-align: middle; border-top: 2px solid var(--accent); border-radius: 2px; }
-  .legend .sw.dashed { border-top-style: dashed; border-top-color: rgba(226,232,245,.5); }
+  .legend .sw.dashed { border-top-style: dashed; border-top-color: rgba(247,245,245,.5); }
   .legend .sw.accent { border-top-width: 3px; }
+  ::selection { background: rgba(248, 113, 113, .35); color: #fff; }
+  a:focus-visible, summary:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
   footer { margin: 80px 0 0; padding: 30px 0 44px; border-top: 1px solid var(--stroke-soft); color: var(--faint); font-size: .88rem; }
   footer .frow { display: flex; flex-wrap: wrap; gap: 18px; justify-content: space-between; align-items: center; }
   footer a { color: var(--muted); text-decoration: none; }
@@ -421,208 +424,208 @@
     <stop offset="1" stop-color="#ffffff" stop-opacity="0.03"/>
   </linearGradient>
   <marker id="ah" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-    <path d="M0,0.9 L9,5 L0,9.1 z" fill="#7cc4ff" fill-opacity="0.9"/>
+    <path d="M0,0.9 L9,5 L0,9.1 z" fill="#f87171" fill-opacity="0.9"/>
   </marker>
   <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
-    <circle cx="1.2" cy="1.2" r="1.1" fill="#7cc4ff" fill-opacity="0.07"/>
+    <circle cx="1.2" cy="1.2" r="1.1" fill="#f87171" fill-opacity="0.07"/>
   </pattern>
 </defs>
 <rect x="0" y="0" width="1080" height="1104" fill="url(#dots)"/>
-<text x="540.0" y="34" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#7cc4ff" fill-opacity="0.9">ACCESS LAYER — FOUR DOORS, ONE ENGINE</text>
+<text x="540.0" y="34" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#f87171" fill-opacity="0.9">ACCESS LAYER — FOUR DOORS, ONE ENGINE</text>
 <rect x="24" y="48" width="244" height="96" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="38" y1="49" x2="254" y2="49" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="146.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#7cc4ff">termagent</text>
-<text x="146.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f2f5fa">CLI — the agent browser</text>
-<text x="146.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">fetch · view · parse · paste</text>
-<text x="146.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">crawl · search · source · bench</text>
+<text x="146.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#f87171">termagent</text>
+<text x="146.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f7f5f5">CLI — the agent browser</text>
+<text x="146.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">fetch · view · parse · paste</text>
+<text x="146.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">crawl · search · source · bench</text>
 <rect x="286" y="48" width="244" height="96" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="300" y1="49" x2="516" y2="49" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="408.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#7cc4ff">mcp</text>
-<text x="408.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f2f5fa">MCP server over stdio</text>
-<text x="408.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">JSON-RPC 2.0 · 6 tools</text>
-<text x="408.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">resource · prompts</text>
+<text x="408.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#f87171">mcp</text>
+<text x="408.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f7f5f5">MCP server over stdio</text>
+<text x="408.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">JSON-RPC 2.0 · 6 tools</text>
+<text x="408.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">resource · prompts</text>
 <rect x="548" y="48" width="244" height="96" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="562" y1="49" x2="778" y2="49" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="670.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#7cc4ff">serve</text>
-<text x="670.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f2f5fa">local HTTP API</text>
-<text x="670.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">localhost, any framework</text>
-<text x="670.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">bearer auth · SSRF guard</text>
+<text x="670.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#f87171">serve</text>
+<text x="670.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f7f5f5">local HTTP API</text>
+<text x="670.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">localhost, any framework</text>
+<text x="670.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">bearer auth · SSRF guard</text>
 <rect x="810" y="48" width="244" height="96" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="824" y1="49" x2="1040" y2="49" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="932.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#7cc4ff">repl · view</text>
-<text x="932.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f2f5fa">sessions + TUI</text>
-<text x="932.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">interactive REPL + jars</text>
-<text x="932.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">full-screen terminal browser</text>
-<path d="M146,144 L146,156" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M408,144 L408,156" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M670,144 L670,156" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M932,144 L932,156" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M146,156 L932,156" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M540,156 L540,168" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="932.0" y="75" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700" fill="#f87171">repl · view</text>
+<text x="932.0" y="94" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#f7f5f5">sessions + TUI</text>
+<text x="932.0" y="112" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">interactive REPL + jars</text>
+<text x="932.0" y="128" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">full-screen terminal browser</text>
+<path d="M146,144 L146,156" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M408,144 L408,156" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M670,144 L670,156" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M932,144 L932,156" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M146,156 L932,156" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M540,156 L540,168" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
 <rect x="24" y="168" width="680" height="145" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="38" y1="169" x2="690" y2="169" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="364.0" y="195" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#7cc4ff">fetch.rs</text>
-<text x="364.0" y="212" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">HTTP(S) client engineered for agents</text>
-<rect x="104.6" y="224" width="200.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="204.9" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">manual redirects + scheme check</text>
-<rect x="313.2" y="224" width="171.5" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="399.0" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">ETag / Last-Modified cache</text>
-<rect x="492.7" y="224" width="130.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="558.1" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">RFC 6265 cookie jar</text>
-<rect x="113.3" y="251" width="171.5" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="199.1" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">robots.txt per-agent rules</text>
-<rect x="292.8" y="251" width="171.5" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="378.6" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">charset decode (BOM-aware)</text>
-<rect x="472.3" y="251" width="142.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="543.5" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">gzip / deflate chains</text>
-<rect x="298.6" y="278" width="130.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="364.0" y="293" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">8 MiB cap · timeout</text>
-<rect x="720" y="168" width="336" height="145" rx="14" fill="rgba(255,255,255,0.028)" stroke="rgba(226,232,245,0.38)" stroke-dasharray="5 4" stroke-width="1"/>
-<text x="888" y="220.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="rgba(226,232,245,0.66)">ureq + rustls</text>
-<text x="888" y="238.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="rgba(226,232,245,0.66)">borrowed — the modem, not the browser</text>
-<text x="888" y="257.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="rgba(226,232,245,0.45)">transport only · HTTP/1.1 · TLS</text>
-<text x="888" y="274.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="rgba(226,232,245,0.45)">no rendering engine anywhere</text>
-<path d="M704,240 L720,240" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M364,313 L364,329" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M276,329 L804,329" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M276,329 L276,343" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<path d="M804,329 L804,343" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<text x="374" y="324" text-anchor="start" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" fill="rgba(226,232,245,0.45)">status · headers · body bytes</text>
+<text x="364.0" y="195" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#f87171">fetch.rs</text>
+<text x="364.0" y="212" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">HTTP(S) client engineered for agents</text>
+<rect x="104.6" y="224" width="200.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="204.9" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">manual redirects + scheme check</text>
+<rect x="313.2" y="224" width="171.5" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="399.0" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">ETag / Last-Modified cache</text>
+<rect x="492.7" y="224" width="130.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="558.1" y="239" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">RFC 6265 cookie jar</text>
+<rect x="113.3" y="251" width="171.5" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="199.1" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">robots.txt per-agent rules</text>
+<rect x="292.8" y="251" width="171.5" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="378.6" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">charset decode (BOM-aware)</text>
+<rect x="472.3" y="251" width="142.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="543.5" y="266" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">gzip / deflate chains</text>
+<rect x="298.6" y="278" width="130.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="364.0" y="293" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">8 MiB cap · timeout</text>
+<rect x="720" y="168" width="336" height="145" rx="14" fill="rgba(255,255,255,0.028)" stroke="rgba(247,245,245,0.38)" stroke-dasharray="5 4" stroke-width="1"/>
+<text x="888" y="220.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="rgba(247,245,245,0.66)">ureq + rustls</text>
+<text x="888" y="238.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="rgba(247,245,245,0.66)">borrowed — the modem, not the browser</text>
+<text x="888" y="257.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="rgba(247,245,245,0.45)">transport only · HTTP/1.1 · TLS</text>
+<text x="888" y="274.5" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="rgba(247,245,245,0.45)">no rendering engine anywhere</text>
+<path d="M704,240 L720,240" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M364,313 L364,329" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M276,329 L804,329" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M276,329 L276,343" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M804,329 L804,343" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="374" y="324" text-anchor="start" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" fill="rgba(247,245,245,0.45)">status · headers · body bytes</text>
 <rect x="24" y="343" width="504" height="145" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="38" y1="344" x2="514" y2="344" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="276.0" y="370" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#7cc4ff">html.rs</text>
-<text x="276.0" y="387" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">own HTML tokenizer + tree builder</text>
-<rect x="83.6" y="399" width="148.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="157.7" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">single pass over bytes</text>
-<rect x="239.8" y="399" width="130.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="305.1" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">arena Vec&lt;Node&gt; DOM</text>
-<rect x="378.5" y="399" width="89.9" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="423.5" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">no recursion</text>
-<rect x="60.3" y="426" width="159.9" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="140.2" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">void + optional end tags</text>
-<rect x="228.1" y="426" width="124.9" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="290.6" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">mis-nesting fix-up</text>
-<rect x="361.0" y="426" width="130.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="426.4" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">raw-text · comments</text>
+<text x="276.0" y="370" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#f87171">html.rs</text>
+<text x="276.0" y="387" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">own HTML tokenizer + tree builder</text>
+<rect x="83.6" y="399" width="148.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="157.7" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">single pass over bytes</text>
+<rect x="239.8" y="399" width="130.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="305.1" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">arena Vec&lt;Node&gt; DOM</text>
+<rect x="378.5" y="399" width="89.9" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="423.5" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">no recursion</text>
+<rect x="60.3" y="426" width="159.9" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="140.2" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">void + optional end tags</text>
+<rect x="228.1" y="426" width="124.9" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="290.6" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">mis-nesting fix-up</text>
+<rect x="361.0" y="426" width="130.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="426.4" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">raw-text · comments</text>
 <rect x="552" y="343" width="504" height="145" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="566" y1="344" x2="1042" y2="344" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="804.0" y="370" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#7cc4ff">css.rs</text>
-<text x="804.0" y="387" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">hidden-text detector</text>
-<rect x="615.1" y="399" width="89.9" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="660.0" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">display:none</text>
-<rect x="713.0" y="399" width="78.3" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="752.1" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">visibility</text>
-<rect x="799.3" y="399" width="72.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="835.5" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">opacity:0</text>
-<rect x="879.7" y="399" width="113.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="936.3" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">clip / clip-path</text>
-<rect x="632.0" y="426" width="148.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="706.1" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">off-screen · translate</text>
-<rect x="788.2" y="426" width="66.6" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="821.5" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">scale(0)</text>
-<rect x="862.8" y="426" width="113.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="919.4" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">transparent text</text>
-<rect x="738.6" y="453" width="130.7" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="804.0" y="468" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">zero-box + overflow</text>
-<path d="M276,488 L276,504" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M804,488 L804,504" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M276,504 L804,504" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M540,504 L540,518" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<text x="552" y="500" text-anchor="start" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" fill="rgba(226,232,245,0.45)">DOM minus hidden nodes</text>
+<text x="804.0" y="370" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#f87171">css.rs</text>
+<text x="804.0" y="387" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">hidden-text detector</text>
+<rect x="615.1" y="399" width="89.9" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="660.0" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">display:none</text>
+<rect x="713.0" y="399" width="78.3" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="752.1" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">visibility</text>
+<rect x="799.3" y="399" width="72.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="835.5" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">opacity:0</text>
+<rect x="879.7" y="399" width="113.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="936.3" y="414" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">clip / clip-path</text>
+<rect x="632.0" y="426" width="148.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="706.1" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">off-screen · translate</text>
+<rect x="788.2" y="426" width="66.6" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="821.5" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">scale(0)</text>
+<rect x="862.8" y="426" width="113.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="919.4" y="441" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">transparent text</text>
+<rect x="738.6" y="453" width="130.7" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="804.0" y="468" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">zero-box + overflow</text>
+<path d="M276,488 L276,504" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M804,488 L804,504" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M276,504 L804,504" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M540,504 L540,518" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="552" y="500" text-anchor="start" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" fill="rgba(247,245,245,0.45)">DOM minus hidden nodes</text>
 <rect x="24" y="518" width="1032" height="148" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="38" y1="519" x2="1042" y2="519" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="540.0" y="545" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#7cc4ff">extract.rs</text>
-<text x="540.0" y="562" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">readability-style scoring → agent-shaped structure</text>
-<rect x="109.8" y="574" width="136.6" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="178.1" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">main-content scoring</text>
-<rect x="254.3" y="574" width="177.3" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="343.0" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">semantic markdown reduction</text>
-<rect x="439.7" y="574" width="189.0" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="534.2" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">link &amp; control refs [L1] [C1]</text>
-<rect x="636.7" y="574" width="183.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="728.3" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">boilerplate dedupe (3+ → 2×)</text>
-<rect x="827.8" y="574" width="142.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="899.0" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">~1,000-token chunking</text>
-<rect x="112.7" y="601" width="171.5" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="198.5" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">token estimate + saved_pct</text>
-<rect x="292.2" y="601" width="194.8" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="389.6" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">page diff (changed lines only)</text>
-<rect x="495.0" y="601" width="154.0" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="572.1" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">in-page search excerpts</text>
-<rect x="657.1" y="601" width="154.0" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="734.1" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">outline (headings only)</text>
-<rect x="819.1" y="601" width="148.2" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="893.2" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">tables (colspan-aware)</text>
-<rect x="309.1" y="628" width="241.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="429.8" y="643" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">embedded data (__NEXT_DATA__, ld+json)</text>
-<rect x="558.6" y="628" width="212.3" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="664.7" y="643" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">images as text hints · SVG labels</text>
-<path d="M540,666 L540,682" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M276,682 L804,682" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5"/>
-<path d="M276,682 L276,696" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<path d="M804,682 L804,696" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="540.0" y="545" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#f87171">extract.rs</text>
+<text x="540.0" y="562" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">readability-style scoring → agent-shaped structure</text>
+<rect x="109.8" y="574" width="136.6" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="178.1" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">main-content scoring</text>
+<rect x="254.3" y="574" width="177.3" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="343.0" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">semantic markdown reduction</text>
+<rect x="439.7" y="574" width="189.0" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="534.2" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">link &amp; control refs [L1] [C1]</text>
+<rect x="636.7" y="574" width="183.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="728.3" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">boilerplate dedupe (3+ → 2×)</text>
+<rect x="827.8" y="574" width="142.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="899.0" y="589" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">~1,000-token chunking</text>
+<rect x="112.7" y="601" width="171.5" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="198.5" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">token estimate + saved_pct</text>
+<rect x="292.2" y="601" width="194.8" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="389.6" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">page diff (changed lines only)</text>
+<rect x="495.0" y="601" width="154.0" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="572.1" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">in-page search excerpts</text>
+<rect x="657.1" y="601" width="154.0" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="734.1" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">outline (headings only)</text>
+<rect x="819.1" y="601" width="148.2" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="893.2" y="616" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">tables (colspan-aware)</text>
+<rect x="309.1" y="628" width="241.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="429.8" y="643" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">embedded data (__NEXT_DATA__, ld+json)</text>
+<rect x="558.6" y="628" width="212.3" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="664.7" y="643" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">images as text hints · SVG labels</text>
+<path d="M540,666 L540,682" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M276,682 L804,682" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5"/>
+<path d="M276,682 L276,696" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M804,682 L804,696" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
 <rect x="24" y="696" width="504" height="118" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="38" y1="697" x2="514" y2="697" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="276.0" y="723" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f2f5fa">Wire formats</text>
-<text x="276.0" y="740" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">what the agent receives</text>
-<rect x="55.6" y="752" width="66.6" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="88.9" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">markdown</text>
-<rect x="130.2" y="752" width="43.3" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="151.8" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">text</text>
-<rect x="181.5" y="752" width="142.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="252.7" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">single-line JSON (v2)</text>
-<rect x="331.9" y="752" width="84.1" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="373.9" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">chunk index</text>
-<rect x="424.0" y="752" width="72.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="460.2" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">[L#] refs</text>
-<rect x="236.9" y="779" width="78.3" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="276.0" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">diff lines</text>
+<text x="276.0" y="723" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f7f5f5">Wire formats</text>
+<text x="276.0" y="740" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">what the agent receives</text>
+<rect x="55.6" y="752" width="66.6" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="88.9" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">markdown</text>
+<rect x="130.2" y="752" width="43.3" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="151.8" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">text</text>
+<rect x="181.5" y="752" width="142.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="252.7" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">single-line JSON (v2)</text>
+<rect x="331.9" y="752" width="84.1" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="373.9" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">chunk index</text>
+<rect x="424.0" y="752" width="72.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="460.2" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">[L#] refs</text>
+<rect x="236.9" y="779" width="78.3" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="276.0" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">diff lines</text>
 <rect x="552" y="696" width="504" height="118" rx="14" fill="url(#g1)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
 <line x1="566" y1="697" x2="1042" y2="697" stroke="rgba(255,255,255,0.26)" stroke-width="1"/>
-<text x="804.0" y="723" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f2f5fa">Budget + proof</text>
-<text x="804.0" y="740" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.66)">verified on every response</text>
-<rect x="599.9" y="752" width="142.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="671.1" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">--max-tokens enforced</text>
-<rect x="750.3" y="752" width="142.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="821.5" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">estimated tokens (et)</text>
-<rect x="900.7" y="752" width="107.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="954.4" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">raw tokens (rt)</text>
-<rect x="683.8" y="779" width="124.9" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="746.3" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">saved_pct measured</text>
-<rect x="816.7" y="779" width="107.4" height="21" rx="10.5" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.26)" stroke-width="1"/>
-<text x="870.4" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cfe4ff">from_cache flag</text>
-<path d="M276,814 L276,820" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<path d="M804,814 L804,820" fill="none" stroke="#7cc4ff" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
-<rect x="24" y="830" width="504" height="40" rx="20" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.30)" stroke-width="1"/>
-<text x="276" y="855" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#dbe9fb">→ AI agents — Claude · GPT · Cursor · Cline · any MCP client</text>
-<rect x="552" y="830" width="504" height="40" rx="20" fill="rgba(124,196,255,0.10)" stroke="rgba(124,196,255,0.30)" stroke-width="1"/>
-<text x="804" y="855" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#dbe9fb">→ Humans — termagent view, the full-screen terminal browser</text>
-<text x="540.0" y="904" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#7cc4ff" fill-opacity="0.9">SUPPORT MODULES — EVERY ONE ORIGINAL, IN src/</text>
+<text x="804.0" y="723" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f7f5f5">Budget + proof</text>
+<text x="804.0" y="740" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.66)">verified on every response</text>
+<rect x="599.9" y="752" width="142.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="671.1" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">--max-tokens enforced</text>
+<rect x="750.3" y="752" width="142.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="821.5" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">estimated tokens (et)</text>
+<rect x="900.7" y="752" width="107.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="954.4" y="767" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">raw tokens (rt)</text>
+<rect x="683.8" y="779" width="124.9" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="746.3" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">saved_pct measured</text>
+<rect x="816.7" y="779" width="107.4" height="21" rx="10.5" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.26)" stroke-width="1"/>
+<text x="870.4" y="794" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" fill="#ffd7d7">from_cache flag</text>
+<path d="M276,814 L276,820" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M804,814 L804,820" fill="none" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="24" y="830" width="504" height="40" rx="20" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.30)" stroke-width="1"/>
+<text x="276" y="855" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#ffe9e9">→ AI agents — Claude · GPT · Cursor · Cline · any MCP client</text>
+<rect x="552" y="830" width="504" height="40" rx="20" fill="rgba(248,113,113,0.10)" stroke="rgba(248,113,113,0.30)" stroke-width="1"/>
+<text x="804" y="855" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#ffe9e9">→ Humans — termagent view, the full-screen terminal browser</text>
+<text x="540.0" y="904" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#f87171" fill-opacity="0.9">SUPPORT MODULES — EVERY ONE ORIGINAL, IN src/</text>
 <rect x="24" y="920" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="147.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">search.rs</text>
-<text x="147.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">DDG → Bing → Marginalia, no API key</text>
+<text x="147.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">search.rs</text>
+<text x="147.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">DDG → Bing → Marginalia, no API key</text>
 <rect x="280" y="920" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="403.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">pdf.rs</text>
-<text x="403.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">PDF text layer · ToUnicode CMaps</text>
+<text x="403.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">pdf.rs</text>
+<text x="403.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">PDF text layer · ToUnicode CMaps</text>
 <rect x="536" y="920" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="659.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">codecs.rs</text>
-<text x="659.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">Shift_JIS · GBK · Big5 · KOI8 …</text>
+<text x="659.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">codecs.rs</text>
+<text x="659.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">Shift_JIS · GBK · Big5 · KOI8 …</text>
 <rect x="792" y="920" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="915.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">util.rs</text>
-<text x="915.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">URL · entities · charsets · JSON · FNV</text>
+<text x="915.0" y="944" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">util.rs</text>
+<text x="915.0" y="963" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">URL · entities · charsets · JSON · FNV</text>
 <rect x="24" y="988" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="147.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">serve.rs</text>
-<text x="147.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">threaded local HTTP API</text>
+<text x="147.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">serve.rs</text>
+<text x="147.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">threaded local HTTP API</text>
 <rect x="280" y="988" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="403.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">mcp.rs</text>
-<text x="403.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">stdio JSON-RPC 2.0 · six tools</text>
+<text x="403.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">mcp.rs</text>
+<text x="403.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">stdio JSON-RPC 2.0 · six tools</text>
 <rect x="536" y="988" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="659.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">tui.rs</text>
-<text x="659.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">full-screen terminal UI</text>
+<text x="659.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">tui.rs</text>
+<text x="659.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">full-screen terminal UI</text>
 <rect x="792" y="988" width="246" height="58" rx="12" fill="url(#g1)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
-<text x="915.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#7cc4ff">repl.rs</text>
-<text x="915.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(226,232,245,0.66)">interactive sessions · jars</text>
-<text x="540.0" y="1080" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(226,232,245,0.45)">13 modules · ~21,400 lines of original Rust · zero rendering-engine code — borrowed: ureq+rustls (TLS) · flate2 (zlib) · libc (termios)</text>
+<text x="915.0" y="1012" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f87171">repl.rs</text>
+<text x="915.0" y="1031" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="rgba(247,245,245,0.66)">interactive sessions · jars</text>
+<text x="540.0" y="1080" text-anchor="middle" font-family="-apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="rgba(247,245,245,0.45)">13 modules · ~21,400 lines of original Rust · zero rendering-engine code — borrowed: ureq+rustls (TLS) · flate2 (zlib) · libc (termios)</text>
 </svg>
     </div>
     <div class="legend">
@@ -700,11 +703,11 @@
     <div class="grid g2">
       <div class="panel glass">
         <h3 style="margin:0 0 10px">Install (Linux · macOS)</h3>
-<pre class="block"><span style="color:#7cc4ff">$</span> curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh
+<pre class="block"><span style="color:#f87171">$</span> curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh
 
-<span style="color:#8b98b3"># or from source:</span>
-<span style="color:#7cc4ff">$</span> git clone https://github.com/Gost-co/termagent.git
-<span style="color:#7cc4ff">$</span> cd termagent &amp;&amp; cargo build --release</pre>
+<span style="color:#9c9696"># or from source:</span>
+<span style="color:#f87171">$</span> git clone https://github.com/Gost-co/termagent.git
+<span style="color:#f87171">$</span> cd termagent &amp;&amp; cargo build --release</pre>
         <ul class="checks" style="margin-top:16px">
           <li>No Node.js, no npm, no browser download</li>
           <li>Prebuilt binaries + SHA256SUMS on every release</li>
@@ -714,10 +717,10 @@
       <div class="panel glass">
         <h3 style="margin:0 0 10px">Use it as an MCP server</h3>
 <pre class="block">{
-  <span style="color:#7cc4ff">"mcpServers"</span>: {
-    <span style="color:#7cc4ff">"termagent"</span>: {
-      <span style="color:#7cc4ff">"command"</span>: <span style="color:#cfe6ff">"termagent"</span>,
-      <span style="color:#7cc4ff">"args"</span>: [<span style="color:#cfe6ff">"mcp"</span>]
+  <span style="color:#f87171">"mcpServers"</span>: {
+    <span style="color:#f87171">"termagent"</span>: {
+      <span style="color:#f87171">"command"</span>: <span style="color:#ffd9d9">"termagent"</span>,
+      <span style="color:#f87171">"args"</span>: [<span style="color:#ffd9d9">"mcp"</span>]
     }
   }
 }</pre>
