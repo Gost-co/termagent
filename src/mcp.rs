@@ -56,7 +56,7 @@ fn tools_json() -> String {
     let fetch_schema = r#"{"type":"object","properties":{"url":{"type":"string","description":"URL to fetch (http/https)"},"max_tokens":{"type":"integer","minimum":1,"description":"Token budget for the returned content"},"section":{"type":"string","description":"Only the section(s) under this heading (comma-separated for several)"},"query":{"type":"string","description":"Return only excerpts matching these words"},"chunk":{"type":"integer","minimum":1,"description":"1-based page number of the content split into ~1000-token chunks"},"chunk_size":{"type":"integer","minimum":0,"maximum":100000},"format":{"type":"string","enum":["json","md","text"],"description":"Output format (default json)"},"outline_only":{"type":"boolean","description":"Return only the heading outline — cheap recon"},"links_only":{"type":"boolean","description":"Return only the link list"},"tables_only":{"type":"boolean","description":"Return only tables"},"no_links":{"type":"boolean","description":"Strip link markers and URL list for minimal tokens"},"compact":{"type":"boolean","description":"Single-line minimal JSON (default true in MCP)"},"min":{"type":"boolean","description":"Minimum-token rendering"},"diff":{"type":"boolean","description":"Only changes versus the cached previous fetch of this URL"},"no_cache":{"type":"boolean","description":"Bypass the local page cache"},"no_images":{"type":"boolean","description":"Omit image text hints"},"click":{"type":"string","description":"Link ref (L#) from a previous call to follow"},"submit":{"type":"string","description":"Form control ref (C#) to submit"},"fills":{"type":"object","description":"Form values keyed by control ref, e.g. {\"C1\":\"term\"}","additionalProperties":{"type":"string"}},"jar":{"type":"string","description":"Named cookie jar"},"base":{"type":"string","description":"Base URL used to resolve relative links (for pasted HTML)"},"html":{"type":"string","description":"Pasted HTML/markdown to extract instead of fetching a URL"}},"anyOf":[{"required":["url"]},{"required":["html"]}]}"#;
     let search_schema = r#"{"type":"object","properties":{"query":{"type":"string","description":"Search words"},"max":{"type":"integer","minimum":1,"maximum":20,"description":"Max results (default 8)"},"open":{"type":"integer","minimum":1,"maximum":20,"description":"Also open result R# and return its content"},"max_tokens":{"type":"integer","minimum":1,"description":"Token budget when opening a result"},"engine":{"type":"string","enum":["ddg","bing","marginalia"],"description":"Force one engine"}},"required":["query"]}"#;
     let source_schema = r#"{"type":"object","properties":{"query":{"type":"string","description":"Search words"},"top":{"type":"integer","minimum":1,"maximum":5,"description":"How many top hits to open (default 3)"},"max_tokens":{"type":"integer","minimum":1,"description":"Total token budget across sources (default 2000)"}},"required":["query"]}"#;
-    let crawl_schema = r#"{"type":"object","properties":{"url":{"type":"string","description":"Seed URL"},"depth":{"type":"integer","minimum":0,"maximum":5,"description":"Link depth (default 0 = the seed only)"},"max_pages":{"type":"integer","minimum":1,"maximum":200,"description":"Max pages (default 10)"},"query":{"type":"string","description":"Prefer links matching these words"},"filter":{"type":"string","description":"Only follow URLs matching this glob"},"max_tokens":{"type":"integer","minimum":1,"description":"Per-page token budget"},"outline_only":{"type":"boolean"},"no_links":{"type":"boolean"}},"required":["url"]}"#;
+    let crawl_schema = r#"{"type":"object","properties":{"url":{"type":"string","description":"Seed URL"},"depth":{"type":"integer","minimum":0,"maximum":5,"description":"Link depth from the seed (default 1; 0 = the seed only)"},"max_pages":{"type":"integer","minimum":1,"maximum":200,"description":"Max pages (default 10)"},"query":{"type":"string","description":"Prefer links matching these words"},"filter":{"type":"string","description":"Only follow URLs matching this glob"},"max_tokens":{"type":"integer","minimum":1,"description":"Per-page token budget"},"outline_only":{"type":"boolean"},"no_links":{"type":"boolean"}},"required":["url"]}"#;
     let links_schema = r#"{"type":"object","properties":{"url":{"type":"string","description":"URL or pasted HTML to list links from"},"html":{"type":"string","description":"Pasted HTML to list links from"}},"anyOf":[{"required":["url"]},{"required":["html"]}]}"#;
     let batch_schema = r#"{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10,"description":"URLs to open in parallel (max 10)"},"max_tokens":{"type":"integer","minimum":1,"description":"Token budget per URL"},"query":{"type":"string","description":"Excerpts matching these words from each page"},"outline_only":{"type":"boolean"},"no_links":{"type":"boolean"}},"required":["urls"]}"#;
 
@@ -368,9 +368,8 @@ fn call_tool(base: &FetchParams, cli: &Cli, name: &str, args: &JVal) -> Result<S
             }
             let mut p = params_from_args(base, args)?;
             p.url = url.clone();
-            if p.depth == 0 && arg_usize(args, "depth").is_none() {
-                p.depth = 1;
-            }
+            // depth/max_pages come from params_from_args (clamped <= 5 /
+            // <= 200); unset depth keeps the pipeline default (1).
             let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(120));
             let mut lines: Vec<String> = Vec::new();
             crawl_core(&p, &url, deadline, &mut |line: &str| {
@@ -540,14 +539,12 @@ fn handle_message(base: &FetchParams, cli: &Cli, msg: &JVal) -> Option<String> {
     }
     let result = match method.as_str() {
         "initialize" => {
-            let proto = client_protocol(&params)
-                .filter(|p| SUPPORTED_PROTOCOLS.contains(&p.as_str()))
-                .map(|p| p)
-                .unwrap_or_else(|| protocol_version().to_string());
-            let proto = if SUPPORTED_PROTOCOLS.contains(&proto.as_str()) {
-                proto
-            } else {
-                protocol_version().to_string()
+            // Echo the client's version when we speak it; otherwise
+            // answer with our newest supported revision (per MCP
+            // lifecycle rules the client decides whether to continue).
+            let proto = match client_protocol(&params) {
+                Some(p) if SUPPORTED_PROTOCOLS.contains(&p.as_str()) => p,
+                _ => protocol_version().to_string(),
             };
             format!(
                 "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}},\"resources\":{{}},\"prompts\":{{}}}},\"serverInfo\":{{\"name\":\"termagent\",\"version\":{}}},\"instructions\":{}}}",
