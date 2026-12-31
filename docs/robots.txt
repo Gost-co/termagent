@@ -1,2 +1,3 @@
 User-agent: *
 Allow: /
+Sitemap: https://gost-co.github.io/termagent/sitemap.xml
