@@ -1352,7 +1352,7 @@ impl Aes128 {
 }
 
 fn aes128_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
-    if data.is_empty() || !data.len().is_multiple_of(16) {
+    if data.is_empty() || data.len() % 16 != 0 {
         return None;
     }
     let aes = Aes128::new(key);
@@ -1708,7 +1708,7 @@ fn try_open_encrypted(bytes: &[u8]) -> Option<Vec<u8>> {
         let enc = &body[ds..data_end];
         let okey = object_key(&filekey, num, gen, info.stm_aes);
         let dec: Vec<u8> = if info.stm_aes {
-            if enc.len() < 32 || !enc.len().is_multiple_of(16) {
+            if enc.len() < 32 || enc.len() % 16 != 0 {
                 continue;
             }
             let iv: [u8; 16] = match enc[..16].try_into() {

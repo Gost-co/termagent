@@ -1,6 +1,6 @@
 [package]
 name = "termagent"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "From-scratch terminal browser built only for AI agents: no Chromium/WebKit, no JS, token-budgeted extraction"
 license = "MIT"

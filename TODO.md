@@ -33,8 +33,8 @@ Branch: `arena/2c06bb8d-termagent` (started from v1.11.0, base 4b52fa6)
 ## Stage 7: Optional browser fallback
 (todo)
 
-## Stage 8: MCP server
-(todo)
+## Stage 8: MCP server — DONE (see AUDIT-2026-12-30.md)
+- [x] `termagent mcp`: stdio JSON-RPC 2.0 MCP server (init negotiation, tools/list, tools/call, resources, prompts); tools fetch/search/source/crawl/links/batch_fetch; args through serve's validation matrix; 10 tests. **Verified live over stdio; 180 tests total.**
 
 ## Stage 9: Testing and benchmarks
 (todo)
