@@ -26,7 +26,7 @@ browser. Everything browser-like is original code in `src/` (see layout below).
 Images, fonts, CSS and scripts are never downloaded; that is most of why it is
 fast.
 
-> Binary name: `termagent` · Version: 2.0.0 · JSON schema: `1` · License: MIT
+> Binary name: `termagent` · Version: 2.1.0 · JSON schema: `1` · License: MIT
 
 ---
 
