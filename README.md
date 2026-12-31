@@ -1,4 +1,18 @@
-# TermAgent — a from-scratch terminal browser built only for AI agents
+# TermAgent — lightweight browser for AI agents
+
+**TermAgent is a lightweight browser for AI agents and LLM agents** — a
+terminal browser, web scraper, search engine and MCP server in a single
+3.6 MB Rust binary. It is a fast, lightweight alternative to headless
+Chrome, Playwright and Selenium for AI agent web access: **no Chromium,
+no JavaScript engine, no browser automation stack** — just token-efficient
+markdown/JSON extraction for LLM agents (Claude, GPT, Cursor, Cline, …).
+
+> **Keywords:** lightweight browser for AI agents · browser for AI agents ·
+> browser for LLM agents · AI agent browser · terminal browser · CLI browser
+> for AI agents · headless browser alternative · agent tools · MCP server ·
+> web scraper for LLMs · token-efficient web extraction
+
+## What it does
 
 TermAgent `fetch`es a URL, parses the HTML with **its own parser written for
 this project**, strips everything an agent does not need (scripts, styles,
@@ -516,6 +530,47 @@ as `[id,kind,name,label,value,0/1,options,method,action,form]`, `cp` total
 controls when trimmed, `h` hints, `i` interactions, `c` content.
 `--full-json` (or a TTY) produces the readable schema-1 JSON instead;
 errors always use readable `{"schema":1,"error":…}`.
+
+## FAQ — lightweight browser for AI agents
+
+**Is TermAgent a browser for AI agents?**
+Yes. TermAgent is a lightweight browser built for AI agents and LLM agents:
+the `fetch` command opens any URL from the terminal, extracts the readable
+page content and returns compact markdown, text or JSON sized for a token
+budget. It also has a full-screen terminal browser UI (`termagent view`)
+for humans.
+
+**How is it different from headless Chrome, Playwright, Selenium or
+browser-use?**
+Those drive a real rendering engine that is 100–300 MB and needs hundreds of
+MB of RAM. TermAgent has no Chromium, no WebKit and no JavaScript engine at
+all; it downloads only the HTML document (no images, fonts, CSS or scripts)
+and extracts the content with its own parser. The binary is 3.6 MB and
+extraction takes milliseconds. The trade-off is explicit: JavaScript-only
+pages are reported as thin content instead of being rendered.
+
+**Is it lightweight?**
+It is designed to be: a single 3.6 MB Rust binary with no runtime
+dependencies, one `fetch` per page, no browser to install and no daemon to
+keep alive.
+
+**Does it work with Claude, Cursor, Cline or other MCP clients?**
+Yes — `termagent mcp` is a stdio Model Context Protocol server with six
+tools (`fetch`, `search`, `source`, `crawl`, `links`, `batch_fetch`). There
+is also a local HTTP API (`termagent serve`) for any other agent framework.
+
+**Does it need Node.js or a browser download?**
+No. One binary, no Node, no npm, no browser install. Download it with the
+one-line installer or build it with `cargo build --release`.
+
+**Can it search the web, not just open pages?**
+Yes. `termagent search "<words>"` runs the built-in search pipeline, and
+`termagent source "<words>" --top 3` searches, opens the top hits in
+parallel and returns excerpts under one token budget.
+
+**Is it free and open source?**
+MIT license, source on GitHub at
+[Gost-co/termagent](https://github.com/Gost-co/termagent).
 
 ## How it compares (why not just embed an engine?)
 
