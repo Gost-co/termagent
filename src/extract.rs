@@ -4038,15 +4038,38 @@ mod tests_nolinks {
             <a href=\"https://example.com/x\">Visible text</a>\
             <p>After.</p></main></body></html>";
         let doc = crate::html::parse(html);
-        let opts = ExtractOpts { no_links: true, ..ExtractOpts::default() };
+        let opts = ExtractOpts {
+            no_links: true,
+            ..ExtractOpts::default()
+        };
         let page = extract(&doc, "https://ex.com/", &opts);
-        assert!(!page.markdown.contains("play.rust-lang.org"), "URL leaked: {}", page.markdown);
-        assert!(!page.markdown.contains("example.com"), "URL leaked: {}", page.markdown);
-        assert!(page.markdown.contains("Visible text"), "anchor text lost: {}", page.markdown);
-        assert!(page.links.is_empty(), "links table should stay empty: {:?}", page.links.len());
+        assert!(
+            !page.markdown.contains("play.rust-lang.org"),
+            "URL leaked: {}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("example.com"),
+            "URL leaked: {}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("Visible text"),
+            "anchor text lost: {}",
+            page.markdown
+        );
+        assert!(
+            page.links.is_empty(),
+            "links table should stay empty: {:?}",
+            page.links.len()
+        );
         // Default (links on) still emits refs for clickable navigation.
         let page2 = extract(&doc, "https://ex.com/", &ExtractOpts::default());
-        assert!(page2.markdown.contains("[L1]"), "refs missing: {}", page2.markdown);
+        assert!(
+            page2.markdown.contains("[L1]"),
+            "refs missing: {}",
+            page2.markdown
+        );
         assert!(!page2.links.is_empty());
     }
 }

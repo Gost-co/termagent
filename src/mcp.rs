@@ -27,11 +27,7 @@ use crate::util::{est_tokens, json_str};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
-pub(crate) const SUPPORTED_PROTOCOLS: &[&str] = &[
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+pub(crate) const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "TermAgent turns any URL (or pasted HTML) into compact, \
 token-budgeted markdown/text/JSON for agents: no browser, no JavaScript execution. \
@@ -65,42 +61,42 @@ fn tools_json() -> String {
             "Fetch page",
             "fetch",
             "Fetch a URL (or extract pasted HTML) and return compact token-budgeted content. JSON keys are abbreviated: f=url, ti=title, de=description, k=kind, et=estimated tokens returned, rt=raw token count, sp=saved %, c=content, li=links, h=hints, st=status, cp=controls, ch=chunk count.",
-            &fetch_schema,
+            fetch_schema,
             true,
         ),
         tool_text(
             "Web search",
             "search",
             "Search the web (DuckDuckGo/Bing/Marginalia fallback chain) and return ranked results (R1..Rn) with title/url/snippet. Pass open=N to also fetch result N in the same call.",
-            &search_schema,
+            search_schema,
             true,
         ),
         tool_text(
             "Search and read sources",
             "source",
             "Search the web, open the top hits IN PARALLEL, and return query-relevant excerpts under one total token budget — search engine + browser in a single minimum-token call.",
-            &source_schema,
+            source_schema,
             true,
         ),
         tool_text(
             "Crawl a site",
             "crawl",
             "Breadth-first crawl from a seed URL up to depth/max_pages, returning one compact JSON line per page. Prefers same-domain links and query matches.",
-            &crawl_schema,
+            crawl_schema,
             true,
         ),
         tool_text(
             "List links",
             "links",
             "List every link on a page (or pasted HTML) as L# refs with URL and anchor text, without returning the page content.",
-            &links_schema,
+            links_schema,
             true,
         ),
         tool_text(
             "Fetch several URLs",
             "batch_fetch",
             "Fetch up to 10 URLs in parallel and return one compact result per URL, each under its own max_tokens budget.",
-            &batch_schema,
+            batch_schema,
             true,
         ),
     ];
@@ -712,11 +708,15 @@ mod tests {
 
     #[test]
     fn mcp_initialize_negotiates() {
-        let r = msg(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        );
         assert!(r.contains("\"protocolVersion\":\"2024-11-05\""), "{}", r);
         assert!(r.contains("\"tools\""));
         // Unknown protocol falls back to the newest supported.
-        let r = msg(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        );
         assert!(r.contains(SUPPORTED_PROTOCOLS[0]), "{}", r);
     }
 
@@ -749,21 +749,27 @@ mod tests {
 
     #[test]
     fn mcp_fetch_html_extracts() {
-        let r = msg(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fetch","arguments":{"html":"<html><head><title>T</title></head><body><article><h1>Hi</h1><p>Body text here.</p></article></body></html>","max_tokens":200}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fetch","arguments":{"html":"<html><head><title>T</title></head><body><article><h1>Hi</h1><p>Body text here.</p></article></body></html>","max_tokens":200}}}"#,
+        );
         assert!(r.contains("\"isError\":false"), "{}", r);
         assert!(r.contains("Body text here"), "{}", r);
     }
 
     #[test]
     fn mcp_fetch_requires_url_or_html() {
-        let r = msg(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fetch","arguments":{}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fetch","arguments":{}}}"#,
+        );
         assert!(r.contains("\"isError\":true"), "{}", r);
         assert!(r.contains("url"), "{}", r);
     }
 
     #[test]
     fn mcp_unknown_tool_is_tool_error_not_protocol_error() {
-        let r = msg(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+        );
         assert!(r.contains("\"isError\":true"), "{}", r);
         assert!(!r.contains("-32601"), "{}", r);
     }
@@ -772,9 +778,13 @@ mod tests {
     fn mcp_resources_and_prompts() {
         let r = msg(r#"{"jsonrpc":"2.0","id":9,"method":"resources/list"}"#);
         assert!(r.contains("termagent://guide"), "{}", r);
-        let r = msg(r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"termagent://guide"}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"termagent://guide"}}"#,
+        );
         assert!(r.contains("contents"), "{}", r);
-        let r = msg(r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"termagent://nope"}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"termagent://nope"}}"#,
+        );
         assert!(r.contains("-32002"), "{}", r);
         let r = msg(r#"{"jsonrpc":"2.0","id":12,"method":"prompts/list"}"#);
         assert!(r.contains("\"prompts\""), "{}", r);
@@ -783,14 +793,18 @@ mod tests {
     #[test]
     fn mcp_fill_file_reference_is_refused() {
         // Same hard rule as serve: no local-file fills from a remote caller.
-        let r = msg(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fetch","arguments":{"html":"<form><input name=q id=q><input type=submit value=go></form>","fills":{"C1":"@/etc/passwd"}}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fetch","arguments":{"html":"<form><input name=q id=q><input type=submit value=go></form>","fills":{"C1":"@/etc/passwd"}}}}"#,
+        );
         assert!(r.contains("\"isError\":true"), "{}", r);
         assert!(r.contains("local file"), "{}", r);
     }
 
     #[test]
     fn mcp_search_requires_query() {
-        let r = msg(r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"search","arguments":{}}}"#);
+        let r = msg(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"search","arguments":{}}}"#,
+        );
         assert!(r.contains("\"isError\":true"), "{}", r);
     }
 }

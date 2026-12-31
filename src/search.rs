@@ -604,7 +604,11 @@ mod tests_bing_tilk {
         assert_eq!(r.len(), 1, "results={:?}", r.len());
         assert_eq!(r[0].title, "The Rust Programming Language");
         assert_eq!(r[0].url, "https://doc.rust-lang.org/stable/book/");
-        assert!(!r[0].title.contains("https://"), "glued title: {}", r[0].title);
+        assert!(
+            !r[0].title.contains("https://"),
+            "glued title: {}",
+            r[0].title
+        );
     }
 
     /// A block whose only anchor is the tilk icon link must not produce a
@@ -618,7 +622,12 @@ mod tests_bing_tilk {
         );
         let doc = crate::html::parse(&html);
         let r = parse_bing(&doc, 10);
-        assert_eq!(r.len(), 1, "results={:?}", r.iter().map(|x| &x.title).collect::<Vec<_>>());
+        assert_eq!(
+            r.len(),
+            1,
+            "results={:?}",
+            r.iter().map(|x| &x.title).collect::<Vec<_>>()
+        );
         assert_eq!(r[0].title, "Good Title");
     }
 }
