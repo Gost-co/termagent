@@ -58,3 +58,42 @@ green at that commit).
 - Earlier pre-fix numbers (same day): HN MIN `--no-links` was 4,993 and
   Vec `--no-links` 78,789 — the audit's `--no-links` fix improved them to
   1,157 and 66,420 respectively.
+
+---
+
+## Repeatability upgrade (post-merge follow-up, 2026-12-30)
+
+`bench_compare.py` was rewritten so results can be re-produced:
+
+- Fixed URL corpus; **raw HTML cached** under `.bench-cache/`
+  (`--reuse-raw` re-runs fully offline from cached raw bytes).
+- `--variance N` takes N timed samples per URL; report shows median and
+  `[min, max]` ms range (token columns unaffected).
+- Dated JSON output (`--out`, default `bench-results-<date>.json`);
+  TermAgent version recorded in every report; exit code 1 if any URL fails.
+- **Warm-up fetch added:** the first (cold) fetch of a URL omits the
+  `"cf"` (from-cache) key from the compact JSON while a cached fetch
+  includes it — a real ~4-token swing that a naive re-run reproduces as
+  drift (it showed up as +4 token diffs on 6/9 URLs between a cold and a
+  warm run). A warm-up fetch normalizes this.
+
+Verified: two full runs (run A live, run B `--reuse-raw`) compared over
+9 URLs × 5 deterministic token columns = **45/45 identical, 0 diffs**.
+
+Re-run measured 2026-12-30 evening (cl100k_base, TA 2.1.0+warm-up):
+
+| URL | raw | traf | TA MIN | TA no-links | outline | ms median [range] |
+|---|---|---|---|---|---|---|
+| example.com | 151 | 28 | 68 | 68 | 44 | 53.7 [52.9–54.5] |
+| rust-lang.org | 5,112 | 540 | 1,151 | 935 | 188 | 85.8 [81.3–90.2] |
+| Wikipedia "Rust" | 354,175 | 20,288 | 39,134 | 23,327 | 534 | 175.6 [155.8–195.4] |
+| std::vec::Vec | 309,666 | 43,469 | 155,703 | 66,424 | 16,373 | 97.7 [95.8–99.6] |
+| news.ycombinator.com | 10,895 | 1,180 | 4,833 | 1,077 | 86 | 156.3 [130.1–182.6] |
+| blog.rust-lang.org | 35,221 | 37 | 18,516 | 6,056 | 108 | 58.3 [56.2–60.4] |
+| MDN Web/JavaScript | 54,559 | 1,084 | 3,490 | 1,550 | 211 | 62.0 [62.0–62.0] |
+| go.dev | 13,956 | 448 | 2,866 | 1,539 | 163 | 95.3 [92.3–98.4] |
+| python.org | 13,616 | 401 | 1,117 | 906 | 141 | 90.5 [56.3–124.7] |
+
+Numbers shifted slightly from the morning table (live pages change:
+HN 4,939 → 4,833 MIN, 1,157 → 1,077 no-links; python.org raw 13,551 →
+13,616) — expected, and now absorbed by the raw cache + warm-up.
