@@ -1,5 +1,7 @@
 # TermAgent — lightweight browser for AI agents
 
+**[🌐 Landing page → gost-co.github.io/termagent](https://gost-co.github.io/termagent/)** · **[⬇ Download v2.1.0](https://github.com/Gost-co/termagent/releases/latest)**
+
 **TermAgent is a lightweight browser for AI agents and LLM agents** — a
 terminal browser, web scraper, search engine and MCP server in a single
 3.6 MB Rust binary. It is a fast, lightweight alternative to headless
