@@ -82,15 +82,74 @@ fn extract_translate_y(s: &str) -> Option<f64> {
     parse_css_number(second)
 }
 
+/// True when a colour value is fully transparent: `transparent`, any
+/// `rgba(...)`/`hsla(...)` whose alpha is 0 (`.0`, `0%`, `0e0`), or a
+/// `#rgba`/`#rrggbbaa` hex colour ending in an explicit zero alpha digit.
+fn color_transparent(val: &str) -> bool {
+    if val == "transparent" {
+        return true;
+    }
+    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(inner) = compact
+        .strip_prefix("rgba(")
+        .or_else(|| compact.strip_prefix("hsla("))
+    {
+        if let Some(alpha) = inner.strip_suffix(')').and_then(|s| s.rsplit(',').next()) {
+            let alpha = alpha.trim_end_matches('%');
+            if alpha.parse::<f64>() == Ok(0.0) {
+                return true;
+            }
+        }
+    }
+    if let Some(hex) = compact.strip_prefix('#') {
+        let all_hex = !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        // #rgb / #rrggbb have no alpha channel; #rgba / #rrggbbaa do.
+        if all_hex && (hex.len() == 4 || hex.len() == 8) && hex.ends_with('0') {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a `clip: rect(...)` collapses the box to nothing: all four
+/// arguments are zero, units optional (`rect(0px, 0, 0.0em, 0)` counts).
+/// `auto` arguments mean "unchanged", so they are not zero.
+fn is_zero_rect(val: &str) -> bool {
+    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = match compact
+        .strip_prefix("rect(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        Some(i) => i,
+        None => return false,
+    };
+    let args: Vec<&str> = inner.split(',').collect();
+    args.len() == 4 && args.iter().all(|a| is_zero_length(a))
+}
+
+/// True when a CSS `width`/`height`/`max-height`/`max-width` value
+/// collapses the box to zero (`0`, `0px`, `0.0em`, ...). `auto`, `none`
+/// and percentages are left alone — percentages depend on the parent box.
+fn is_zero_length(val: &str) -> bool {
+    let v = val.trim();
+    let numeric = v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    !numeric.is_empty() && !v.ends_with('%') && numeric.parse::<f64>() == Ok(0.0)
+}
+
 /// True when a CSS declaration block hides content: display:none,
-/// visibility:hidden, opacity:0, font-size:0, or off-screen positioning
-/// (position:absolute/fixed with a large negative left/top, or a
-/// translate() that moves the element far off-screen). Partial opacity
-/// (opacity:0.5) and non-zero font sizes are NOT hidden.
+/// visibility:hidden/collapse, opacity:0 (any zero spelling), font-size:0,
+/// fully transparent text colour (rgba/hsla/hex alpha 0), zero-size
+/// clipped boxes (width/height/max-height:0 + overflow:hidden), transforms
+/// that collapse or shift the box off-screen (scale(0), translate(...)),
+/// the standalone `translate:` property, or off-screen positioning
+/// (left/top/margin at a large negative or huge positive offset).
+/// Partial opacity (opacity:0.5) and non-zero font sizes are NOT hidden.
 pub(crate) fn declarations_hide(decls: &str) -> bool {
     // Pass 1: order-independent hiding properties. `!important` is stripped
     // so `display:none !important` cannot evade detection.
     let parts: Vec<&str> = decls.split(';').collect();
+    let mut overflow_hidden = false;
+    let mut zero_box = false;
     for decl in &parts {
         let decl = decl.trim();
         if decl.is_empty() {
@@ -103,23 +162,36 @@ pub(crate) fn declarations_hide(decls: &str) -> bool {
         let val = val.split("!important").next().unwrap_or(&val).trim();
         match prop.as_str() {
             "display" if val == "none" => return true,
-            "visibility" if val == "hidden" => return true,
+            "visibility" if val == "hidden" || val == "collapse" => return true,
             "opacity" if parse_css_number(val) == Some(0.0) => return true,
             "font-size" if parse_css_number(val) == Some(0.0) => return true,
             // clip rect(0,0,0,0) / clip-path collapsing the box to nothing.
-            "clip" if val.replace([' ', '\t', '\n', '\r'], "") == "rect(0,0,0,0)" => return true,
+            "clip" if is_zero_rect(val) => return true,
             "clip-path"
                 if val.replace([' ', '\t', '\n', '\r'], "") == "inset(100%)"
-                    || val.replace([' ', '\t', '\n', '\r'], "") == "inset(50%)" =>
+                    || val.replace([' ', '\t', '\n', '\r'], "") == "inset(50%)"
+                    || val.replace([' ', '\t', '\n', '\r'], "") == "circle(0)"
+                    || val.replace([' ', '\t', '\n', '\r'], "") == "circle(0%)" =>
             {
                 return true
             }
             // Text pushed far off the left edge (image-replacement trick).
             "text-indent" if parse_css_number(val).is_some_and(|n| n <= -1000.0) => return true,
-            // Invisible text colour (content still in the DOM/feed).
-            "color" if val == "transparent" => return true,
+            // Invisible text colour: `transparent`, rgba/hsla alpha 0,
+            // or an alpha-0 hex (#rgba / #rrggbbaa).
+            "color" if color_transparent(val) => return true,
+            "filter" | "backdrop-filter" if val.replace(' ', "") == "opacity(0)" => return true,
+            "overflow" | "overflow-x" | "overflow-y" if val == "hidden" || val == "clip" => {
+                overflow_hidden = true
+            }
+            // `width:0` / `height:0` / `max-height:0` only hides when the
+            // overflow is clipped; record it and decide after the pass.
+            "height" | "max-height" | "width" if is_zero_length(val) => zero_box = true,
             _ => {}
         }
+    }
+    if overflow_hidden && zero_box {
+        return true;
     }
 
     // Pass 2: off-screen positioning. `left/top` at <= -1000px is the
@@ -157,6 +229,30 @@ pub(crate) fn declarations_hide(decls: &str) -> bool {
                     }
                 }
                 if let Some(n) = extract_translate_y(val_trim) {
+                    if n <= -1000.0 || n >= 10000.0 {
+                        return true;
+                    }
+                }
+                // Any zero factor in scale()/scale3d() collapses the box.
+                let compact = val_trim.replace(' ', "");
+                if let Some(rest) = compact.split("scale(").nth(1) {
+                    if let Some(args) = rest.split(')').next() {
+                        if args.split(',').any(|a| parse_css_number(a) == Some(0.0)) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(rest) = compact.split("scale3d(").nth(1) {
+                    if let Some(args) = rest.split(')').next() {
+                        if args.split(',').any(|a| parse_css_number(a) == Some(0.0)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Standalone `translate: -2000px 0` (no transform: prefix).
+            "translate" => {
+                if let Some(n) = parse_css_number(val_trim) {
                     if n <= -1000.0 || n >= 10000.0 {
                         return true;
                     }
@@ -731,4 +827,71 @@ pub(crate) fn style_rule_hidden(
     selectors
         .iter()
         .any(|sel| selector_matches(doc, id, sel, &ancestors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declarations_hide;
+
+    #[test]
+    fn zero_size_clipped_boxes_are_hidden() {
+        assert!(declarations_hide("height:0;overflow:hidden"));
+        assert!(declarations_hide("max-height:0;overflow:hidden"));
+        assert!(declarations_hide("height:0px;overflow-y:hidden"));
+        assert!(declarations_hide("width:0;overflow:clip"));
+        // Without overflow clipping a zero box does not hide text.
+        assert!(!declarations_hide("height:0"));
+        assert!(!declarations_hide("max-height:0"));
+        assert!(!declarations_hide("width:0"));
+        assert!(!declarations_hide("height:50%;overflow:hidden"));
+        assert!(!declarations_hide("max-height:100vh;overflow:hidden"));
+    }
+
+    #[test]
+    fn transparent_colors_are_hidden() {
+        assert!(declarations_hide("color:transparent"));
+        assert!(declarations_hide("color:rgba(0,0,0,0)"));
+        assert!(declarations_hide("color:rgba(0, 0, 0, 0.0)"));
+        assert!(declarations_hide("color:hsla(0,0%,0%,0)"));
+        assert!(declarations_hide("color:#00000000"));
+        assert!(declarations_hide("color:#fff0"));
+        // Visible colours stay visible.
+        assert!(!declarations_hide("color:rgba(0,0,0,0.5)"));
+        assert!(!declarations_hide("color:#000000"));
+        assert!(!declarations_hide("color:#000000ff"));
+    }
+
+    #[test]
+    fn transform_collapse_and_translate_property() {
+        assert!(declarations_hide("transform:scale(0)"));
+        assert!(declarations_hide("transform:scale(0.0)"));
+        assert!(declarations_hide("transform:scale(0,0)"));
+        assert!(declarations_hide("transform:scale3d(1,0,1)"));
+        assert!(declarations_hide("transform:translate(-9999px, 0)"));
+        assert!(declarations_hide("translate:-2000px 0"));
+        assert!(declarations_hide("transform:translateY(-9999px)"));
+        // A partial scale is visible text at reduced size — must NOT be hidden.
+        assert!(!declarations_hide("transform:scale(0.5)"));
+        assert!(!declarations_hide("transform:scale(1.5)"));
+        assert!(!declarations_hide("translate:0 0"));
+    }
+
+    #[test]
+    fn filter_opacity_zero_and_visibility_collapse() {
+        assert!(declarations_hide("filter:opacity(0)"));
+        assert!(declarations_hide("backdrop-filter:opacity(0)"));
+        assert!(!declarations_hide("filter:blur(4px)"));
+        assert!(declarations_hide("visibility:collapse"));
+    }
+
+    #[test]
+    fn clip_variants_with_units() {
+        assert!(declarations_hide("clip:rect(0px,0px,0px,0px)"));
+        assert!(declarations_hide("clip:rect(0, 0px, 0, 0)"));
+        assert!(declarations_hide("clip-path:inset(100%)"));
+        assert!(declarations_hide("clip-path:circle(0)"));
+        assert!(declarations_hide("clip-path:circle(0%)"));
+        assert!(!declarations_hide("clip-path:circle(40%)"));
+        assert!(!declarations_hide("clip:rect(0,0,10px,0)"));
+    }
 }

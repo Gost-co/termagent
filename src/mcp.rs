@@ -33,9 +33,10 @@ const INSTRUCTIONS: &str = "TermAgent turns any URL (or pasted HTML) into compac
 token-budgeted markdown/text/JSON for agents: no browser, no JavaScript execution. \
 Typical flow: call fetch with outline_only=true for a cheap table of contents \
 (~100 tokens), then fetch again with section=\"...\" or max_tokens to read the \
-relevant part. Link refs ([L1], [L2]) from one call can be passed to links or \
-click. search finds URLs, source searches AND opens the top hits under one budget, \
-crawl walks a site, batch_fetch opens several URLs at once.";
+relevant part. Link refs ([L1], [L2]) returned by fetch can be passed to its \
+click argument; the links tool lists every link on a page. search finds URLs, \
+source searches AND opens the top hits under one budget, crawl walks a site, \
+batch_fetch opens several URLs at once.";
 
 fn tool_text(id: &str, name: &str, desc: &str, schema: &str, read_only: bool) -> String {
     format!(

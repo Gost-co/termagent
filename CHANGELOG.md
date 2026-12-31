@@ -3,7 +3,13 @@
 All notable changes to TermAgent. Versions follow [SemVer](https://semver.org/).
 GitHub Releases are cut from `v*` tags by `.github/workflows/release.yml`.
 
-## [2.1.0] — 2026-12-30 (unreleased — pending push/merge)
+## [2.1.0] — unreleased (merged to main; tag not yet cut)
+
+> Note on version lineage: the published GitHub release is **v2.00.0**
+> (main @ a85e4f2). The next release will be **v2.1.0** — do not confuse
+> the three-part `2.00.0` tag with the two-part `2.0.0` metadata stamped
+> on that release's binary; the 2.1.0 bump makes `--version`, Cargo.toml
+> and the tag agree again.
 
 Independent audit & upgrade pass. See `AUDIT-2026-12-30.md` and
 `BENCHMARKS-2026-12-30.md` for evidence, numbers, and limitations.
@@ -16,8 +22,10 @@ Independent audit & upgrade pass. See `AUDIT-2026-12-30.md` and
   `batch_fetch` (≤10 URLs, parallel). Resources: `termagent://guide`.
   Prompts: `research`, `summarize_url`. `--block-private` enables the
   serve SSRF guard. 10 unit tests + live stdio verification.
-- `bench_compare.py` — reproducible competitive benchmark against
-  trafilatura using real cl100k_base token counts (tiktoken).
+- `bench_compare.py` — repeatable competitive benchmark against
+  trafilatura using real cl100k_base token counts (tiktoken). Fixed URL
+  corpus, cached raw HTML (`--reuse-raw`), `--variance N` timed samples
+  (median + range), dated JSON output (`--out`).
 - `AUDIT-2026-12-30.md`, `BENCHMARKS-2026-12-30.md`.
 
 ### Fixed
@@ -35,13 +43,23 @@ Independent audit & upgrade pass. See `AUDIT-2026-12-30.md` and
   unwrappable anchor, which modern Bing markup makes the `a.tilk`
   site-icon link. Now `h2` title anchors win and `tilk` is skipped.
   Regression tests included.
+- **Hidden-text filter bypasses (14 confirmed leaks on 2.1.0-rc):**
+  `height:0;overflow:hidden` / `max-height:0;overflow:hidden` boxes,
+  `transform:scale(0)` (incl. `scale3d`), standalone `translate:` values,
+  `filter:opacity(0)`, `color:rgba(…,0)` / `hsla(…,0%,0)` / `#00000000`,
+  `clip:rect(0px,0px,0px,0px)` with units, `visibility:collapse`, and
+  `clip-path:circle(0)`. All now stripped; visible look-alikes
+  (`height:0` without clipping, `height:50%`, `opacity:0.5`,
+  `scale(0.5)`, `circle(40%)`) are kept. Regression tests included.
 
 ### Changed
 - `termagent help` / short help document `termagent mcp`.
-- README: MCP section with client config example.
+- README: MCP section rewritten as a tool/argument table with accurate
+  defaults and limits; `termagent mcp` listed in the command reference.
 
 ### Tests
-- 182 unit + 1 integration test, all green (was 169 at v2.0.0).
+- 189 unit + 1 integration test, all green (was 169 at v2.0.0; +5 css
+  filter unit tests, +2 extraction tests).
 - New: 10 MCP tests, 2 Bing-parsing regressions, 1 `--no-links` regression.
 
 ### Known limitations (unchanged)

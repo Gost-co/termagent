@@ -263,17 +263,24 @@ newline-delimited; protocol versions `2025-06-18`, `2025-03-26`,
 {"mcpServers": {"termagent": {"command": "termagent", "args": ["mcp"]}}}
 ```
 
-Tools: **fetch** (URL or pasted `html`; `max_tokens`, `section`, `query`,
-`chunk`, `outline_only`, `links_only`, `tables_only`, `no_links`,
-`click`/`submit`/`fills`, `jar`, `diff`, `no_cache`), **search**
-(`--open`-style `open=N`), **source** (search + open top hits under one
-budget), **crawl**, **links**, **batch_fetch** (up to 10 URLs in parallel).
-Arguments go through the same validation/clamping matrix as `serve`, and
-`@`-prefixed fill values (local file uploads) are refused. A `resources`
-entry (`termagent://guide`) carries a short usage cheat-sheet; two `prompts`
-(`research`, `summarize_url`) are offered. The server is user-launched, so
-the serve-mode SSRF guard is off by default; pass `--block-private` to
-enable it (non-public hosts refused). Full flag details live in `termagent help`.
+Tools (all output compact JSON; every URL argument passes the same
+validation/clamping matrix as `serve`, and `@`-prefixed `fills` values for
+local file uploads are refused):
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `fetch` | `url` **or** `html` (pasted HTML/markdown), `max_tokens`, `section`, `query`, `chunk`, `chunk_size`, `outline_only`, `links_only`, `tables_only`, `no_links`, `format`, `compact`, `min`, `diff`, `no_cache`, `no_images`, `click`, `submit`, `fills`, `jar`, `base` | The workhorse. Call `outline_only` first (~100 tokens) then read one section. |
+| `search` | `query` (required), `max` (1–20, default 8), `open` (1–20), `max_tokens`, `engine` (`ddg`/`bing`/`marginalia`) | `open=N` opens result R# in the same call. |
+| `source` | `query` (required), `top` (1–5, default 3), `max_tokens` (total budget, default 2000) | Search + open top hits under one budget. |
+| `crawl` | `url` (required), `depth` (0–5, default 1; `0` = seed only), `max_pages` (1–200, default 10), `query`, `filter` (glob), `max_tokens`, `outline_only`, `no_links` | One compact JSON line per page. |
+| `links` | `url` **or** `html` | L# refs + anchor text only, no content. |
+| `batch_fetch` | `urls` (1–10, required), `max_tokens`, `query`, `outline_only`, `no_links` | Parallel; budget is per URL. |
+
+A `resources/read` of `termagent://guide` returns a short usage
+cheat-sheet, and two `prompts` (`research`, `summarize_url`) are offered.
+The server is user-launched, so the serve-mode SSRF guard is **off by
+default**; pass `--block-private` to refuse non-public hosts (loopback,
+private, link-local, …). Full flag details live in `termagent help`.
 
 ## Command reference
 
@@ -364,6 +371,14 @@ resource bounds (170 tests green):
   `text-indent ≤ -1000px`, `color: transparent`, and huge positive
   off-screen offsets now hide; braces inside quoted strings and
   unterminated comments no longer corrupt rule parsing.
+- **CSS hidden-content (2.1.0 hardening)**: `height`/`max-height`/`width`
+  at zero with `overflow:hidden`/`clip`, `transform:scale(0)` and
+  `scale3d` with a zero factor, the standalone `translate:` property,
+  `filter:opacity(0)`, transparent colors written as `rgba(…,0)` /
+  `hsla(…,0%,0)` / `#00000000`, `clip:rect(0px,0px,0px,0px)` with units,
+  `visibility:collapse`, and `clip-path:circle(0)` now hide too. Zero
+  boxes without clipping, percentage sizes, `opacity:0.5`, `scale(0.5)`
+  and `circle(40%)` stay visible.
 - **PDF**: a document-wide 128 MiB cumulative inflation budget bounds
   total decoded bytes across all streams (per-stream caps unchanged).
 - Prebuilt binaries are not committed to the repository, and the code was

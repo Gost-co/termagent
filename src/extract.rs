@@ -4073,3 +4073,81 @@ mod tests_nolinks {
         assert!(!page2.links.is_empty());
     }
 }
+
+#[cfg(test)]
+mod tests_hidden_v2 {
+    use super::*;
+
+    fn extract_md(html: &str) -> String {
+        let doc = crate::html::parse(html);
+        extract(&doc, "https://ex.com/", &ExtractOpts::default()).markdown
+    }
+
+    #[test]
+    fn zero_box_and_scale_leaks_are_filtered() {
+        let md = extract_md(
+            "<body><main><p>visible one</p>\
+             <p style='height:0;overflow:hidden'>LEAK height0</p>\
+             <p style='max-height:0;overflow:hidden'>LEAK maxheight0</p>\
+             <p style='transform:scale(0)'>LEAK scale</p>\
+             <p style='filter:opacity(0)'>LEAK filter</p>\
+             <p style='color:rgba(0,0,0,0)'>LEAK rgba</p>\
+             <p style='color:#00000000'>LEAK hex8</p>\
+             <p style='clip:rect(0px,0px,0px,0px)'>LEAK clip</p>\
+             <p style='visibility:collapse'>LEAK viscollapse</p>\
+             <p style='translate:-2000px 0'>LEAK translateprop</p>\
+             <p style='clip-path:circle(0)'>LEAK circle0</p>\
+             <p style='width:0;height:0;overflow:hidden'>LEAK zerobox</p>\
+             </main></body>",
+        );
+        assert!(md.contains("visible one"), "visible text lost: {}", md);
+        for leak in [
+            "LEAK height0",
+            "LEAK maxheight0",
+            "LEAK scale",
+            "LEAK filter",
+            "LEAK rgba",
+            "LEAK hex8",
+            "LEAK clip",
+            "LEAK viscollapse",
+            "LEAK translateprop",
+            "LEAK circle0",
+            "LEAK zerobox",
+        ] {
+            assert!(!md.contains(leak), "hidden text leaked: {} -> {}", leak, md);
+        }
+    }
+
+    #[test]
+    fn ordinary_layout_styles_are_not_filtered() {
+        // height:0 without clipping, percentage fills, partial opacity,
+        // visible colours and normal transforms must all survive.
+        let md = extract_md(
+            "<body><main>\
+             <p style='height:0'>KEEP height0-noclip</p>\
+             <p style='max-height:0;overflow:visible'>KEEP visible-overflow</p>\
+             <p style='height:50%;overflow:hidden'>KEEP half-height</p>\
+             <p style='opacity:0.5'>KEEP half-opacity</p>\
+             <p style='color:#000000'>KEEP solid-color</p>\
+             <p style='transform:scale(1.5)'>KEEP scale-up</p>\
+             <p style='clip-path:circle(40%)'>KEEP circle40</p>\
+             </main></body>",
+        );
+        for keep in [
+            "KEEP height0-noclip",
+            "KEEP visible-overflow",
+            "KEEP half-height",
+            "KEEP half-opacity",
+            "KEEP solid-color",
+            "KEEP scale-up",
+            "KEEP circle40",
+        ] {
+            assert!(
+                md.contains(keep),
+                "visible text dropped: {} -> {}",
+                keep,
+                md
+            );
+        }
+    }
+}
