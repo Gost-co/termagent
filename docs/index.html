@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TermAgent — Lightweight Browser for AI Agents | Terminal Browser, Search &amp; MCP Server in Rust</title>
+<meta name="description" content="TermAgent is a lightweight browser for AI agents: a 3.6 MB Rust binary that fetches pages, strips them to token-efficient markdown/JSON, searches the web and runs as an MCP server. No Chromium, no JavaScript engine, no browser automation stack — a fast alternative to Playwright, Selenium and headless Chrome for LLM agents.">
+<meta name="keywords" content="browser for AI agents, lightweight browser, AI agent browser, browser for LLM agents, terminal browser, CLI browser for AI agents, headless browser alternative, MCP server, web scraper for LLM, token-efficient web extraction, agent tools, claude, cursor, AI agent, LLM agent, lightweight AI agent, rust cli, web browser for agents">
+<meta name="author" content="Gost-co">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+<link rel="canonical" href="https://gost-co.github.io/termagent/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="TermAgent — Lightweight Browser for AI Agents">
+<meta property="og:description" content="A 3.6 MB terminal browser, web search and MCP server built only for AI agents. No Chromium, no JavaScript engine, token-efficient markdown/JSON extraction in milliseconds.">
+<meta property="og:url" content="https://gost-co.github.io/termagent/">
+<meta property="og:site_name" content="TermAgent">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="TermAgent — Lightweight Browser for AI Agents">
+<meta name="twitter:description" content="A 3.6 MB terminal browser, web search and MCP server built only for AI agents. No Chromium, no JS, token-efficient extraction.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "TermAgent",
+      "alternateName": ["TermAgent CLI", "termagent"],
+      "operatingSystem": "Linux, macOS",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Web browser for AI agents",
+      "description": "Lightweight browser for AI agents: a 3.6 MB terminal browser, web search engine and MCP server in Rust. No Chromium, no JavaScript engine. Token-efficient markdown/JSON extraction for LLM agents.",
+      "url": "https://gost-co.github.io/termagent/",
+      "downloadUrl": "https://github.com/Gost-co/termagent/releases/latest",
+      "codeRepository": "https://github.com/Gost-co/termagent",
+      "license": "https://opensource.org/licenses/MIT",
+      "programmingLanguage": "Rust",
+      "author": {"@type": "Organization", "name": "Gost-co", "url": "https://github.com/Gost-co"},
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+      "featureList": [
+        "Fetch any URL as token-budgeted markdown, text or JSON",
+        "Built-in web search and sourcing pipeline",
+        "MCP server (stdio) for Claude Desktop, Cursor, Cline",
+        "Local HTTP API (termagent serve)",
+        "Parallel site crawler",
+        "Full-screen terminal browser UI",
+        "No Chromium, no JavaScript engine, no headless browser",
+        "3.6 MB single Rust binary, no runtime dependencies"
+      ],
+      "softwareVersion": "2.1.0"
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Is TermAgent a browser for AI agents?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Yes. TermAgent is a lightweight browser built for AI agents and LLM agents: the fetch command opens any URL from the terminal, extracts the readable page content and returns compact markdown, text or JSON sized for a token budget. It also has a full-screen terminal browser UI for humans."}
+        },
+        {
+          "@type": "Question",
+          "name": "How is TermAgent different from headless Chrome, Playwright, Selenium or browser-use?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Those tools drive a real rendering engine that is 100-300 MB and needs hundreds of MB of RAM. TermAgent has no Chromium, no WebKit and no JavaScript engine: it downloads only the HTML document and extracts content with its own parser. The binary is 3.6 MB and extraction takes milliseconds. JavaScript-only pages are reported as thin content instead of being rendered."}
+        },
+        {
+          "@type": "Question",
+          "name": "Is TermAgent lightweight?",
+          "acceptedAnswer": {"@type": "Answer", "text": "It is designed to be: a single 3.6 MB Rust binary with no runtime dependencies, one fetch per page, no browser to install and no daemon to keep alive."}
+        },
+        {
+          "@type": "Question",
+          "name": "Does TermAgent work with Claude, Cursor and other MCP clients?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Yes. termagent mcp is a stdio Model Context Protocol server with six tools: fetch, search, source, crawl, links and batch_fetch. A local HTTP API (termagent serve) is also available for other agent frameworks."}
+        },
+        {
+          "@type": "Question",
+          "name": "Can TermAgent search the web, not just open pages?",
+          "acceptedAnswer": {"@type": "Answer", "text": "Yes. termagent search runs a built-in search pipeline, and termagent source searches, opens the top hits in parallel and returns excerpts under one token budget."}
+        },
+        {
+          "@type": "Question",
+          "name": "Does TermAgent need Node.js or a browser download?",
+          "acceptedAnswer": {"@type": "Answer", "text": "No. One binary, no Node, no npm, no browser install. Download it with the one-line installer or build it with cargo build --release."}
+        }
+      ]
+    }
+  ]
+}
+</script>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --card:#161b22; --border:#30363d; --green:#3fb950; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 48px 20px 64px; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 8px; }
+  h1 .hl { color: var(--accent); }
+  .tagline { color: var(--muted); font-size: 1.1rem; margin: 0 0 28px; }
+  h2 { margin-top: 44px; font-size: 1.35rem; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  pre { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: .88rem; }
+  code { background: var(--card); padding: 1px 5px; border-radius: 4px; font-size: .9em; }
+  pre code { background: none; padding: 0; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(240px,1fr)); gap: 14px; margin: 22px 0; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
+  .card h3 { margin: 0 0 6px; font-size: 1rem; }
+  .card p { margin: 0; color: var(--muted); font-size: .92rem; }
+  .badges { display:flex; flex-wrap:wrap; gap:8px; margin: 18px 0; }
+  .badge { background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; font-size: .82rem; color: var(--muted); }
+  details { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; margin: 8px 0; }
+  summary { cursor: pointer; font-weight: 600; }
+  details p { color: var(--muted); margin: 8px 0 0; }
+  .cta { display:inline-block; background: var(--green); color:#04140a; font-weight:700; padding: 10px 20px; border-radius: 8px; margin: 8px 8px 0 0; }
+  .cta.alt { background: var(--card); color: var(--fg); border: 1px solid var(--border); }
+  footer { margin-top: 56px; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--border); padding-top: 16px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: .92rem; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+  th { background: var(--card); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>TermAgent — <span class="hl">lightweight browser for AI agents</span></h1>
+  <p class="tagline">A 3.6 MB terminal browser, web search engine and MCP server in Rust, built only for AI agents and LLM agents. No Chromium. No JavaScript engine. Token-efficient markdown/JSON extraction in milliseconds.</p>
+
+  <a class="cta" href="https://github.com/Gost-co/termagent/releases/latest">Download v2.1.0</a>
+  <a class="cta alt" href="https://github.com/Gost-co/termagent">View source on GitHub</a>
+
+  <div class="badges">
+    <span class="badge">Rust · MIT</span>
+    <span class="badge">3.6 MB single binary</span>
+    <span class="badge">No JS engine</span>
+    <span class="badge">MCP server built in</span>
+    <span class="badge">Linux · macOS</span>
+  </div>
+
+  <h2>What is TermAgent?</h2>
+  <p><strong>TermAgent is a browser for AI agents</strong>: it opens any URL from the command line, strips the page down to the content an agent actually needs, and returns it as compact markdown, plain text or JSON — sized to a token budget and measured in milliseconds. It is a fast, lightweight alternative to headless Chrome, Playwright, Selenium and browser-automation stacks when your agent only needs to <em>read the web</em>, not click through a rendered UI.</p>
+
+  <div class="cards">
+    <div class="card"><h3>Browser for AI agents</h3><p><code>termagent fetch &lt;url&gt;</code> → token-budgeted markdown / JSON with stable link refs, sections, diffs and page chunks.</p></div>
+    <div class="card"><h3>Search + sourcing</h3><p><code>termagent search</code> and <code>termagent source</code> search the web and open the top hits in parallel under one budget.</p></div>
+    <div class="card"><h3>MCP server</h3><p><code>termagent mcp</code> — six tools over stdio for Claude Desktop, Cursor, Cline and other MCP clients.</p></div>
+    <div class="card"><h3>HTTP API + crawler</h3><p><code>termagent serve</code> gives any agent framework a local HTTP API; <code>crawl</code> maps a site in parallel.</p></div>
+  </div>
+
+  <h2>Quick start</h2>
+  <pre><code># install (Linux / macOS)
+curl -fsSL https://raw.githubusercontent.com/Gost-co/termagent/main/install.sh | sh
+
+# open a page as token-efficient JSON for an AI agent
+termagent fetch https://example.com --json --max-tokens 2000
+
+# search the web, then open the top result in one call
+termagent search "rust tcp server" --open 1
+
+# run as an MCP server (Claude Desktop / Cursor / Cline)
+termagent mcp</code></pre>
+
+  <h2>Why a lightweight browser instead of a rendering engine?</h2>
+  <table>
+    <tr><th>Approach</th><th>What you get</th><th>Cost</th></tr>
+    <tr><td>Full engines (Chromium, WebKit, Playwright)</td><td>Complete rendering + JS</td><td>100 MB–GB binaries, hundreds of MB of RAM</td></tr>
+    <tr><td>Classic terminal browsers (Lynx, w3m)</td><td>Human-oriented text browsing</td><td>No agent protocol: no token budgets, refs, diffs or JSON API</td></tr>
+    <tr><td><strong>TermAgent</strong></td><td>Agent-native extraction: budgets, sections, refs, diffs, crawl, search, MCP</td><td><strong>3.6 MB binary, ms-scale extraction, no JS by design</strong></td></tr>
+  </table>
+  <p>TermAgent does not render the visual web. It extracts the <em>readable</em> web — the static substance agents actually consume — and reports JavaScript-only pages as thin rather than burning seconds and megabytes rendering them.</p>
+
+  <h2>FAQ</h2>
+  <details open><summary>Is TermAgent a browser for AI agents?</summary><p>Yes. It opens URLs from the terminal, extracts readable content and returns compact markdown, text or JSON sized for a token budget. There is also a full-screen terminal browser UI for humans.</p></details>
+  <details><summary>How is it different from headless Chrome, Playwright, Selenium or browser-use?</summary><p>Those drive a real rendering engine (100–300 MB, hundreds of MB of RAM). TermAgent has no Chromium, no WebKit and no JavaScript engine; it downloads only the HTML document and extracts content with its own parser. 3.6 MB binary, millisecond extraction. JavaScript-only pages are reported as thin content instead of being rendered.</p></details>
+  <details><summary>Is TermAgent lightweight?</summary><p>Yes: a single 3.6 MB Rust binary with no runtime dependencies, one fetch per page, no browser to install and no daemon to run.</p></details>
+  <details><summary>Does it work with Claude, Cursor and other MCP clients?</summary><p>Yes — <code>termagent mcp</code> is a stdio Model Context Protocol server with six tools: fetch, search, source, crawl, links and batch_fetch.</p></details>
+  <details><summary>Can it search the web?</summary><p>Yes — <code>termagent search</code> runs a built-in search pipeline; <code>termagent source</code> searches, opens the top hits in parallel and returns excerpts under one token budget.</p></details>
+  <details><summary>Does it need Node.js or a browser download?</summary><p>No. One binary — no Node, no npm, no browser install.</p></details>
+
+  <footer>
+    <p>TermAgent is open source under the MIT license · <a href="https://github.com/Gost-co/termagent">github.com/Gost-co/termagent</a> · <a href="https://github.com/Gost-co/termagent/releases">Releases</a></p>
+  </footer>
+
+</div>
+</body>
+</html>
